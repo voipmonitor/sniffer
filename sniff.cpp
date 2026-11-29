@@ -273,76 +273,34 @@ extern ProcessRtpPacket *processRtpPacketHash;
 extern ProcessRtpPacket *processRtpPacketDistribute[MAX_PROCESS_RTP_PACKET_THREADS];
 sSipRtpSync g_sip_rtp_sync;
 
+#if defined(SIP_RTP_SYNC_RING_SIZE_FIX) && (SIP_RTP_SYNC_RING_SIZE_FIX) > 0
 sSipRtpSync::sSipRtpSync()
-	: open_seq(1), last_sealed_seq(0), open_has_sip(0), completed_seq(0) {
+	: open_seq(1), last_sealed_seq(0), open_has_sip(0), completed_seq(0), rtp_wait_target(NULL) {
 	_seal_lock.init();
 	_advance_lock.init();
 	memset((void*)slots, 0, sizeof(slots));
-	slots[1 & RING_MASK].seq_id = 1;
-	slots[1 & RING_MASK].pending = 1;
+	slots[1u & RING_MASK].pending = 1; // sentinel +1 keeps open_seq > 0 until sealed
 }
 
 u_int32_t sSipRtpSync::acquire_packet() {
 	_seal_lock.lock(0);
 	u_int32_t seq = open_seq;
-	sSlot *s = &slots[seq & RING_MASK];
-	__sync_add_and_fetch(&s->pending, 1);
+	__sync_add_and_fetch(&slots[seq & RING_MASK].pending, 1);
 	VM_ATOMIC_STORE_RELEASE(open_has_sip, 1);
 	_seal_lock.unlock();
 	return seq;
 }
 
-u_int32_t sSipRtpSync::seal_for_rtp_batch() {
-	if(!ATOMIC_LOAD(open_has_sip)) {
-		return ATOMIC_LOAD(last_sealed_seq);
-	}
-	_seal_lock.lock(0);
-	while(true) {
-		if(!open_has_sip) {
-			u_int32_t req = last_sealed_seq;
-			_seal_lock.unlock();
-			return req;
-		}
-		u_int32_t sealed_seq = open_seq;
-		u_int32_t next_seq = next_id(sealed_seq);
-		if(if_unlikely((u_int32_t)(next_seq - ATOMIC_LOAD(completed_seq)) >= RING_SIZE)) {
-			// Ring full (1024 consecutive in-flight SIP sync batches): wait for oldest to drain.
-			_seal_lock.unlock();
-			if(is_terminating()) {
-				return 0;
-			}
-			uint32_t wake_tok = wake.prepare_sleep();
-			if((u_int32_t)(next_seq - ATOMIC_LOAD(completed_seq)) >= RING_SIZE && !is_terminating()) {
-				wake.sleep_if_marked(wake_tok, 1000);
-			} else {
-				wake.cancel_sleep();
-			}
-			_seal_lock.lock(0);
-			continue;
-		}
-		sSlot *next_slot = &slots[next_seq & RING_MASK];
-		// Publish pending=1 BEFORE seq_id=next_seq (release) so advance_completed() can never
-		// observe a matching seq_id with a stale pending==0 from the previous ring wrap.
-		VM_ATOMIC_STORE_RELAXED(next_slot->pending, 1);
-		VM_ATOMIC_STORE_RELEASE(next_slot->seq_id, next_seq);
-		VM_ATOMIC_STORE_RELEASE(last_sealed_seq, sealed_seq);
-		open_seq = next_seq;
-		VM_ATOMIC_STORE_RELEASE(open_has_sip, 0);
-		_seal_lock.unlock();
-		release_ref(sealed_seq);
-		return sealed_seq;
-	}
-}
-
-void sSipRtpSync::advance_completed() {
-	_advance_lock.lock(0);
+bool sSipRtpSync::advance_completed_locked() {
 	u_int32_t cur = completed_seq;
+	u_int32_t sealed = ATOMIC_LOAD(last_sealed_seq);
 	bool advanced = false;
-	while(true) {
-		u_int32_t next = next_id(cur);
-		sSlot *ns = &slots[next & RING_MASK];
-		if(ATOMIC_LOAD(ns->seq_id) == next && ATOMIC_LOAD(ns->pending) == 0) {
-			VM_ATOMIC_STORE_RELEASE(ns->seq_id, 0);
+	while(cur != sealed) {
+		u_int32_t next = cur + 1u;
+		if(!next) {
+			next = 1u;
+		}
+		if(ATOMIC_LOAD(slots[next & RING_MASK].pending) == 0) {
 			cur = next;
 			advanced = true;
 		} else {
@@ -351,23 +309,201 @@ void sSipRtpSync::advance_completed() {
 	}
 	if(advanced) {
 		VM_ATOMIC_STORE_RELEASE(completed_seq, cur);
-		wake.notify_all();
 	}
+	return advanced;
+}
+
+u_int32_t sSipRtpSync::seal_for_rtp_batch() {
+	if(!ATOMIC_LOAD(open_has_sip)) {
+		u_int32_t last = ATOMIC_LOAD(last_sealed_seq);
+		return is_done(last) ? 0 : last;
+	}
+	_seal_lock.lock(0);
+	if(!open_has_sip) {
+		u_int32_t last = last_sealed_seq;
+		_seal_lock.unlock();
+		return is_done(last) ? 0 : last;
+	}
+	u_int32_t sealed_seq = open_seq;
+	// If only the open sentinel (+1) remains, all SIP packets in open_seq already finished
+	// (e.g. non-SDP SIP): reuse open_seq without consuming a ring slot or delaying RTP.
+	if(ATOMIC_LOAD(slots[sealed_seq & RING_MASK].pending) == 1) {
+		VM_ATOMIC_STORE_RELEASE(open_has_sip, 0);
+		u_int32_t last = last_sealed_seq;
+		_seal_lock.unlock();
+		return is_done(last) ? 0 : last;
+	}
+	u_int32_t next = sealed_seq + 1u;
+	if(!next) {
+		next = 1u;
+	}
+	u_int32_t comp = ATOMIC_LOAD(completed_seq);
+	if((u_int32_t)(next - comp) >= RING_SIZE - 1u) {
+		// Ring saturated (extreme SIP stall): never block ppt_detach;
+		// keep open_seq open until oldest slots drain and return last_sealed_seq.
+		u_int32_t req = last_sealed_seq;
+		_seal_lock.unlock();
+		return req;
+	}
+	VM_ATOMIC_STORE_RELAXED(slots[next & RING_MASK].pending, 1); // sentinel +1 for new open_seq
+	VM_ATOMIC_STORE_RELEASE(last_sealed_seq, sealed_seq);
+	open_seq = next;
+	VM_ATOMIC_STORE_RELEASE(open_has_sip, 0);
+	_seal_lock.unlock();
+	if(__sync_sub_and_fetch(&slots[sealed_seq & RING_MASK].pending, 1) == 0) {
+		on_slot_empty();
+	}
+	return is_done(sealed_seq) ? 0 : sealed_seq;
+}
+#else
+sSipRtpSync::sSipRtpSync()
+	: open_seq(make_seq(0, 1)), last_sealed_seq(0), open_has_sip(0), open_gen(0), completed_seq(0), completed_gen(0), rtp_wait_target(NULL) {
+	_seal_lock.init();
+	_advance_lock.init();
+	for(unsigned i = 0; i < MAX_RING_GENS; i++) {
+		tables[i] = NULL;
+		gen_start_raw[i] = 0;
+	}
+	tables[0] = init_slots;
+	gen_start_raw[0] = 1u;
+	memset((void*)init_slots, 0, sizeof(init_slots));
+	init_slots[1u & (INIT_RING_SIZE - 1u)].pending = 1; // sentinel +1 keeps open_seq > 0 until sealed
+}
+
+sSipRtpSync::~sSipRtpSync() {
+	for(unsigned i = 1; i < MAX_RING_GENS; i++) {
+		if(tables[i]) {
+			free(tables[i]);
+			tables[i] = NULL;
+		}
+	}
+}
+
+sSipRtpSync::sSlot *sSipRtpSync::alloc_next_gen_locked(unsigned next_gen, u_int32_t start_raw) {
+	unsigned new_sz = gen_size(next_gen);
+	sSlot *new_tbl = (sSlot*)calloc(new_sz, sizeof(sSlot));
+	if(!new_tbl) {
+		return NULL;
+	}
+	new_tbl[start_raw & (new_sz - 1u)].pending = 1; // sentinel +1 for new open_seq
+	VM_ATOMIC_STORE_RELEASE(tables[next_gen], new_tbl);
+	VM_ATOMIC_STORE_RELEASE(gen_start_raw[next_gen], start_raw);
+	return new_tbl;
+}
+
+u_int32_t sSipRtpSync::acquire_packet() {
+	_seal_lock.lock(0);
+	u_int32_t seq = open_seq;
+	unsigned g = open_gen;
+	sSlot *tbl = tables[g];
+	__sync_add_and_fetch(&tbl[seq & (gen_size(g) - 1u)].pending, 1);
+	VM_ATOMIC_STORE_RELEASE(open_has_sip, 1);
+	_seal_lock.unlock();
+	return seq;
+}
+
+bool sSipRtpSync::advance_completed_locked() {
+	u_int32_t cur_raw = seq_raw(completed_seq);
+	unsigned cur_gen = completed_gen;
+	u_int32_t sealed_raw = seq_raw(ATOMIC_LOAD(last_sealed_seq));
+	bool advanced = false;
+	while(cur_raw != sealed_raw) {
+		u_int32_t next = next_raw(cur_raw);
+		unsigned next_gen = cur_gen;
+		if(if_unlikely(next_gen + 1u < MAX_RING_GENS &&
+			       ATOMIC_LOAD(gen_start_raw[next_gen + 1u]) == next)) {
+			++next_gen;
+		}
+		sSlot *tbl = ATOMIC_LOAD(tables[next_gen]);
+		if(ATOMIC_LOAD(tbl[next & (gen_size(next_gen) - 1u)].pending) == 0) {
+			cur_raw = next;
+			cur_gen = next_gen;
+			advanced = true;
+		} else {
+			break;
+		}
+	}
+	if(advanced) {
+		completed_gen = cur_gen;
+		VM_ATOMIC_STORE_RELEASE(completed_seq, make_seq(cur_gen, cur_raw));
+	}
+	return advanced;
+}
+
+u_int32_t sSipRtpSync::seal_for_rtp_batch() {
+	if(!ATOMIC_LOAD(open_has_sip)) {
+		u_int32_t last = ATOMIC_LOAD(last_sealed_seq);
+		return is_done(last) ? 0 : last;
+	}
+	_seal_lock.lock(0);
+	if(!open_has_sip) {
+		u_int32_t last = last_sealed_seq;
+		_seal_lock.unlock();
+		return is_done(last) ? 0 : last;
+	}
+	u_int32_t sealed_seq = open_seq;
+	unsigned cur_gen = open_gen;
+	sSlot *cur_tbl = tables[cur_gen];
+	unsigned cur_mask = gen_size(cur_gen) - 1u;
+	// If only the open sentinel (+1) remains, all SIP packets in open_seq already finished
+	// (e.g. non-SDP SIP): reuse open_seq without consuming a ring slot or delaying RTP.
+	if(ATOMIC_LOAD(cur_tbl[sealed_seq & cur_mask].pending) == 1) {
+		VM_ATOMIC_STORE_RELEASE(open_has_sip, 0);
+		u_int32_t last = last_sealed_seq;
+		_seal_lock.unlock();
+		return is_done(last) ? 0 : last;
+	}
+	u_int32_t next_r = next_raw(seq_raw(sealed_seq));
+	u_int32_t comp_raw = seq_raw(ATOMIC_LOAD(completed_seq));
+	u_int32_t in_flight = (next_r - comp_raw) & SEQ_RAW_MASK;
+	unsigned next_gen = cur_gen;
+	bool expanded = false;
+	if(if_unlikely(in_flight >= gen_size(cur_gen) - 1u)) {
+		if(cur_gen + 1u < MAX_RING_GENS && alloc_next_gen_locked(cur_gen + 1u, next_r)) {
+			next_gen = cur_gen + 1u;
+			expanded = true;
+		} else {
+			// Max ring saturated (extreme SIP stall) or OOM: never block ppt_detach;
+			// keep open_seq open until oldest slots drain and return last_sealed_seq.
+			u_int32_t req = last_sealed_seq;
+			_seal_lock.unlock();
+			return req;
+		}
+	} else {
+		VM_ATOMIC_STORE_RELAXED(cur_tbl[next_r & cur_mask].pending, 1); // sentinel +1 for new open_seq
+	}
+	VM_ATOMIC_STORE_RELEASE(last_sealed_seq, sealed_seq);
+	open_gen = next_gen;
+	open_seq = make_seq(next_gen, next_r);
+	VM_ATOMIC_STORE_RELEASE(open_has_sip, 0);
+	_seal_lock.unlock();
+	if(__sync_sub_and_fetch(&cur_tbl[sealed_seq & cur_mask].pending, 1) == 0) {
+		on_slot_empty();
+	}
+	if(if_unlikely(expanded)) {
+		syslog(LOG_NOTICE, "sSipRtpSync: expanded ring to %u slots (gen %u)", gen_size(next_gen), next_gen);
+	}
+	return is_done(sealed_seq) ? 0 : sealed_seq;
+}
+#endif
+
+void sSipRtpSync::set_rtp_wait_target(ProcessRtpPacket *target) {
+	_advance_lock.lock(0);
+	rtp_wait_target = target;
 	_advance_lock.unlock();
 }
 
-void sSipRtpSync::wait_for(u_int32_t req, const volatile bool *term_flag) {
-	for(int sp = 0; sp < 32 && is_before(ATOMIC_LOAD(completed_seq), req); sp++) {
-		__ASM_PAUSE;
-	}
-	while(is_before(ATOMIC_LOAD(completed_seq), req) && !is_terminating() && (!term_flag || !*term_flag)) {
-		uint32_t wake_tok = wake.prepare_sleep();
-		if(is_before(ATOMIC_LOAD(completed_seq), req) && !is_terminating() && (!term_flag || !*term_flag)) {
-			wake.sleep_if_marked(wake_tok, 1000);
-		} else {
-			wake.cancel_sleep();
+void sSipRtpSync::on_slot_empty() {
+	_advance_lock.lock(0);
+	bool advanced = advance_completed_locked();
+	if(advanced) {
+		// wake.notify_all() issues a full barrier before reading rtp_wait_buffer.count below.
+		wake.notify_all();
+		if(rtp_wait_target) {
+			rtp_wait_target->wakeIfRtpWaiting();
 		}
 	}
+	_advance_lock.unlock();
 }
 
 static inline bool use_sip_rtp_sync() {
@@ -4719,7 +4855,7 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 								       sessid, sdp_media_data_item->label, sdp_media_data_count > 1, 
 								       sdp_media_data_item->srtp_crypto_config_list, sdp_media_data_item->srtp_fingerprint,
 								       to, to_uri, domain_to, domain_to_uri, branch,
-								       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction);
+								       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction, packetS->sip_rtp_sync_seq);
 						// check if the IP address is listed in nat_aliases
 						vmIP alias;
 						if(call->nat_aliases) {
@@ -4733,14 +4869,14 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 									       sessid, sdp_media_data_item->label, sdp_media_data_count > 1, 
 									       sdp_media_data_item->srtp_crypto_config_list, sdp_media_data_item->srtp_fingerprint,
 									       to, to_uri, domain_to, domain_to_uri, branch,
-									       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction);
+									       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction, packetS->sip_rtp_sync_seq);
 						}
 						if(opt_sdp_reverse_ipport) {
 							call->add_ip_port_hash(c_branch, packetS->saddr_(), packetS->saddr_(), ip_port_call_info::_ta_sdp_reverse_ipport, sdp_media_data_item->port, packetS->getTimeval_pt(),
 									       sessid, sdp_media_data_item->label, sdp_media_data_count > 1,
 									       sdp_media_data_item->srtp_crypto_config_list, sdp_media_data_item->srtp_fingerprint,
 									       to, to_uri, domain_to, domain_to_uri, branch,
-									       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction);
+									       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction, packetS->sip_rtp_sync_seq);
 						}
 						for(unsigned srflx_i = 0; srflx_i < sdp_media_data_item->sdp_srflx_addr_count; srflx_i++) {
 							for(int port_i = 0; port_i < c_branch->ipport_n; port_i++) {
@@ -4750,7 +4886,7 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 											       sessid, sdp_media_data_item->label, sdp_media_data_count > 1,
 											       sdp_media_data_item->srtp_crypto_config_list, sdp_media_data_item->srtp_fingerprint,
 											       to, to_uri, domain_to, domain_to_uri, branch,
-											       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction);
+											       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction, packetS->sip_rtp_sync_seq);
 								}
 							}
 						}
@@ -7037,13 +7173,13 @@ endsip:
 	}
 	
 	if(prematureResponsesProcess && call) {
-		call->processPrematureResponses(batch_process, packetS->cseq);
+		call->processPrematureResponses(batch_process, packetS->cseq, packetS);
 	}
 	if(call && call->existsPrematureResponsesByFromTag() && packetS->sip_method == INVITE) {
 		string from_tag;
 		get_sip_peertag(packetS, "\nFrom:", "\nf:", &from_tag, ppntt_from, ppndt_caller_tag);
 		if(!from_tag.empty()) {
-			call->processPrematureResponsesByFromTag(batch_process, from_tag.c_str());
+			call->processPrematureResponsesByFromTag(batch_process, from_tag.c_str(), packetS);
 		}
 	}
 }
@@ -10272,7 +10408,7 @@ void TcpReassemblySip::complete(tcp_stream *stream, tcp_stream_id /*id*/, PrePro
 		completePacketS = stream->packets->packetS;
 		stream->packets->packetS = NULL;
 	} else {
-		completePacketS = stream->packets->packetS->clone(stream->complete_data->data(), stream->complete_data->size());
+		completePacketS = stream->packets->packetS->clone(stream->complete_data->data(), stream->complete_data->size(), true);
 	}
 	completePacketS->pflags.set_tcp(2);
 	if(sverb.reassembly_sip || sverb.reassembly_sip_output) {
@@ -10612,10 +10748,14 @@ void link_packets_queue::destroyAll() {
 }
 
 
-packet_s_process *packet_s_process::clone() {
+packet_s_process *packet_s_process::clone(bool inherit_sip_sync) {
 	packet_s_process *newPacketS = PACKET_S_PROCESS_SIP_CREATE();
 	*newPacketS = *this;
-	newPacketS->clone_sip_rtp_sync_from(this);
+	if(inherit_sip_sync) {
+		newPacketS->clone_sip_rtp_sync_from(this);
+	} else {
+		newPacketS->sip_rtp_sync_seq = 0;
+	}
 	newPacketS->blockstore_clear();
 	pcap_pkthdr *new_header = new FILE_LINE(0) pcap_pkthdr;
 	*new_header = *newPacketS->header_pt;
@@ -10631,10 +10771,14 @@ packet_s_process *packet_s_process::clone() {
 	return(newPacketS);
 }
 
-packet_s_process *packet_s_process::clone(u_char *newData, unsigned newDataLength) {
+packet_s_process *packet_s_process::clone(u_char *newData, unsigned newDataLength, bool inherit_sip_sync) {
 	packet_s_process *newPacketS = PACKET_S_PROCESS_SIP_CREATE();
 	*newPacketS = *this;
-	newPacketS->clone_sip_rtp_sync_from(this);
+	if(inherit_sip_sync) {
+		newPacketS->clone_sip_rtp_sync_from(this);
+	} else {
+		newPacketS->sip_rtp_sync_seq = 0;
+	}
 	newPacketS->blockstore_clear();
 	long newLen = newDataLength + newPacketS->dataoffset_();
 	pcap_pkthdr *new_header = new FILE_LINE(0) pcap_pkthdr;
@@ -13125,17 +13269,30 @@ void PreProcessPacket::process_SIP(packet_s_process *packetS, bool parallel_thre
 	}
 }
 
-static inline bool sip_packet_needs_rtp_sync(packet_s_process *packetS) {
-	if(packetS->is_register()) {
+static bool sip_body_is_sdp_slow(packet_s_process *packetS) __attribute__((noinline));
+static bool sip_body_is_sdp_slow(packet_s_process *packetS) {
+	unsigned long l = 0;
+	char *s = gettag_sip(packetS, "\nContent-Type:", "\nc:", &l);
+	if(!s || !l || l > 1023) {
 		return false;
 	}
-	bool no_body = (packetS->parseContents.contentLength == 0) ||
-		       (packetS->parseContents.contentLength < 0 &&
-			packetS->parseContents.doubleEndLine &&
-			packetS->parseContents.doubleEndLine + packetS->parseContents.doubleEndLineSize >=
-			packetS->data_() + packetS->sipDataOffset + packetS->sipDataLen);
-	if(!no_body) {
-		return true;
+	const char *sep = (const char*)memchr(s, ';', l);
+	if(sep) {
+		l = (unsigned long)(sep - s);
+	}
+	while(l && (*s == ' ' || *s == '\t')) {
+		++s;
+		--l;
+	}
+	return l >= 15 &&
+	       (strncasecmp(s, "application/sdp", 15) == 0 ||
+		strncasecmp(s, "multipart/mixed", 15) == 0);
+}
+
+static inline bool sip_packet_needs_rtp_sync(packet_s_process *packetS) {
+	int m = packetS->sip_method;
+	if(packetS->is_message() || packetS->is_register()) {
+		return false;
 	}
 	extern u_int64_t opt_silence_detect_after_answer;
 	if(opt_ignore_rtp_after_bye || opt_ignore_rtp_after_bye_confirmed ||
@@ -13143,7 +13300,35 @@ static inline bool sip_packet_needs_rtp_sync(packet_s_process *packetS) {
 	   opt_ignore_rtp_before_connect || opt_silence_detect_after_answer) {
 		return true;
 	}
-	return false;
+	if(packetS->parseContents.contentLength == 0 ||
+	   (packetS->parseContents.contentLength < 0 &&
+	    packetS->parseContents.doubleEndLine &&
+	    packetS->parseContents.doubleEndLine + packetS->parseContents.doubleEndLineSize >=
+	    packetS->data_() + packetS->sipDataOffset + packetS->sipDataLen)) {
+		return false;
+	}
+	// Fast path: standard offer/answer methods with a body almost always carry SDP;
+	// avoid Content-Type header scanning (gettag_sip/strcasestr) on the hot SIP path.
+	if(m == INVITE || m == RES18X || m == RES182 || m == RES2XX || m == RES2XX_INVITE ||
+	   m == ACK || m == UPDATE || m == PRACK) {
+		return true;
+	}
+	return sip_body_is_sdp_slow(packetS);
+}
+
+static bool mgcp_packet_may_have_sdp(packet_s_process *packetS) __attribute__((noinline));
+static bool mgcp_packet_may_have_sdp(packet_s_process *packetS) {
+	const char *data = packetS->data_();
+	int datalen = packetS->datalen_();
+	if(!data || datalen <= 4) {
+		return false;
+	}
+	const char *sdp = (const char*)memmem(data, datalen, "\r\n\r\n", 4);
+	if(sdp && (sdp - data) + 4 < datalen) {
+		return true;
+	}
+	sdp = (const char*)memmem(data, datalen, "\n\n", 2);
+	return sdp && (sdp - data) + 2 < datalen;
 }
 
 void PreProcessPacket::process_SIP_EXTEND(packet_s_process *packetS) {
@@ -13168,12 +13353,16 @@ void PreProcessPacket::process_SIP_EXTEND(packet_s_process *packetS) {
 		packetS->blockstore_addflag(102 /*pb lock flag*/);
 		if(use_sip_rtp_sync()) {
 			packetS->mark_sip_rtp_sync();
+		} else {
+			packetS->complete_sip_rtp_sync();
 		}
 		preProcessPacket[ppt_pp_find_call]->push_packet(packetS);
 	} else if(packetS->typeContentIsMgcp()) {
 		//packetS->blockstore_addflag(102 /*pb lock flag*/);
-		if(use_sip_rtp_sync()) {
+		if(use_sip_rtp_sync() && mgcp_packet_may_have_sdp(packetS)) {
 			packetS->mark_sip_rtp_sync();
+		} else {
+			packetS->complete_sip_rtp_sync();
 		}
 		preProcessPacket[ppt_pp_find_call]->push_packet(packetS);
 	} else if(packetS->typeContentIsIpFixQos()) {
@@ -13322,7 +13511,7 @@ void PreProcessPacket::process_PROCESS_CALL(packet_s_process *packetS, int threa
 			packetS->block_store->setVoipPacket(packetS->block_store_index);
 		}
 		handle_skinny(packetS->header_pt, packetS->packet, packetS->saddr_(), packetS->source_(), packetS->daddr_(), packetS->dest_(), packetS->data_(), packetS->datalen_(), packetS->dataoffset_(),
-			      get_pcap_handle(packetS->handle_index), packetS->dlt, packetS->sensor_id_(), packetS->sensor_ip);
+			      get_pcap_handle(packetS->handle_index), packetS->dlt, packetS->sensor_id_(), packetS->sensor_ip, packetS->sip_rtp_sync_seq);
 	} else if(packetS->typeContentIsMgcp()) {
 		if(opt_ipaccount && packetS->block_store) {
 			packetS->block_store->setVoipPacket(packetS->block_store_index);
@@ -13870,7 +14059,7 @@ void PreProcessPacket::process_websocket(packet_s_process **packetS_ref, packet_
 	bool allocWsData;
 	u_char *ws_data = ws.decodeData(&allocWsData);
 	if(ws_data) {
-		newPacketS = packetS->clone(ws_data, ws.getDataLength());
+		newPacketS = packetS->clone(ws_data, ws.getDataLength(), true);
 		#if WEBSOCKET_CLONE_PACKETS
 		string call_id;
 		unsigned long l;
@@ -13880,7 +14069,7 @@ void PreProcessPacket::process_websocket(packet_s_process **packetS_ref, packet_
 			call_id = string(s, l);
 			char call_id_clone_first_char = call_id[0];
 			for(unsigned i = 0; i < WEBSOCKET_CLONE_PACKETS; i++) {
-				newPacketS_clone[i] = packetS->clone(ws_data, ws.getDataLength());
+				newPacketS_clone[i] = packetS->clone(ws_data, ws.getDataLength(), true);
 				u_char *call_id_clone = (u_char*)memmem(newPacketS_clone[i]->data_(), newPacketS_clone[i]->datalen_(), call_id.c_str(), call_id.length());
 				if(call_id_clone) {
 					++call_id_clone_first_char;
@@ -14155,6 +14344,12 @@ ProcessRtpPacket::ProcessRtpPacket(eType type, int indexThread) {
 					  &this->hash_next_threads[i].thread_handle, NULL, _ProcessRtpPacket_nextThreadFunction, arg, __FILE__, __LINE__);
 		}
 	}
+	this->calls = 0;
+	this->last_rtp_rh_thread_operation_at = 0;
+	if(type == hash) {
+		this->rtp_wait_buffer.init();
+		g_sip_rtp_sync.set_rtp_wait_target(this);
+	}
 	vm_pthread_create((string("t2 rtp preprocess ") + (type == hash ? "hash" : "distribute")).c_str(),
 			  &this->out_thread_handle, NULL, _ProcessRtpPacket_outThreadFunction, this, __FILE__, __LINE__);
 	#if EXPERIMENTAL_CHECK_TID_IN_PUSH
@@ -14162,12 +14357,11 @@ ProcessRtpPacket::ProcessRtpPacket(eType type, int indexThread) {
 	last_race_log[0] = 0;
 	last_race_log[1] = 0;
 	#endif
-	this->calls = 0;
-	this->last_rtp_rh_thread_operation_at = 0;
 }
 
 ProcessRtpPacket::~ProcessRtpPacket() {
 	terminate();
+	this->rtp_wait_buffer.term();
 	for(unsigned int i = 0; i < this->qring_length; i++) {
 		delete this->qring[i];
 	}
@@ -14182,6 +14376,167 @@ ProcessRtpPacket::~ProcessRtpPacket() {
 		sem_destroy(&this->sem_items_ready);
 	}
 	delete [] this->hash_find_flag;
+}
+
+void ProcessRtpPacket::destroy_batch_packets(packet_s_process_0 **packets, unsigned count) {
+	for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+		packet_s_process_0 *packetS = packets[batch_index];
+		packets[batch_index] = NULL;
+		if(packetS) {
+			PACKET_S_PROCESS_DESTROY(&packetS);
+		}
+	}
+}
+
+inline void ProcessRtpPacket::account_batch_packets_in(batch_packet_s_process *batch, unsigned count) {
+	if(if_unlikely(sverb.sniffer_threads_ext > 1 && thread_data)) {
+		for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+			thread_data->inc_packets_in(batch->batch[batch_index]->header_pt->caplen);
+		}
+	}
+}
+
+inline void ProcessRtpPacket::release_qring_batch(batch_packet_s_process *batch, bool check_realloc) {
+	if(check_realloc && batch_length_high_traffic_need && batch->max_count < opt_batch_length_rtp_high_traffic) {
+		batch->realloc(opt_batch_length_rtp_high_traffic);
+	}
+	batch->count = 0;
+	batch->required_sip_seq = 0;
+	__SYNC_NULL(batch->used);
+	__SYNC_INCR(this->readit, this->qring_length);
+	this->wake_free.notify();
+}
+
+void ProcessRtpPacket::sRtpWaitBuffer::init() {
+	if(this->ring) {
+		this->term();
+	}
+	extern int opt_t2_boost_direct_rtp_max_queue_length_ms;
+	this->max_ms = opt_t2_boost_direct_rtp_max_queue_length_ms > 0 ?
+		       (unsigned)opt_t2_boost_direct_rtp_max_queue_length_ms : 2000u;
+	this->cap = INIT_CAP;
+	this->ring = new FILE_LINE(0) sItem[this->cap];
+	memset(this->ring, 0, sizeof(sItem) * this->cap);
+	this->head = 0;
+	this->tail = 0;
+	VM_ATOMIC_STORE_RELAXED(this->count, 0u);
+	this->last_pkt_time_us = 0;
+}
+
+void ProcessRtpPacket::sRtpWaitBuffer::term() {
+	if(!this->ring) {
+		return;
+	}
+	while(this->count > 0) {
+		sItem &item = this->ring[this->head];
+		if(item.batch_obj && item.count > 0) {
+			ProcessRtpPacket::destroy_batch_packets(item.batch_obj->batch, item.count);
+		}
+		this->pop_head();
+	}
+	for(unsigned i = 0; i < this->cap; i++) {
+		if(this->ring[i].batch_obj) {
+			delete this->ring[i].batch_obj;
+			this->ring[i].batch_obj = NULL;
+		}
+	}
+	delete [] this->ring;
+	this->ring = NULL;
+	this->cap = 0;
+	this->head = 0;
+	this->tail = 0;
+	VM_ATOMIC_STORE_RELAXED(this->count, 0u);
+	this->last_pkt_time_us = 0;
+}
+
+void ProcessRtpPacket::sRtpWaitBuffer::grow() {
+	unsigned new_cap = this->cap * 2;
+	sItem *new_ring = new FILE_LINE(0) sItem[new_cap];
+	memset(new_ring, 0, sizeof(sItem) * new_cap);
+	unsigned mask = this->cap - 1;
+	for(unsigned i = 0; i < this->cap; i++) {
+		new_ring[i] = this->ring[(this->head + i) & mask];
+	}
+	delete [] this->ring;
+	this->ring = new_ring;
+	this->cap = new_cap;
+	this->head = 0;
+	this->tail = this->count;
+}
+
+void ProcessRtpPacket::sRtpWaitBuffer::enqueue(ProcessRtpPacket *owner, batch_packet_s_process *src_batch, unsigned batch_count) {
+	if(if_unlikely(this->count >= this->cap)) {
+		if(this->cap < MAX_BATCHES) {
+			this->grow();
+		} else {
+			this->drain_one(owner, true);
+		}
+	}
+	sItem &dst = this->ring[this->tail];
+	if(if_unlikely(!dst.batch_obj)) {
+		dst.batch_obj = new FILE_LINE(0) batch_packet_s_process(src_batch->max_count);
+	} else if(if_unlikely(dst.batch_obj->max_count < src_batch->max_count)) {
+		dst.batch_obj->realloc(src_batch->max_count);
+	}
+	// O(1) pointer swap: zero packet copying and zero steady-state allocations.
+	packet_s_process_0 **tmp_arr = dst.batch_obj->batch;
+	unsigned tmp_max = dst.batch_obj->max_count;
+	dst.batch_obj->batch = src_batch->batch;
+	dst.batch_obj->max_count = src_batch->max_count;
+	src_batch->batch = tmp_arr;
+	src_batch->max_count = tmp_max;
+
+	dst.count = batch_count;
+	dst.required_sip_seq = src_batch->required_sip_seq;
+	dst.enqueue_ms = getTimeMS_rdtsc();
+	dst.last_pkt_time_us = batch_count ? dst.batch_obj->batch[batch_count - 1]->getTimeUS() : 0;
+	if(dst.last_pkt_time_us > this->last_pkt_time_us) {
+		this->last_pkt_time_us = dst.last_pkt_time_us;
+	}
+	src_batch->count = 0;
+	src_batch->required_sip_seq = 0;
+
+	this->tail = (this->tail + 1) & (this->cap - 1);
+	unsigned next_count = this->count + 1;
+	VM_ATOMIC_STORE_RELEASE(this->count, next_count);
+}
+
+bool ProcessRtpPacket::sRtpWaitBuffer::drain_one(ProcessRtpPacket *owner, bool force_all) {
+	while(this->count > 0) {
+		sItem &f = this->ring[this->head];
+		if(is_terminating()) {
+			ProcessRtpPacket::destroy_batch_packets(f.batch_obj->batch, f.count);
+			this->pop_head();
+			continue;
+		}
+		bool ready = force_all || g_sip_rtp_sync.is_done(f.required_sip_seq);
+		if(!ready) {
+			u_int64_t now_ms = getTimeMS_rdtsc();
+			bool wall_expired = this->max_ms > 0 && now_ms >= f.enqueue_ms + this->max_ms;
+			bool pkt_expired = this->max_ms > 0 && f.last_pkt_time_us > 0 &&
+					   this->last_pkt_time_us >= f.last_pkt_time_us + (u_int64_t)this->max_ms * 1000ULL;
+			bool cap_full = this->is_full();
+			if(wall_expired || pkt_expired || cap_full) {
+				if((opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) && calltable) {
+					calltable->applyHashModifyQueue(true, true, true);
+				}
+				ready = true;
+			}
+		}
+		if(!ready) {
+			return false;
+		}
+		extern bool opt_hash_modify_queue_force_flush_on_sip_sync;
+		if(opt_hash_modify_queue_force_flush_on_sip_sync &&
+		   (opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) && calltable &&
+		   if_unlikely(calltable->hasPendingOrApplyingHashModifyQueue())) {
+			calltable->applyHashModifyQueue(true, true, true);
+		}
+		owner->rtp_batch(f.batch_obj, f.count);
+		this->pop_head();
+		return true;
+	}
+	return false;
 }
 
 bool ProcessRtpPacket::_push_packet__new_batch(u_int64_t time_us, packet_s_process_0 **packetS_ref) {
@@ -14205,6 +14560,9 @@ bool ProcessRtpPacket::_push_packet__new_batch(u_int64_t time_us, packet_s_proce
 			if(is_terminating()) {
 				PACKET_S_PROCESS_DESTROY(packetS_ref);
 				return(false);
+			}
+			if(this->type == hash) {
+				g_sip_rtp_sync.wake.notify_all();
 			}
 			uint32_t wake_tok = this->wake_free.prepare_sleep();
 			if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
@@ -14243,8 +14601,240 @@ void ProcessRtpPacket::_push_packet__push_batch() {
 	__SYNC_SET(qring_active_push_item->used);
 	__SYNC_INCR(this->writeit, this->qring_length);
 	this->wake_filled.notify();
+	if(this->type == hash && this->qring_length > 1) {
+		unsigned next_w = (this->writeit + 1) % this->qring_length;
+		if(if_unlikely(ATOMIC_LOAD(this->qring[next_w]->used) == 1 ||
+			       ATOMIC_LOAD(this->qring[this->writeit]->used) == 1)) {
+			g_sip_rtp_sync.wake.notify_all();
+		}
+	}
 	qring_push_index = 0;
 	qring_push_index_count = 0;
+}
+
+void ProcessRtpPacket::sRtpWaitBuffer::process_next(ProcessRtpPacket *owner, bool &did_work, bool &need_flush_downstream) {
+	extern bool opt_hash_modify_queue_force_flush_on_sip_sync;
+	if(opt_hash_modify_queue_force_flush_on_sip_sync && (opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) && calltable) {
+		calltable->applyHashModifyQueue(true, true, true);
+	}
+	// Drain all ready batches from qring into rtp_wait_buffer first (O(1) pointer swap)
+	// so ppt_detach never blocks on the 4-batch qring while we process queued RTP batches.
+	while(ATOMIC_LOAD(owner->qring[owner->readit]->used) == 1) {
+		__sync_synchronize();
+		batch_packet_s_process *batch = owner->qring[owner->readit];
+		unsigned batch_count = batch->count;
+		owner->account_batch_packets_in(batch, batch_count);
+		if(is_terminating()) {
+			ProcessRtpPacket::destroy_batch_packets(batch->batch, batch_count);
+		} else {
+			this->enqueue(owner, batch, batch_count);
+		}
+		owner->release_qring_batch(batch, true);
+		if(this->is_full()) {
+			break;
+		}
+	}
+	if(this->drain_one(owner, false)) {
+		did_work = true;
+		need_flush_downstream = true;
+	}
+}
+
+bool ProcessRtpPacket::sRtpWaitBuffer::wait_or_enqueue(ProcessRtpPacket *owner, batch_packet_s_process *batch, unsigned batch_count, bool &did_work, bool &need_flush_downstream) {
+	extern bool opt_hash_modify_queue_force_flush_on_sip_sync;
+	extern unsigned int opt_push_batch_limit_ms;
+	const u_int32_t req = batch->required_sip_seq;
+	const bool hq_enabled = (opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) && calltable;
+	const bool force_hq_cfg = opt_hash_modify_queue_force_flush_on_sip_sync && hq_enabled;
+	if(force_hq_cfg && if_unlikely(calltable->hasPendingOrApplyingHashModifyQueue())) {
+		calltable->applyHashModifyQueue(true, true, true);
+		if(g_sip_rtp_sync.is_done(req)) {
+			return true;
+		}
+	}
+	// Short spin (matches HEAD's 32-iter wait_for spin); skip spinning in non-force mode when
+	// hash_modify_queue is already waiting out its millisecond timer.
+	if(opt_hash_modify_queue_force_flush_on_sip_sync || !calltable || !calltable->hasPendingHashModifyQueue()) {
+		for(int sp = 0; sp < 32; sp++) {
+			__ASM_PAUSE;
+			if(g_sip_rtp_sync.is_done(req)) {
+				return true;
+			}
+		}
+	}
+	// While qring still has spare slots before filling up, wait inline on g_sip_rtp_sync.wake
+	// (isolated from wake_filled so SIP completions and ppt_detach never bounce cache lines).
+	// When qring fills to offload_slot (1 free slot left), ppt_detach wakes g_sip_rtp_sync.wake
+	// and we offload to rtp_wait_buffer so ppt_detach never stalls.
+	if(owner->qring_length > 1) {
+		const unsigned offload_slot = (owner->readit + (owner->qring_length > 2 ? owner->qring_length - 2 : 1)) % owner->qring_length;
+		if(ATOMIC_LOAD(owner->qring[offload_slot]->used) == 0) {
+			u_int64_t wait_start_ms = 0;
+			const u_int64_t flush_delay_ms = opt_push_batch_limit_ms ? opt_push_batch_limit_ms : 10;
+			unsigned iter = 0;
+			while(!owner->term_processRtp && !is_terminating()) {
+				if(!opt_hash_modify_queue_force_flush_on_sip_sync && hq_enabled) {
+					calltable->applyHashModifyQueue(true);
+				}
+				if(g_sip_rtp_sync.is_done(req)) {
+					return true;
+				}
+				if(ATOMIC_LOAD(owner->qring[offload_slot]->used) == 1) {
+					break;
+				}
+				unsigned int timeout_us = 1000U;
+				bool long_hq_wait = false;
+				if(!opt_hash_modify_queue_force_flush_on_sip_sync && hq_enabled) {
+					u_int64_t hq_rem_ms = 0;
+					if(calltable->getHashModifyQueueWaitMs(&hq_rem_ms)) {
+						if(hq_rem_ms == 0) {
+							calltable->applyHashModifyQueue(true, true, true);
+							if(g_sip_rtp_sync.is_done(req)) {
+								return true;
+							}
+							timeout_us = 100U;
+						} else {
+							long_hq_wait = true;
+							timeout_us = (unsigned int)(hq_rem_ms > 50 ? 50000U : hq_rem_ms * 1000U);
+						}
+					}
+				}
+				if(if_unlikely(iter > 0 || long_hq_wait)) {
+					u_int64_t now_ms = getTimeMS_rdtsc();
+					if(!wait_start_ms) {
+						wait_start_ms = now_ms;
+					} else if(this->max_ms > 0 && now_ms >= wait_start_ms + this->max_ms) {
+						if(hq_enabled) {
+							calltable->applyHashModifyQueue(true, true, true);
+						}
+						return true;
+					}
+					if(need_flush_downstream && (long_hq_wait || now_ms >= wait_start_ms + flush_delay_ms)) {
+						owner->flushDownstream();
+						need_flush_downstream = false;
+					}
+					if(this->max_ms > 0) {
+						u_int64_t exp_ms = wait_start_ms + this->max_ms;
+						if(now_ms >= exp_ms) {
+							continue;
+						}
+						u_int64_t rem_exp_us = (exp_ms - now_ms) * 1000ULL;
+						if(rem_exp_us < timeout_us) {
+							timeout_us = (unsigned int)rem_exp_us;
+						}
+					}
+				}
+				if(timeout_us == 0) {
+					timeout_us = 100U;
+				}
+				uint32_t wake_tok = g_sip_rtp_sync.wake.prepare_sleep();
+				if(ATOMIC_LOAD(owner->qring[offload_slot]->used) == 0 &&
+				   !owner->term_processRtp &&
+				   !is_terminating() &&
+				   !g_sip_rtp_sync.is_done(req)) {
+					g_sip_rtp_sync.wake.sleep_if_marked(wake_tok, timeout_us);
+				} else {
+					g_sip_rtp_sync.wake.cancel_sleep();
+				}
+				++iter;
+			}
+			if(is_terminating()) {
+				ProcessRtpPacket::destroy_batch_packets(batch->batch, batch_count);
+				owner->release_qring_batch(batch, false);
+				return false;
+			}
+		}
+	}
+	this->enqueue(owner, batch, batch_count);
+	owner->release_qring_batch(batch, true);
+	if(g_sip_rtp_sync.is_done(this->front().required_sip_seq) &&
+	   this->drain_one(owner, false)) {
+		did_work = true;
+		need_flush_downstream = true;
+	}
+	return false;
+}
+
+void ProcessRtpPacket::sRtpWaitBuffer::sleep_until_ready(ProcessRtpPacket *owner, bool &need_flush_downstream) {
+	extern bool opt_hash_modify_queue_force_flush_on_sip_sync;
+	extern unsigned int opt_push_batch_limit_ms;
+	bool hq_managed_here = opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms;
+	u_int64_t hq_rem_ms = 0;
+	bool has_hq = hq_managed_here && calltable && calltable->getHashModifyQueueWaitMs(&hq_rem_ms);
+	if(has_hq && (hq_rem_ms == 0 || opt_hash_modify_queue_force_flush_on_sip_sync)) {
+		calltable->applyHashModifyQueue(true, true, true);
+		return;
+	}
+	sItem &f = this->front();
+	unsigned int timeout_us = has_hq ?
+		(unsigned int)(hq_rem_ms > 50 ? 50000U : hq_rem_ms * 1000U) :
+		2000U;
+	u_int64_t now_ms = getTimeMS_rdtsc();
+	if(this->max_ms > 0) {
+		u_int64_t exp_ms = f.enqueue_ms + this->max_ms;
+		if(now_ms >= exp_ms) {
+			return;
+		}
+		u_int64_t rem_exp_us = (exp_ms - now_ms) * 1000ULL;
+		if(rem_exp_us < timeout_us) {
+			timeout_us = (unsigned int)rem_exp_us;
+		}
+	}
+	if(timeout_us == 0) {
+		timeout_us = 100U;
+	}
+	u_int64_t flush_delay_ms = opt_push_batch_limit_ms ? opt_push_batch_limit_ms : 10;
+	bool long_hq_wait = !opt_hash_modify_queue_force_flush_on_sip_sync && has_hq;
+	if(need_flush_downstream && !is_terminating() && (long_hq_wait || now_ms >= f.enqueue_ms + flush_delay_ms)) {
+		owner->flushDownstream();
+		need_flush_downstream = false;
+	}
+	u_int32_t front_req = f.required_sip_seq;
+	uint32_t wake_tok = owner->wake_filled.prepare_sleep();
+	if(ATOMIC_LOAD(owner->qring[owner->readit]->used) != 1 &&
+	   !owner->term_processRtp &&
+	   !is_terminating() &&
+	   !g_sip_rtp_sync.is_done(front_req)) {
+		owner->wake_filled.sleep_if_marked(wake_tok, timeout_us);
+	} else {
+		owner->wake_filled.cancel_sleep();
+	}
+}
+
+void ProcessRtpPacket::sRtpWaitBuffer::flush_on_exit(ProcessRtpPacket *owner, bool &need_flush_downstream) {
+	if(!is_terminating()) {
+		if((opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) && calltable) {
+			calltable->applyHashModifyQueue(true, true, true);
+		}
+		while(ATOMIC_LOAD(owner->qring[owner->readit]->used) == 1) {
+			__sync_synchronize();
+			batch_packet_s_process *batch = owner->qring[owner->readit];
+			unsigned batch_count = batch->count;
+			owner->account_batch_packets_in(batch, batch_count);
+			this->enqueue(owner, batch, batch_count);
+			owner->release_qring_batch(batch, false);
+		}
+		if(!this->empty()) {
+			if((opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) && calltable) {
+				calltable->applyHashModifyQueue(true, true, true);
+			}
+			while(this->drain_one(owner, true)) {
+				need_flush_downstream = true;
+			}
+		}
+		if(need_flush_downstream) {
+			owner->flushDownstream();
+		}
+	} else {
+		while(ATOMIC_LOAD(owner->qring[owner->readit]->used) == 1) {
+			__sync_synchronize();
+			batch_packet_s_process *batch = owner->qring[owner->readit];
+			unsigned batch_count = batch->count;
+			ProcessRtpPacket::destroy_batch_packets(batch->batch, batch_count);
+			owner->release_qring_batch(batch, false);
+		}
+		while(this->drain_one(owner, false)) {}
+	}
 }
 
 void *ProcessRtpPacket::outThreadFunction() {
@@ -14256,7 +14846,9 @@ void *ProcessRtpPacket::outThreadFunction() {
 	bool need_flush_downstream = false;
 	u_int64_t last_fused_flush_ms = getTimeMS_rdtsc();
 	while(!this->term_processRtp) {
-		if(opt_t2_boost_ht_hash_queue && this->type == hash) {
+		extern bool opt_hash_modify_queue_force_flush_on_sip_sync;
+		if(opt_t2_boost_ht_hash_queue && this->type == hash &&
+		   (!opt_hash_modify_queue_force_flush_on_sip_sync || ATOMIC_LOAD(this->qring[this->readit]->used) != 1)) {
 			calltable->applyHashModifyQueue(true);
 		}
 		if(this->process_rtp_packets_hash_next_threads_mod && this->type == hash) {
@@ -14267,33 +14859,37 @@ void *ProcessRtpPacket::outThreadFunction() {
 			}
 			this->process_rtp_packets_hash_next_threads_mod = 0;
 		}
-		if(ATOMIC_LOAD(this->qring[this->readit]->used) == 1) {
+		bool did_work = false;
+		if(if_unlikely(this->type == hash && !this->rtp_wait_buffer.empty())) {
+			this->rtp_wait_buffer.process_next(this, did_work, need_flush_downstream);
+		} else if(ATOMIC_LOAD(this->qring[this->readit]->used) == 1) {
 			__sync_synchronize();
 			batch_packet_s_process *batch = this->qring[this->readit];
 			unsigned count = batch->count;
-			if(sverb.sniffer_threads_ext > 1 && thread_data) {
-				for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-					thread_data->inc_packets_in(batch->batch[batch_index]->header_pt->caplen);
-				}
-			}
-			if(is_terminating()) {
-				for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-					packet_s_process_0 *packetS = batch->batch[batch_index];
-					batch->batch[batch_index] = NULL;
-					PACKET_S_PROCESS_DESTROY(&packetS);
-				}
+			this->account_batch_packets_in(batch, count);
+			if(if_unlikely(is_terminating())) {
+				ProcessRtpPacket::destroy_batch_packets(batch->batch, count);
+				this->release_qring_batch(batch, false);
 			} else {
-				this->rtp_batch(batch, count);
+				bool batch_ready = true;
+				if(this->type == hash && !g_sip_rtp_sync.is_done(batch->required_sip_seq)) {
+					batch_ready = this->rtp_wait_buffer.wait_or_enqueue(this, batch, count, did_work, need_flush_downstream);
+				}
+				if(if_likely(batch_ready)) {
+					extern bool opt_hash_modify_queue_force_flush_on_sip_sync;
+					if(this->type == hash && opt_hash_modify_queue_force_flush_on_sip_sync &&
+					   (opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) && calltable &&
+					   if_unlikely(calltable->hasPendingOrApplyingHashModifyQueue())) {
+						calltable->applyHashModifyQueue(true, true, true);
+					}
+					this->rtp_batch(batch, count);
+					this->release_qring_batch(batch, true);
+					did_work = true;
+					need_flush_downstream = true;
+				}
 			}
-			if(batch_length_high_traffic_need && batch->max_count < opt_batch_length_rtp_high_traffic) {
-				batch->realloc(opt_batch_length_rtp_high_traffic);
-			}
-			batch->count = 0;
-			batch->required_sip_seq = 0;
-			__SYNC_NULL(batch->used);
-			__SYNC_INCR(this->readit, this->qring_length);
-			this->wake_free.notify();
-			need_flush_downstream = true;
+		}
+		if(did_work) {
 			bool fused_rd = (this->type == hash && process_rtp_packets_distribute_threads_use == 0);
 			if(fused_rd && rtp_threads) {
 				extern unsigned int opt_push_batch_limit_ms;
@@ -14327,6 +14923,8 @@ void *ProcessRtpPacket::outThreadFunction() {
 					last_rtp_threads_push = now_s;
 				}
 			}
+		} else if(if_unlikely(this->type == hash && !this->rtp_wait_buffer.empty())) {
+			this->rtp_wait_buffer.sleep_until_ready(this, need_flush_downstream);
 		} else {
 			for(int sp = 0; sp < 16 && ATOMIC_LOAD(this->qring[this->readit]->used) != 1; sp++) {
 				__ASM_PAUSE;
@@ -14336,6 +14934,19 @@ void *ProcessRtpPacket::outThreadFunction() {
 				unsigned int timeout_us = need_flush_downstream ?
 					(opt_push_batch_limit_ms ? opt_push_batch_limit_ms * 1000U : 10000U) :
 					50000U;
+				if(opt_t2_boost_ht_hash_queue && this->type == hash && calltable) {
+					u_int64_t hq_rem_ms = 0;
+					if(calltable->getHashModifyQueueWaitMs(&hq_rem_ms)) {
+						if(hq_rem_ms == 0) {
+							calltable->applyHashModifyQueue(true, true, true);
+							continue;
+						}
+						unsigned int hq_us = (unsigned int)(hq_rem_ms > 50 ? 50000U : hq_rem_ms * 1000U);
+						if(hq_us < timeout_us) {
+							timeout_us = hq_us;
+						}
+					}
+				}
 				uint32_t wake_tok = this->wake_filled.prepare_sleep();
 				if(ATOMIC_LOAD(this->qring[this->readit]->used) != 1 && !this->term_processRtp) {
 					this->wake_filled.sleep_if_marked(wake_tok, timeout_us);
@@ -14349,7 +14960,10 @@ void *ProcessRtpPacket::outThreadFunction() {
 			}
 		}
 	}
-	if(opt_t2_boost_ht_hash_queue && this->type == hash && calltable) {
+	if(this->type == hash) {
+		this->rtp_wait_buffer.flush_on_exit(this, need_flush_downstream);
+	}
+	if((opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) && this->type == hash && calltable) {
 		calltable->applyHashModifyQueue(true, true, true);
 	}
 	syslog(LOG_NOTICE, "stop ProcessRtpPacket out thread %s/%i", this->getNameTypeThread().c_str(), this->outThreadId);
@@ -14444,13 +15058,15 @@ void *ProcessRtpPacket::nextThreadFunction(int next_thread_index_plus) {
 	extern string opt_sched_pol_rtp_prep;
 	pthread_set_priority(opt_sched_pol_rtp_prep);
 	unsigned int usleepCounter = 0;
-	while(!this->term_processRtp) {
-		s_hash_next_thread *hash_thread = &this->hash_next_threads[next_thread_index_plus - 1];
-		s_hash_thread_data *hash_thread_data = &hash_thread->hash_data;
+	s_hash_next_thread *hash_thread = &this->hash_next_threads[next_thread_index_plus - 1];
+	s_hash_thread_data *hash_thread_data = &hash_thread->hash_data;
+	while(!hash_thread->terminate) {
 		if(opt_process_rtp_packets_hash_next_thread_sem_sync) {
-			sem_wait(&hash_thread->sem_sync);
+			if(sem_wait(&hash_thread->sem_sync) != 0) {
+				continue;
+			}
 		} else {
-			while(!this->term_processRtp && !hash_thread_data->data_ready && !hash_thread->terminate) {
+			while(!hash_thread_data->data_ready && !hash_thread->terminate) {
 				extern unsigned int opt_rtp_batch_usleep;
 				if(opt_rtp_batch_usleep) {
 					USLEEP(opt_rtp_batch_usleep);
@@ -14460,10 +15076,10 @@ void *ProcessRtpPacket::nextThreadFunction(int next_thread_index_plus) {
 			}
 			hash_thread_data->data_ready = 0;
 		}
-		if(this->term_processRtp || hash_thread->terminate) {
+		if(hash_thread->terminate && !hash_thread_data->processing) {
 			break;
 		}
-		if(hash_thread_data->batch) {
+		if(hash_thread_data->processing && hash_thread_data->batch) {
 			unsigned batch_index_start = hash_thread_data->start;
 			unsigned batch_index_end = hash_thread_data->end;
 			unsigned batch_index_skip = hash_thread_data->skip;
@@ -14519,15 +15135,7 @@ void *ProcessRtpPacket::nextThreadFunction(int next_thread_index_plus) {
 
 void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) {
 	if(type == hash) {
-		if(batch->required_sip_seq > 0) {
-			u_int32_t req = batch->required_sip_seq;
-			if(if_unlikely(sSipRtpSync::is_before(ATOMIC_LOAD(g_sip_rtp_sync.completed_seq), req))) {
-				g_sip_rtp_sync.wait_for(req, &this->term_processRtp);
-			}
-			if(opt_t2_boost_ht_hash_queue || hash_modify_queue_length_ms) {
-				calltable->applyHashModifyQueue(true, true, true);
-			}
-		} else if(opt_t2_boost_ht_hash_queue && opt_pipeline_v2 && (!opt_t2_boost_direct_rtp || !use_sip_rtp_sync())) {
+		if(opt_t2_boost_ht_hash_queue && opt_pipeline_v2 && (!opt_t2_boost_direct_rtp || !use_sip_rtp_sync())) {
 			calltable->applyHashModifyQueue(true, true, true);
 		}
 		int _process_rtp_packets_hash_next_threads = this->process_rtp_packets_hash_next_threads;
@@ -14537,7 +15145,7 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 		memset((void*)this->hash_find_flag, 0, count * sizeof(this->hash_find_flag[0]));
 		// Reader slots of Calltable::calls_hash_rwlock (cDistributedRWLock) are acquired per-chunk
 		// inside hash_next_threads / main thread (zero shared cache-line writes on the RTP read path).
-		if(this->hash_next_threads[0].thread_handle) {
+		if(this->hash_next_threads[0].thread_handle && !this->term_processRtp) {
 			if(ENABLE_DTLS_QUEUE_LOCKLESS) {
 				u_int64_t time_ms = getTimeMS_rdtsc();
 				if(time_ms > dtls_queue.last_cleanup_ms + dtls_queue.cleanup_interval_ms) {
@@ -15001,7 +15609,7 @@ double ProcessRtpPacket::getCpuUsagePerc(int nextThreadIndexPlus, int pstatDataI
 }
 
 void ProcessRtpPacket::terminate() {
-	this->term_processRtp = true;
+	VM_ATOMIC_STORE_RELEASE(this->term_processRtp, true);
 	this->wake_filled.notify_all();
 	this->wake_free.notify_all();
 	g_sip_rtp_sync.wake.notify_all();
@@ -15010,21 +15618,12 @@ void ProcessRtpPacket::terminate() {
 		sem_post(&this->sem_qring_filled_count);
 		sem_post(&this->sem_qring_free_count);
 	}
-	if(type == hash && opt_process_rtp_packets_hash_next_thread_sem_sync == 2) {
-		if(opt_use_sem_items_ready) {
-			for(unsigned int i = 0; i < this->qring_batch_item_length; i++) {
-				sem_post(&this->sem_items_ready);
-			}
-		}
-		for(int i = 0; i < this->process_rtp_packets_hash_next_threads; i++) {
-			if(this->hash_next_threads[i].sem_done_inited) {
-				sem_post(&this->hash_next_threads[i].sem_done);
-			}
-		}
-	}
 	if(this->out_thread_handle) {
 		pthread_join(this->out_thread_handle, NULL);
 		this->out_thread_handle = 0;
+	}
+	if(this->type == hash) {
+		g_sip_rtp_sync.set_rtp_wait_target(NULL);
 	}
 	for(int i = 0; i < this->process_rtp_packets_hash_next_threads; i++) {
 		if(this->hash_next_threads[i].thread_handle) {

@@ -183,50 +183,128 @@ extern bool sip_data_subst;
 extern int opt_t2_boost_direct_rtp;
 extern int opt_pipeline_v2;
 
-// Cache-line isolated in-order SIP-to-RTP packet synchronization ring ensuring RTP never races ahead
-// of prior SIP call setup even with multiple parallel SIP worker threads, without a blind delay queue.
-// Uses wrap-safe 32-bit sequence IDs (0 reserved as untracked/free) for tear-free loads on 32-bit i686 too.
+// Lightweight lock-free-read in-order SIP-to-RTP synchronization ring ensuring RTP never races ahead
+// of prior SIP/SDP writes into Calltable::calls_hash, without blocking ppt_detach on ring saturation.
+// Define SIP_RTP_SYNC_RING_SIZE_FIX to a power-of-two slot count (default 4096) for the fixed-size
+// inline ring; comment out or compile with -DSIP_RTP_SYNC_RING_SIZE_FIX=0 for the dynamic
+// generational ring (1024 -> 2048 -> 4096 -> 8192 -> 16384).
+class ProcessRtpPacket;
+
+#ifndef SIP_RTP_SYNC_RING_SIZE_FIX
+#define SIP_RTP_SYNC_RING_SIZE_FIX 4096
+#endif
 struct sSipRtpSync {
-	static const unsigned RING_SIZE = 1024;
-	static const unsigned RING_MASK = RING_SIZE - 1;
 	struct sSlot {
-		volatile u_int32_t seq_id;
 		volatile int32_t pending;
-		char _pad[VM_CACHELINE_SIZE - sizeof(u_int32_t) - sizeof(int32_t)];
+		char _pad[VM_CACHELINE_SIZE - sizeof(int32_t)];
 	};
-	static inline u_int32_t next_id(u_int32_t seq) {
-		++seq;
-		return seq ? seq : 1;
-	}
-	static inline bool is_before(u_int32_t a, u_int32_t b) {
-		return (int32_t)(a - b) < 0;
-	}
-	char _pad0[VM_CACHELINE_SIZE];
+#if defined(SIP_RTP_SYNC_RING_SIZE_FIX) && (SIP_RTP_SYNC_RING_SIZE_FIX) > 0
+	static const unsigned RING_SIZE = SIP_RTP_SYNC_RING_SIZE_FIX;
+	static const unsigned RING_MASK = RING_SIZE - 1u;
+	typedef char _ring_size_pow2_check[(RING_SIZE >= 4u && (RING_SIZE & (RING_SIZE - 1u)) == 0u) ? 1 : -1];
+	char _pad_open[VM_CACHELINE_SIZE];
 	volatile u_int32_t open_seq;
 	volatile u_int32_t last_sealed_seq;
 	volatile int open_has_sip;
-	char _pad1[VM_CACHELINE_SIZE - 2 * sizeof(u_int32_t) - sizeof(int)];
+	char _pad_completed[VM_CACHELINE_SIZE];
 	volatile u_int32_t completed_seq;
-	char _pad2[VM_CACHELINE_SIZE - sizeof(u_int32_t)];
+	ProcessRtpPacket *rtp_wait_target;
+	char _pad_seal_lock[VM_CACHELINE_SIZE];
 	cPaddedSpinLock _seal_lock;
+	char _pad_adv_lock[VM_CACHELINE_SIZE];
 	cPaddedSpinLock _advance_lock;
 	cAdaptiveWake wake;
+	char _pad_slots[VM_CACHELINE_SIZE];
 	sSlot slots[RING_SIZE];
 	sSipRtpSync();
 	u_int32_t acquire_packet() __attribute__((noinline));
 	u_int32_t seal_for_rtp_batch() __attribute__((noinline));
-	void advance_completed() __attribute__((noinline));
-	void wait_for(u_int32_t req, const volatile bool *term_flag) __attribute__((noinline, cold));
-	inline void add_ref(u_int32_t seq) {
-		sSlot *s = &slots[seq & RING_MASK];
-		__sync_add_and_fetch(&s->pending, 1);
+	void on_slot_empty() __attribute__((noinline));
+	void set_rtp_wait_target(ProcessRtpPacket *target) __attribute__((noinline, cold));
+	static inline bool is_before(u_int32_t a, u_int32_t b) {
+		return (int32_t)(a - b) < 0;
 	}
-	inline void release_ref(u_int32_t seq) {
-		sSlot *s = &slots[seq & RING_MASK];
-		if(__sync_sub_and_fetch(&s->pending, 1) == 0) {
-			advance_completed();
+	inline bool is_done(u_int32_t req) const {
+		return !req || !is_before(ATOMIC_LOAD(completed_seq), req);
+	}
+	inline void add_ref(u_int32_t seq) {
+		__sync_add_and_fetch(&slots[seq & RING_MASK].pending, 1);
+	}
+	inline void release_ref(u_int32_t seq, int32_t count = 1) {
+		if(__sync_sub_and_fetch(&slots[seq & RING_MASK].pending, count) == 0) {
+			on_slot_empty();
 		}
 	}
+private:
+	bool advance_completed_locked();
+#else
+	static const unsigned INIT_RING_SIZE = 1024;
+	static const unsigned MAX_RING_GENS = 5; // 1024, 2048, 4096, 8192, 16384
+	static const unsigned SEQ_GEN_SHIFT = 29;
+	static const u_int32_t SEQ_RAW_MASK = (1u << SEQ_GEN_SHIFT) - 1u;
+	static inline unsigned seq_gen(u_int32_t seq) {
+		return (unsigned)(seq >> SEQ_GEN_SHIFT);
+	}
+	static inline u_int32_t seq_raw(u_int32_t seq) {
+		return seq & SEQ_RAW_MASK;
+	}
+	static inline u_int32_t make_seq(unsigned gen, u_int32_t raw) {
+		return ((u_int32_t)gen << SEQ_GEN_SHIFT) | (raw & SEQ_RAW_MASK);
+	}
+	static inline unsigned gen_size(unsigned gen) {
+		return INIT_RING_SIZE << gen;
+	}
+	static inline u_int32_t next_raw(u_int32_t raw) {
+		raw = (raw + 1u) & SEQ_RAW_MASK;
+		return raw ? raw : 1u;
+	}
+	static inline bool is_before(u_int32_t a, u_int32_t b) {
+		return (int32_t)((a - b) << (32 - SEQ_GEN_SHIFT)) < 0;
+	}
+	char _pad_tables[VM_CACHELINE_SIZE];
+	sSlot * volatile tables[MAX_RING_GENS];
+	volatile u_int32_t gen_start_raw[MAX_RING_GENS];
+	char _pad_open[VM_CACHELINE_SIZE];
+	volatile u_int32_t open_seq;
+	volatile u_int32_t last_sealed_seq;
+	volatile int open_has_sip;
+	unsigned open_gen;
+	char _pad_completed[VM_CACHELINE_SIZE];
+	volatile u_int32_t completed_seq;
+	unsigned completed_gen;
+	ProcessRtpPacket *rtp_wait_target;
+	char _pad_seal_lock[VM_CACHELINE_SIZE];
+	cPaddedSpinLock _seal_lock;
+	char _pad_adv_lock[VM_CACHELINE_SIZE];
+	cPaddedSpinLock _advance_lock;
+	cAdaptiveWake wake;
+	sSlot init_slots[INIT_RING_SIZE];
+	sSipRtpSync();
+	~sSipRtpSync();
+	u_int32_t acquire_packet() __attribute__((noinline));
+	u_int32_t seal_for_rtp_batch() __attribute__((noinline));
+	void on_slot_empty() __attribute__((noinline));
+	void set_rtp_wait_target(ProcessRtpPacket *target) __attribute__((noinline, cold));
+	inline bool is_done(u_int32_t req) const {
+		return !req || !is_before(ATOMIC_LOAD(completed_seq), req);
+	}
+	inline sSlot *slot_for(u_int32_t seq) {
+		unsigned g = seq_gen(seq);
+		sSlot *tbl = ATOMIC_LOAD(tables[g]);
+		return &tbl[seq & (gen_size(g) - 1u)];
+	}
+	inline void add_ref(u_int32_t seq) {
+		__sync_add_and_fetch(&slot_for(seq)->pending, 1);
+	}
+	inline void release_ref(u_int32_t seq, int32_t count = 1) {
+		if(__sync_sub_and_fetch(&slot_for(seq)->pending, count) == 0) {
+			on_slot_empty();
+		}
+	}
+private:
+	bool advance_completed_locked();
+	sSlot *alloc_next_gen_locked(unsigned next_gen, u_int32_t start_raw) __attribute__((noinline, cold));
+#endif
 };
 extern sSipRtpSync g_sip_rtp_sync;
 
@@ -1245,8 +1323,8 @@ struct packet_s_process : public packet_s_process_0 {
 		}
 		return(0);
 	}
-	packet_s_process *clone();
-	packet_s_process *clone(u_char *newData, unsigned newDataLength);
+	packet_s_process *clone(bool inherit_sip_sync = false);
+	packet_s_process *clone(u_char *newData, unsigned newDataLength, bool inherit_sip_sync = false);
 	inline void rebase_parse_contents(packet_s_process *orig) {
 		if(orig->parseContents.parseDataPtr == orig->data_() + orig->sipDataOffset) {
 			parseContents.parseDataPtr = data_() + sipDataOffset;

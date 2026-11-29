@@ -890,6 +890,7 @@ bool opt_disable_rtp_seq_check = false;
 bool opt_rtp_seq_dupl_skip_ext = false;
 int opt_hash_modify_queue_length_ms = 0;
 int opt_hash_modify_queue_length_ms_high_traffic = 50;
+bool opt_hash_modify_queue_force_flush_on_sip_sync = true;
 int hash_modify_queue_length_ms;
 bool opt_disable_process_sdp = false;
 
@@ -7681,6 +7682,7 @@ void cConfig::addConfigItems() {
 					expert();
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("hash_queue_length_ms", &opt_hash_modify_queue_length_ms));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("hash_queue_length_ms_high_traffic", &opt_hash_modify_queue_length_ms_high_traffic));
+					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("hash_queue_force_flush_on_sip_sync", &opt_hash_modify_queue_force_flush_on_sip_sync));
 					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("disable_process_sdp", &opt_disable_process_sdp));
 					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("conference_processing", &opt_conference_processing));
 					addConfigItem(new FILE_LINE(0) cConfigItem_string("conference_uri", &opt_conference_uri));

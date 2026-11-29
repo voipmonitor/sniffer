@@ -1464,7 +1464,8 @@ int Call::add_ip_port(CallBranch *c_branch,
 bool Call::refresh_data_ip_port(CallBranch *c_branch,
 				vmIP addr, vmPort port, struct timeval *ts, 
 				list<srtp_crypto_config> *srtp_crypto_config_list, string *srtp_fingerprint,
-				int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime) {
+				int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime,
+				u_int32_t sip_seq) {
 	for(int i = 0; i < c_branch->ipport_n; i++) {
 		if(c_branch->ip_port[i].addr == addr && c_branch->ip_port[i].port == port) {
 			// reinit rtpmap
@@ -1520,7 +1521,7 @@ bool Call::refresh_data_ip_port(CallBranch *c_branch,
 				}
 				c_branch->ip_port[i].sdp_flags = sdp_flags;
 				c_branch->ip_port[i].ptime = ptime;
-				calltable->hashRefresh(addr, port, c_branch, sdp_flags);
+				calltable->hashRefresh(addr, port, c_branch, sdp_flags, sip_seq);
 			}
 			if(sdp_flags.protocol == sdp_proto_srtp) {
 				c_branch->ip_port[i].setSrtp();
@@ -1546,7 +1547,7 @@ void Call::add_ip_port_hash(CallBranch *c_branch,
 			    list<srtp_crypto_config> *srtp_crypto_config_list, string *srtp_fingerprint,
 			    char *to, char *to_uri, char *domain_to, char *domain_to_uri, char *branch,
 			    int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime,
-			    bool skip_close_check_due_to_reverse_direction) {
+			    bool skip_close_check_due_to_reverse_direction, u_int32_t sip_seq) {
 	if(c_branch->end_call_rtp) {
 		return;
 	}
@@ -1559,11 +1560,11 @@ void Call::add_ip_port_hash(CallBranch *c_branch,
 			    c_branch->ip_port[sessidIndex].port != port ||
 			    c_branch->ip_port[sessidIndex].iscaller != iscaller)) {
 				((Calltable*)calltable)->hashRemove(c_branch, c_branch->ip_port[sessidIndex].addr, c_branch->ip_port[sessidIndex].port);
-				((Calltable*)calltable)->hashAdd(addr, port, getTimeUS(ts), c_branch, iscaller, 0, sdp_flags, type_addr);
+				((Calltable*)calltable)->hashAdd(addr, port, getTimeUS(ts), c_branch, iscaller, 0, sdp_flags, type_addr, sip_seq);
 				if(opt_rtcp) {
 					((Calltable*)calltable)->hashRemove(c_branch, c_branch->ip_port[sessidIndex].addr, c_branch->ip_port[sessidIndex].port.inc(), true);
 					if(!sdp_flags.rtcp_mux && !sdp_flags.is_mt_application()) {
-						((Calltable*)calltable)->hashAdd(addr, port.inc(), getTimeUS(ts), c_branch, iscaller, 1, sdp_flags, type_addr);
+						((Calltable*)calltable)->hashAdd(addr, port.inc(), getTimeUS(ts), c_branch, iscaller, 1, sdp_flags, type_addr, sip_seq);
 					}
 				}
 				//cout << "change ip/port for sessid " << sessid << " ip:" << addr.getString() << "/" << this->ip_port[sessidIndex].addr.getString() << " port:" << port << "/" <<  this->ip_port[sessidIndex].port << endl;
@@ -1577,7 +1578,7 @@ void Call::add_ip_port_hash(CallBranch *c_branch,
 			}
 			this->refresh_data_ip_port(c_branch, addr, port, ts, 
 						   srtp_crypto_config_list, srtp_fingerprint,
-						   iscaller, rtpmap, sdp_flags, ptime);
+						   iscaller, rtpmap, sdp_flags, ptime, sip_seq);
 			return;
 		}
 	}
@@ -1587,9 +1588,9 @@ void Call::add_ip_port_hash(CallBranch *c_branch,
 			     to, to_uri, domain_to, domain_to_uri, branch,
 			     iscaller, rtpmap, sdp_flags, ptime,
 			     skip_close_check_due_to_reverse_direction) != -1) {
-		((Calltable*)calltable)->hashAdd(addr, port, getTimeUS(ts), c_branch, iscaller, 0, sdp_flags, type_addr);
+		((Calltable*)calltable)->hashAdd(addr, port, getTimeUS(ts), c_branch, iscaller, 0, sdp_flags, type_addr, sip_seq);
 		if(opt_rtcp && !sdp_flags.rtcp_mux) {
-			((Calltable*)calltable)->hashAdd(addr, port.inc(), getTimeUS(ts), c_branch, iscaller, 1, sdp_flags, type_addr);
+			((Calltable*)calltable)->hashAdd(addr, port.inc(), getTimeUS(ts), c_branch, iscaller, 1, sdp_flags, type_addr, sip_seq);
 		}
 	}
 }
@@ -12515,6 +12516,7 @@ Calltable::Calltable(SqlDb *sqlDb) {
 	hash_modify_queue.reserve(1024);
 	hash_modify_queue_apply.reserve(1024);
 	hash_modify_queue_begin_ms = 0;
+	hash_modify_queue_begin_ms_lo = 0;
 	hash_modify_queue_pending = 0;
 	hash_modify_queue_applying = 0;
 	_sync_lock_hash_modify_queue.init();
@@ -12574,10 +12576,23 @@ Calltable::~Calltable() {
 		delete [] chc_threads;
 	}
 	
+	for(size_t i = 0; i < hash_modify_queue.size(); i++) {
+		if(hash_modify_queue[i].sip_seq) {
+			g_sip_rtp_sync.release_ref(hash_modify_queue[i].sip_seq);
+		}
+	}
+	hash_modify_queue.clear();
+	for(size_t i = 0; i < hash_modify_queue_apply.size(); i++) {
+		if(hash_modify_queue_apply[i].sip_seq) {
+			g_sip_rtp_sync.release_ref(hash_modify_queue_apply[i].sip_seq);
+		}
+	}
+	hash_modify_queue_apply.clear();
+	
 };
 
 /* add node to hash. collisions are linked list of nodes*/
-void Calltable::hashAdd(vmIP addr, vmPort port, u_int64_t time_us, CallBranch *c_branch, int iscaller, int is_rtcp, s_sdp_flags sdp_flags, u_int8_t type_addr) {
+void Calltable::hashAdd(vmIP addr, vmPort port, u_int64_t time_us, CallBranch *c_branch, int iscaller, int is_rtcp, s_sdp_flags sdp_flags, u_int8_t type_addr, u_int32_t sip_seq) {
  
 	if(sverb.hash_rtp
 	   #if CALL_DEBUG_RTP
@@ -12630,6 +12645,7 @@ void Calltable::hashAdd(vmIP addr, vmPort port, u_int64_t time_us, CallBranch *c
 		hmd.sdp_flags = sdp_flags;
 		hmd.use_hash_queue_counter = true;
 		hmd.type_addr = type_addr;
+		hmd.sip_seq = sip_seq;
 		enqueueHashModify(hmd);
 	} else {
 		_hashAdd(addr, port, TIME_US_TO_S(time_us), c_branch, iscaller, is_rtcp, sdp_flags, type_addr);
@@ -12639,7 +12655,7 @@ void Calltable::hashAdd(vmIP addr, vmPort port, u_int64_t time_us, CallBranch *c
 	
 }
  
-void Calltable::hashRefresh(vmIP addr, vmPort port, CallBranch *c_branch, s_sdp_flags sdp_flags) {
+void Calltable::hashRefresh(vmIP addr, vmPort port, CallBranch *c_branch, s_sdp_flags sdp_flags, u_int32_t sip_seq) {
 	if(useHashModifyQueue()) {
 		sHashModifyData hmd;
 		hmd.oper = hmo_refresh;
@@ -12648,6 +12664,7 @@ void Calltable::hashRefresh(vmIP addr, vmPort port, CallBranch *c_branch, s_sdp_
 		hmd.c_branch = c_branch;
 		hmd.sdp_flags = sdp_flags;
 		hmd.use_hash_queue_counter = false;
+		hmd.sip_seq = sip_seq;
 		enqueueHashModify(hmd);
 	} else {
 		u_int32_t h = tuplehash(addr.getHashNumber(), port);
@@ -12941,6 +12958,7 @@ void Calltable::hashRemove(CallBranch *c_branch, vmIP addr, vmPort port, bool rt
 		hmd.is_rtcp = rtcp;
 		hmd.ignore_rtcp_check = ignore_rtcp_check;
 		hmd.use_hash_queue_counter = useHashQueueCounter;
+		hmd.sip_seq = 0;
 		enqueueHashModify(hmd);
 	} else {
 		_hashRemove(c_branch, addr, port, rtcp, ignore_rtcp_check);
@@ -12989,6 +13007,7 @@ Calltable::hashRemove(CallBranch *c_branch, bool useHashQueueCounter) {
 		hmd.oper = hmo_remove_call;
 		hmd.c_branch = c_branch;
 		hmd.use_hash_queue_counter = useHashQueueCounter;
+		hmd.sip_seq = 0;
 		enqueueHashModify(hmd);
 		return(-1);
 	} else {
@@ -13046,11 +13065,29 @@ Calltable::useHashModifyQueue() const {
 	return(hash_modify_queue_length_ms && !is_terminating() && (!opt_t2_boost_ht_hash_queue || processRtpPacketHash != NULL));
 }
 
+static inline u_int32_t
+hash_modify_queue_ms_lo(u_int64_t ms) {
+	u_int32_t lo = (u_int32_t)ms;
+	return lo ? lo : 1u;
+}
+
 void
 Calltable::enqueueHashModify(const sHashModifyData &hmd) {
+	extern bool opt_hash_modify_queue_force_flush_on_sip_sync;
+	// When force_flush_on_sip_sync is enabled, rh forces applyHashModifyQueue() once after
+	// SIP processing finishes (completed_seq >= req). Deferring apply until SIP completes
+	// avoids extra sip_seq add_ref/release_ref, eliminates premature wakeups mid-INVITE
+	// (between RTP and RTCP hashAdd), and batches all SDP entries under a single hash lock.
+	const bool track_sip_seq = hmd.sip_seq && !opt_hash_modify_queue_force_flush_on_sip_sync;
+	if(track_sip_seq) {
+		g_sip_rtp_sync.add_ref(hmd.sip_seq);
+	}
 	bool need_apply = false;
 	lock_hash_modify_queue();
 	hash_modify_queue.push_back(hmd);
+	if(!track_sip_seq) {
+		hash_modify_queue.back().sip_seq = 0;
+	}
 	if(hmd.use_hash_queue_counter) {
 		__SYNC_INC(hmd.c_branch->call->lifecycle.hash_queue_counter);
 	}
@@ -13058,6 +13095,7 @@ Calltable::enqueueHashModify(const sHashModifyData &hmd) {
 	if(!hash_modify_queue_begin_ms) {
 		now_ms = getTimeMS_rdtsc();
 		hash_modify_queue_begin_ms = now_ms;
+		VM_ATOMIC_STORE_RELEASE(hash_modify_queue_begin_ms_lo, hash_modify_queue_ms_lo(now_ms));
 	}
 	VM_ATOMIC_STORE_RELEASE(hash_modify_queue_pending, (unsigned int)hash_modify_queue.size());
 	if(!opt_t2_boost_ht_hash_queue) {
@@ -13074,12 +13112,46 @@ Calltable::enqueueHashModify(const sHashModifyData &hmd) {
 	}
 }
 
+bool
+Calltable::getHashModifyQueueWaitMs(u_int64_t *remaining_ms_out) const {
+	if(!hash_modify_queue_length_ms || ATOMIC_LOAD(hash_modify_queue_pending) == 0u) {
+		if(remaining_ms_out) {
+			*remaining_ms_out = 0;
+		}
+		return false;
+	}
+	if(remaining_ms_out) {
+		u_int32_t begin_lo = ATOMIC_LOAD(hash_modify_queue_begin_ms_lo);
+		if(!begin_lo) {
+			*remaining_ms_out = (u_int64_t)hash_modify_queue_length_ms;
+		} else {
+			int32_t elapsed = (int32_t)((u_int32_t)getTimeMS_rdtsc() - begin_lo);
+			if(elapsed < 0) {
+				*remaining_ms_out = (u_int64_t)hash_modify_queue_length_ms;
+			} else if(elapsed >= hash_modify_queue_length_ms) {
+				*remaining_ms_out = 0;
+			} else {
+				*remaining_ms_out = (u_int64_t)(hash_modify_queue_length_ms - elapsed);
+			}
+		}
+	}
+	return true;
+}
+
 void
 Calltable::applyHashModifyQueue(bool setBegin, bool use_lock_calls_hash, bool force) {
 	// Fast lockless skip when idle: check pending BEFORE applying (paired with full fence below)
 	// so a force=true caller never skips while another thread is mid-apply.
 	if(if_likely(ATOMIC_LOAD(hash_modify_queue_pending) == 0u)) {
 		if(if_likely(ATOMIC_LOAD(hash_modify_queue_applying) == 0u)) {
+			return;
+		}
+	}
+	// Fast lockless timer skip for non-forced callers so high-rate RTP batches never take
+	// _sync_lock_hash_modify_apply / _sync_lock_hash_modify_queue while waiting out hash_queue_length_ms.
+	if(!force && hash_modify_queue_length_ms) {
+		u_int32_t begin_lo = ATOMIC_LOAD(hash_modify_queue_begin_ms_lo);
+		if(begin_lo && (int32_t)((u_int32_t)getTimeMS_rdtsc() - begin_lo) < hash_modify_queue_length_ms) {
 			return;
 		}
 	}
@@ -13092,15 +13164,19 @@ Calltable::applyHashModifyQueue(bool setBegin, bool use_lock_calls_hash, bool fo
 			hash_modify_queue_apply.clear();
 			hash_modify_queue.swap(hash_modify_queue_apply);
 			hash_modify_queue_begin_ms = 0;
+			VM_ATOMIC_STORE_RELEASE(hash_modify_queue_begin_ms_lo, 0u);
 			VM_ATOMIC_STORE_RELEASE(hash_modify_queue_applying, 1u);
 			__sync_synchronize();
 			VM_ATOMIC_STORE_RELEASE(hash_modify_queue_pending, 0u);
 			do_apply = true;
 		} else if(!hash_modify_queue_begin_ms && setBegin) {
-			hash_modify_queue_begin_ms = getTimeMS_rdtsc();
+			u_int64_t now_ms = getTimeMS_rdtsc();
+			hash_modify_queue_begin_ms = now_ms;
+			VM_ATOMIC_STORE_RELEASE(hash_modify_queue_begin_ms_lo, hash_modify_queue_ms_lo(now_ms));
 		}
 	} else {
 		hash_modify_queue_begin_ms = 0;
+		VM_ATOMIC_STORE_RELEASE(hash_modify_queue_begin_ms_lo, 0u);
 		VM_ATOMIC_STORE_RELEASE(hash_modify_queue_pending, 0u);
 	}
 	unlock_hash_modify_queue();
@@ -13131,6 +13207,25 @@ Calltable::applyHashModifyQueue(bool setBegin, bool use_lock_calls_hash, bool fo
 		}
 		if(use_lock_calls_hash) {
 			unlock_calls_hash();
+		}
+		u_int32_t last_release_seq = 0;
+		int32_t last_release_cnt = 0;
+		for(size_t i = 0; i < n; i++) {
+			u_int32_t seq = hash_modify_queue_apply[i].sip_seq;
+			if(seq) {
+				if(seq == last_release_seq) {
+					++last_release_cnt;
+				} else {
+					if(last_release_seq) {
+						g_sip_rtp_sync.release_ref(last_release_seq, last_release_cnt);
+					}
+					last_release_seq = seq;
+					last_release_cnt = 1;
+				}
+			}
+		}
+		if(last_release_seq) {
+			g_sip_rtp_sync.release_ref(last_release_seq, last_release_cnt);
 		}
 		hash_modify_queue_apply.clear();
 		VM_ATOMIC_STORE_RELEASE(hash_modify_queue_applying, 0u);
@@ -15837,11 +15932,14 @@ void Call::addPrematureResponse(packet_s_process *packetS, sCseq cseq) {
 	sip_aux.premature_responses->push_back(item);
 }
 
-void Call::processPrematureResponses(bool batch_process, sCseq cseq) {
+void Call::processPrematureResponses(bool batch_process, sCseq cseq, const packet_s_process *src_packet) {
 	if(sip_aux.premature_responses) {
 		extern void process_packet_sip_call(packet_s_process *packetS, bool batch_process);
 		for(list<sPrematureResponse>::iterator iter = sip_aux.premature_responses->begin(); iter != sip_aux.premature_responses->end(); ) {
 			if(iter->cseq == cseq) {
+				if(src_packet && src_packet->sip_rtp_sync_seq) {
+					iter->packet->clone_sip_rtp_sync_from(src_packet);
+				}
 				process_packet_sip_call(iter->packet, batch_process);
 				PACKET_S_PROCESS_DESTROY(&iter->packet);
 				iter = sip_aux.premature_responses->erase(iter);
@@ -15889,7 +15987,7 @@ bool Call::addPrematureResponseByFromTag(packet_s_process *packetS, const char *
 	return(true);
 }
 
-void Call::processPrematureResponsesByFromTag(bool batch_process, const char *from_tag) {
+void Call::processPrematureResponsesByFromTag(bool batch_process, const char *from_tag, const packet_s_process *src_packet) {
 	if(sip_aux.premature_responses_by_from_tag) {
 		extern void process_packet_sip_call(packet_s_process *packetS, bool batch_process);
 		list<sPrematureResponseByFromTag> items;
@@ -15906,6 +16004,9 @@ void Call::processPrematureResponsesByFromTag(bool batch_process, const char *fr
 			sip_aux.premature_responses_by_from_tag = NULL;
 		}
 		for(list<sPrematureResponseByFromTag>::iterator iter = items.begin(); iter != items.end(); iter++) {
+			if(src_packet && src_packet->sip_rtp_sync_seq) {
+				iter->packet->clone_sip_rtp_sync_from(src_packet);
+			}
 			process_packet_sip_call(iter->packet, batch_process);
 			PACKET_S_PROCESS_DESTROY(&iter->packet);
 		}

@@ -2383,6 +2383,11 @@ public:
 		wake_free.notify_all();
 		wake_filled.notify_all();
 	}
+	inline void wakeIfRtpWaiting() {
+		if(if_unlikely(rtp_wait_buffer.has_waiting())) {
+			wake_filled.notify();
+		}
+	}
 	static void autoStartProcessRtpPacket();
 	void addRtpRhThread();
 	void removeRtpRhThread();
@@ -2425,6 +2430,71 @@ public:
 		if(calls > 0) __SYNC_DEC(calls);
 	}
 private:
+	struct sRtpWaitBuffer {
+		inline sRtpWaitBuffer()
+			: count(0), ring(NULL), cap(0), head(0), tail(0), max_ms(0), last_pkt_time_us(0) {
+		}
+		inline ~sRtpWaitBuffer() {
+			if(ring) {
+				term();
+			}
+		}
+		inline bool has_waiting() const {
+			return ATOMIC_LOAD(count) > 0;
+		}
+		inline bool empty() const {
+			return count == 0;
+		}
+		void init() __attribute__((noinline, cold));
+		void term() __attribute__((noinline, cold));
+		void process_next(ProcessRtpPacket *owner, bool &did_work, bool &need_flush_downstream) __attribute__((noinline, cold));
+		bool wait_or_enqueue(ProcessRtpPacket *owner, batch_packet_s_process *batch, unsigned batch_count, bool &did_work, bool &need_flush_downstream) __attribute__((noinline));
+		void sleep_until_ready(ProcessRtpPacket *owner, bool &need_flush_downstream) __attribute__((noinline, cold));
+		void flush_on_exit(ProcessRtpPacket *owner, bool &need_flush_downstream) __attribute__((noinline, cold));
+	private:
+		static const unsigned INIT_CAP = 16;
+		static const unsigned MAX_BATCHES = 65536;
+		struct sItem {
+			batch_packet_s_process *batch_obj;
+			unsigned count;
+			u_int32_t required_sip_seq;
+			u_int64_t enqueue_ms;
+			u_int64_t last_pkt_time_us;
+		};
+		inline bool is_full() const {
+			return count >= MAX_BATCHES;
+		}
+		inline sItem &front() {
+			return ring[head];
+		}
+		inline void pop_head() {
+			sItem &f = ring[head];
+			f.count = 0;
+			f.required_sip_seq = 0;
+			unsigned next_count = count - 1;
+			if(next_count == 0) {
+				head = 0;
+				tail = 0;
+				last_pkt_time_us = 0;
+			} else {
+				head = (head + 1) & (cap - 1);
+			}
+			VM_ATOMIC_STORE_RELEASE(count, next_count);
+		}
+		void grow() __attribute__((noinline, cold));
+		void enqueue(ProcessRtpPacket *owner, batch_packet_s_process *src_batch, unsigned batch_count) __attribute__((noinline, cold));
+		bool drain_one(ProcessRtpPacket *owner, bool force_all) __attribute__((noinline, cold));
+		sRtpWaitBuffer(const sRtpWaitBuffer &);
+		sRtpWaitBuffer &operator=(const sRtpWaitBuffer &);
+		char _pad_wait[VM_CACHELINE_SIZE];
+		volatile unsigned count;
+		sItem *ring;
+		unsigned cap;
+		unsigned head;
+		unsigned tail;
+		unsigned max_ms;
+		u_int64_t last_pkt_time_us;
+	};
 	void *outThreadFunction();
 	void *nextThreadFunction(int next_thread_index_plus);
 	template<bool SemConsumeMode>
@@ -2438,6 +2508,9 @@ private:
 	void createNextHashThread();
 	void termNextHashThread();
 	void flushDownstream();
+	static void destroy_batch_packets(packet_s_process_0 **packets, unsigned count) __attribute__((noinline, cold));
+	inline void account_batch_packets_in(batch_packet_s_process *batch, unsigned count);
+	inline void release_qring_batch(batch_packet_s_process *batch, bool check_realloc);
 public:
 	eType type;
 	int indexThread;
@@ -2462,7 +2535,7 @@ private:
 	sem_t sem_qring_filled_count;
 	pthread_t out_thread_handle;
 	pstat_data threadPstatData[2][2];
-	bool term_processRtp;
+	volatile bool term_processRtp;
 	s_hash_next_thread hash_next_threads[MAX_PROCESS_RTP_PACKET_HASH_NEXT_THREADS];
 	sem_t sem_items_ready;
 	char _pad_active_threads[64];
@@ -2480,6 +2553,8 @@ private:
 	cThreadMonitor::sThread *thread_data;
 	u_int32_t last_rtp_rh_thread_operation_at;
 	static u_int32_t last_rtp_rd_thread_operation_at;
+	sRtpWaitBuffer rtp_wait_buffer;
+friend struct sRtpWaitBuffer;
 friend inline void *_ProcessRtpPacket_outThreadFunction(void *arg);
 friend inline void *_ProcessRtpPacket_nextThreadFunction(void *arg);
 };

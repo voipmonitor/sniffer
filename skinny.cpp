@@ -1409,13 +1409,13 @@ Call *new_skinny_channel(int state, char */*data*/, int /*datalen*/, struct pcap
 }
 
 Call *handle_skinny2(pcap_pkthdr *header, const u_char *packet, vmIP saddr, vmPort source, vmIP daddr, vmPort dest, char *data, int datalen, int dataoffset,
-		     pcap_t *handle, int dlt, int sensor_id, vmIP sensor_ip);
+		     pcap_t *handle, int dlt, int sensor_id, vmIP sensor_ip, u_int32_t sip_seq = 0);
 
 
 u_int64_t _handle_skinny_counter_all;
 u_int64_t _handle_skinny_counter_next_iterate;
 void *handle_skinny(pcap_pkthdr *header, const u_char *packet, vmIP saddr, vmPort source, vmIP daddr, vmPort dest, char *data, int datalen, int dataoffset,
-		    pcap_t *handle, int dlt, int sensor_id, vmIP sensor_ip) {
+		    pcap_t *handle, int dlt, int sensor_id, vmIP sensor_ip, u_int32_t sip_seq) {
 	++_handle_skinny_counter_all;
 	int remain = datalen;
 	int counter = 0;
@@ -1426,7 +1426,7 @@ void *handle_skinny(pcap_pkthdr *header, const u_char *packet, vmIP saddr, vmPor
 			++_handle_skinny_counter_next_iterate;
 		}
 		//cycle through all PDUs in one message
-		Call *call = handle_skinny2(header, packet, saddr, source, daddr, dest, data, datalen, dataoffset, handle, dlt, sensor_id, sensor_ip);
+		Call *call = handle_skinny2(header, packet, saddr, source, daddr, dest, data, datalen, dataoffset, handle, dlt, sensor_id, sensor_ip, sip_seq);
 		if(call) {
 			save_calls[call] = true;
 		}
@@ -1454,7 +1454,7 @@ void *handle_skinny(pcap_pkthdr *header, const u_char *packet, vmIP saddr, vmPor
 }
 
 Call *handle_skinny2(pcap_pkthdr *header, const u_char *packet, vmIP saddr, vmPort source, vmIP daddr, vmPort dest, char *data, int datalen, int dataoffset,
-		     pcap_t *handle, int dlt, int sensor_id, vmIP sensor_ip) {
+		     pcap_t *handle, int dlt, int sensor_id, vmIP sensor_ip, u_int32_t sip_seq) {
 
 	// printf("counter[%lu]\n", _handle_skinny_counter_all);
 
@@ -1874,7 +1874,7 @@ Call *handle_skinny2(pcap_pkthdr *header, const u_char *packet, vmIP saddr, vmPo
 					       NULL, NULL, false, 
 					       NULL, NULL,
 					       NULL, NULL, NULL, NULL, NULL,
-					       (c_branch->sipcallerdip_reverse ? c_branch->sipcalledip[0] : c_branch->sipcallerip[0]) == saddr, rtpmap, s_sdp_flags(), 0);
+					       (c_branch->sipcallerdip_reverse ? c_branch->sipcalledip[0] : c_branch->sipcallerip[0]) == saddr, rtpmap, s_sdp_flags(), 0, false, sip_seq);
 		}
 		}
 		break;
@@ -2081,7 +2081,7 @@ Call *handle_skinny2(pcap_pkthdr *header, const u_char *packet, vmIP saddr, vmPo
 					       NULL, NULL, false, 
 					       NULL, NULL,
 					       NULL, NULL, NULL, NULL, NULL,
-					       (c_branch->sipcallerdip_reverse ? c_branch->sipcalledip[0] : c_branch->sipcallerip[0]) == saddr, rtpmap, s_sdp_flags(), 0);
+					       (c_branch->sipcallerdip_reverse ? c_branch->sipcalledip[0] : c_branch->sipcallerip[0]) == saddr, rtpmap, s_sdp_flags(), 0, false, sip_seq);
 			calltable->add_to_skinny_ipTuples(saddr, daddr, call);
 		}
 		}

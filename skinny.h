@@ -87,6 +87,6 @@
 
 
 void *handle_skinny(pcap_pkthdr *, const u_char *, vmIP, vmPort, vmIP, vmPort, char *, int, int,
-		    pcap_t *handle, int dlt, int sensor_id, vmIP sensor_ip);
+		    pcap_t *handle, int dlt, int sensor_id, vmIP sensor_ip, u_int32_t sip_seq = 0);
 
 #endif

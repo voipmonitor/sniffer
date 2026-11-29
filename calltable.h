@@ -2909,14 +2909,15 @@ public:
 	bool refresh_data_ip_port(CallBranch *c_branch,
 				  vmIP addr, vmPort port, struct timeval *ts, 
 				  list<srtp_crypto_config> *srtp_crypto_config_list, string *rtp_fingerprint,
-				  int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime);
+				  int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime,
+				  u_int32_t sip_seq = 0);
 	void add_ip_port_hash(CallBranch *c_branch,
 			      vmIP sip_src_addr, vmIP addr, ip_port_call_info::eTypeAddr type_addr, vmPort port, struct timeval *ts, 
 			      char *sessid, char *sdp_label, bool multipleSdpMedia, 
 			      list<srtp_crypto_config> *srtp_crypto_config_list, string *rtp_fingerprint,
 			      char *to, char *to_uri, char *domain_to, char *domain_to_uri, char *branch,
 			      int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime,
-			      bool skip_close_check_due_to_reverse_direction = false);
+			      bool skip_close_check_due_to_reverse_direction = false, u_int32_t sip_seq = 0);
 	void cancel_ip_port_hash(CallBranch *c_branch, vmIP sip_src_addr, char *to, char *branch);
 	
 	/**
@@ -4209,10 +4210,10 @@ public:
 	}
 	
 	void addPrematureResponse(packet_s_process *packetS, sCseq cseq);
-	void processPrematureResponses(bool batch_process, sCseq cseq);
+	void processPrematureResponses(bool batch_process, sCseq cseq, const packet_s_process *src_packet = NULL);
 	void processPrematureRegisterResponses(sCseq cseq);
 	bool addPrematureResponseByFromTag(packet_s_process *packetS, const char *from_tag);
-	void processPrematureResponsesByFromTag(bool batch_process, const char *from_tag);
+	void processPrematureResponsesByFromTag(bool batch_process, const char *from_tag, const packet_s_process *src_packet = NULL);
 	inline bool existsPrematureResponsesByFromTag() {
 		return(sip_aux.premature_responses_by_from_tag != NULL);
 	}
@@ -4657,6 +4658,7 @@ private:
 		s_sdp_flags sdp_flags;
 		bool use_hash_queue_counter;
 		u_int8_t type_addr;
+		u_int32_t sip_seq;
 	};
 	struct sChcThreadData {
 		pthread_t thread;
@@ -5263,10 +5265,10 @@ public:
 	 * @brief add call to hash table
 	 *
 	*/
-	void hashAdd(vmIP addr, vmPort port, u_int64_t time_us, CallBranch *c_branch, int iscaller, int isrtcp, s_sdp_flags sdp_flags, u_int8_t type_addr = 0);
+	void hashAdd(vmIP addr, vmPort port, u_int64_t time_us, CallBranch *c_branch, int iscaller, int isrtcp, s_sdp_flags sdp_flags, u_int8_t type_addr = 0, u_int32_t sip_seq = 0);
 	inline void _hashAdd(vmIP addr, vmPort port, long int time_s, CallBranch *c_branch, int iscaller, int isrtcp, s_sdp_flags sdp_flags, u_int8_t type_addr = 0, bool use_lock = true);
 	void _hashAddExt(vmIP addr, vmPort port, long int time_s, CallBranch *c_branch, int iscaller, int isrtcp, s_sdp_flags sdp_flags, u_int8_t type_addr = 0, bool use_lock = true);
-	void hashRefresh(vmIP addr, vmPort port, CallBranch *c_branch, s_sdp_flags sdp_flags);
+	void hashRefresh(vmIP addr, vmPort port, CallBranch *c_branch, s_sdp_flags sdp_flags, u_int32_t sip_seq = 0);
 	inline void _hashRefresh(vmIP addr, vmPort port, CallBranch *c_branch, s_sdp_flags sdp_flags);
 
 	/**
@@ -5386,6 +5388,13 @@ public:
 	int hashRemoveForce(CallBranch *c_branch);
 	inline int _hashRemove(CallBranch *c_branch, bool use_lock = true);
 	void applyHashModifyQueue(bool setBegin, bool use_lock_calls_hash = true, bool force = false);
+	bool getHashModifyQueueWaitMs(u_int64_t *remaining_ms_out) const;
+	inline bool hasPendingHashModifyQueue() const {
+		return ATOMIC_LOAD(hash_modify_queue_pending) != 0u;
+	}
+	inline bool hasPendingOrApplyingHashModifyQueue() const {
+		return ATOMIC_LOAD(hash_modify_queue_pending) != 0u || ATOMIC_LOAD(hash_modify_queue_applying) != 0u;
+	}
 	bool useHashModifyQueue() const;
 	void enqueueHashModify(const sHashModifyData &hmd);
 	string getHashStats();
@@ -5503,6 +5512,7 @@ private:
 	vector<sHashModifyData> hash_modify_queue;
 	vector<sHashModifyData> hash_modify_queue_apply;
 	u_int64_t hash_modify_queue_begin_ms;
+	volatile u_int32_t hash_modify_queue_begin_ms_lo;
 	volatile unsigned int hash_modify_queue_pending;
 	volatile unsigned int hash_modify_queue_applying;
 	cPaddedSpinLock _sync_lock_hash_modify_queue;
