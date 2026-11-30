@@ -333,21 +333,11 @@ struct s_sdp_flags : public s_sdp_flags_base {
 
 struct call_rtp {
 	class CallBranch *c_branch;
+	class Call *call;
 	int8_t iscaller;
+	u_int8_t type_addr;
 	u_int16_t is_rtcp;
 	s_sdp_flags sdp_flags;
-	u_int8_t type_addr;
-};
-
-struct node_call_rtp : public call_rtp {
-	node_call_rtp *next;
-};
-
-struct node_call_rtp_ip_port {
-	node_call_rtp_ip_port *next;
-	node_call_rtp *calls;
-	vmIP addr;
-	vmPort port;
 };
 
 struct ip_port_call_info_rtp {
@@ -2042,6 +2032,7 @@ public:
 			rtp_from_multiple_sensors = false;
 			sip_fragmented = false;
 			rtp_fragmented = false;
+			use_rtcp_mux = false;
 			#if CALL_DEBUG_RTP
 			debug_rtp = false;
 			#endif
@@ -2061,6 +2052,7 @@ public:
 		bool rtp_from_multiple_sensors;
 		bool sip_fragmented;
 		bool rtp_fragmented;
+		bool use_rtcp_mux;
 		#if CALL_DEBUG_RTP
 		volatile int8_t debug_rtp;
 		#endif
@@ -2361,7 +2353,6 @@ public:
 			called_dscp = 0;
 			protocol_is_tcp = false;
 			protocol_is_udp = false;
-			use_rtcp_mux = false;
 			use_sdp_sendonly = false;
 			sdp_exists_audio = false;
 			sdp_exists_image = false;
@@ -2393,7 +2384,6 @@ public:
 		uint8_t called_dscp;
 		bool protocol_is_tcp;
 		bool protocol_is_udp;
-		bool use_rtcp_mux;
 		bool use_sdp_sendonly;
 		bool sdp_exists_audio;
 		bool sdp_exists_image;
@@ -4497,6 +4487,9 @@ struct sChartsCallData {
 };
 
 
+#include "calls_hash.h"
+
+
 /**
   * This class implements operations on Call list
 */
@@ -5274,106 +5267,47 @@ public:
 	 * @brief find call
 	 *
 	*/
-	inline node_call_rtp *hashfind_by_ip_port(vmIP addr, vmPort port, bool lock = true, int type_addr_filter = -1) {
-		node_call_rtp *rslt = NULL;
-		u_int32_t h = tuplehash(addr.getHashNumber(), port);
-		if(lock) {
-			lock_calls_hash_read(h);
-		}
-		for(node_call_rtp_ip_port *node = calls_hash[h]; node != NULL; node = node->next) {
-			if((node->port == port) && (node->addr == addr)) {
-				if(type_addr_filter >= 0) {
-					for(node_call_rtp *n = node->calls; n != NULL; n = n->next) {
-						if(n->type_addr == (u_int8_t)type_addr_filter) {
-							rslt = n;
-							break;
-						}
-					}
-				} else {
-					rslt = node->calls;
-				}
-				break;
-			}
-		}
-		if(lock) {
-			unlock_calls_hash_read(h);
-		}
-		return rslt;
+	inline cCallsHash &getCallsHash() {
+		return(calls_hash);
 	}
-	inline node_call_rtp *hashfind_by_ip_port(vmIP *addr, vmPort port, bool lock = true) {
-		node_call_rtp *rslt = NULL;
-		u_int32_t h = tuplehash(addr->getHashNumber(), port);
-		if(lock) {
-			lock_calls_hash_read(h);
-		}
-		for(node_call_rtp_ip_port *node = calls_hash[h]; node != NULL; node = node->next) {
-			if((node->port == port) && (node->addr == *addr)) {
-				rslt = node->calls;
-				break;
-			}
-		}
-		if(lock) {
-			unlock_calls_hash_read(h);
-		}
-		return rslt;
+	// Caller must hold calls_hash_rwlock (read or write) for the lifetime of the returned result.
+	inline cCallsHash::sLookupResult hashfind_by_ip_port(vmIP addr, vmPort port, int type_addr_filter = -1) {
+		return(calls_hash.find(addr, port, type_addr_filter));
 	}
-	inline node_call_rtp *hashfind_by_ip_port(u_int32_t h, vmIP *addr, vmPort port, bool lock = true) {
-		node_call_rtp *rslt = NULL;
-		if(lock) {
-			lock_calls_hash_read(h);
-		}
-		for(node_call_rtp_ip_port *node = calls_hash[h]; node != NULL; node = node->next) {
-			if((node->port == port) && (node->addr == *addr)) {
-				rslt = node->calls;
-				break;
-			}
-		}
-		if(lock) {
-			unlock_calls_hash_read(h);
-		}
-		return rslt;
+	inline cCallsHash::sLookupResult hashfind_by_ip_port(vmIP *addr, vmPort port) {
+		return(calls_hash.find(*addr, port));
 	}
-	inline bool check_call_in_hashfind_by_ip_port(Call *call, CallBranch *c_branch, vmIP addr, vmPort port, bool lock = true) {
-		bool rslt = false;
-		if(lock) {
-			lock_calls_hash();
-		}
-		node_call_rtp *n_call = this->hashfind_by_ip_port(addr, port, false);
-		if(n_call) {
-			if(n_call) {
-				for(; n_call; n_call = n_call->next) {
-					if(n_call->c_branch == c_branch) {
-						rslt = true;
-						break;
-					}
-				}
-			}
-		}
-		if(lock) {
-			unlock_calls_hash();
-		}
-		return rslt;
+	inline cCallsHash::sLookupResult hashfind_by_ip_port(u_int32_t /*h*/, vmIP *addr, vmPort port) {
+		return(calls_hash.find(*addr, port));
 	}
-	inline s_sdp_flags *get_sdp_flags_in_hashfind_by_ip_port(Call *call, CallBranch *c_branch, vmIP addr, vmPort port, bool lock = true) {
-		s_sdp_flags *sdp_flags = NULL;
+	inline bool check_call_in_hashfind_by_ip_port(Call * /*call*/, CallBranch *c_branch, vmIP addr, vmPort port, bool lock = true) {
 		if(lock) {
-			lock_calls_hash();
+			lock_calls_hash_read(0);
 		}
-		node_call_rtp *n_call = this->hashfind_by_ip_port(addr, port, false);
-		if(n_call) {
-			if(n_call) {
-				for(; n_call; n_call = n_call->next) {
-					if(n_call->c_branch == c_branch) {
-						sdp_flags = &n_call->sdp_flags;
-						break;
-					}
-				}
-			}
+		bool rslt = calls_hash.checkCall(c_branch, addr, port);
+		if(lock) {
+			unlock_calls_hash_read(0);
+		}
+		return(rslt);
+	}
+	inline bool get_sdp_flags_in_hashfind_by_ip_port(Call * /*call*/, CallBranch *c_branch, vmIP addr, vmPort port, s_sdp_flags *sdp_flags_out, bool lock = true) {
+		if(lock) {
+			lock_calls_hash_read(0);
+		}
+		s_sdp_flags *rslt = calls_hash.getSdpFlags(c_branch, addr, port);
+		bool found = (rslt != NULL);
+		if(found && sdp_flags_out) {
+			*sdp_flags_out = *rslt;
 		}
 		if(lock) {
-			unlock_calls_hash();
+			unlock_calls_hash_read(0);
 		}
-		return sdp_flags;
+		return(found);
+	}
+	inline void getCallsHashMemory(u_int64_t *alloc_bytes, u_int64_t *reserved_bytes) {
+		lock_calls_hash_read_all();
+		calls_hash.getMemoryStats(alloc_bytes, reserved_bytes);
+		unlock_calls_hash_read_all();
 	}
 
 	/**
@@ -5473,7 +5407,7 @@ public:
 	}
 	
 private:
-	node_call_rtp_ip_port **calls_hash;
+	cCallsHash calls_hash;
 	
 	cDistributedRWLock calls_hash_rwlock;
 	cPaddedSpinLock _sync_lock_calls_listMAP;

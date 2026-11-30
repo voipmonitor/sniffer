@@ -202,7 +202,6 @@ extern int opt_mysql_max_multiple_rows_insert;
 extern PreProcessPacket **preProcessPacketCallX;
 extern int preProcessPacketCallX_count;
 extern volatile PreProcessPacket::eCallX_state preProcessPacketCallX_state;
-extern bool opt_disable_sdp_multiplication_warning;
 extern bool opt_save_energylevels;
 extern bool opt_disable_cdr_fields_rtp;
 
@@ -232,7 +231,6 @@ extern bool opt_call_branches;
 extern char opt_call_id_alternative[256];
 extern char opt_callidmerge_header[128];
 extern bool opt_sdp_check_direction_ext;
-extern int opt_sdp_multiplication;
 extern int opt_hide_message_content;
 extern char opt_hide_message_content_secret[1024];
 extern vector<string> opt_message_body_url_reg;
@@ -293,8 +291,6 @@ extern bool opt_srtp_rtp_local_instances;
 extern bool opt_ipfix_qos_fill_codec;
 extern bool opt_ipfix_qos_fill_jitter;
 extern bool opt_ipfix_qos_fill_rtp_streams;
-
-static node_call_rtp_ip_port *calls_hash_static[MAXNODE];
 
 
 sCallField callFields[] = {
@@ -12489,9 +12485,6 @@ Calltable::Calltable(SqlDb *sqlDb) {
 	pthread_mutex_init(&registers_listMAPlock, NULL);
 	*/
 
-	memset(calls_hash_static, 0x0, sizeof(calls_hash_static));
-	calls_hash = calls_hash_static;
-
 	calls_hash_rwlock.init();
 	_sync_lock_calls_listMAP.init();
 	_sync_lock_calls_mergeMAP.init();
@@ -12677,152 +12670,14 @@ void Calltable::hashRefresh(vmIP addr, vmPort port, CallBranch *c_branch, s_sdp_
 		hmd.sip_seq = sip_seq;
 		enqueueHashModify(hmd);
 	} else {
-		u_int32_t h = tuplehash(addr.getHashNumber(), port);
-		lock_calls_hash_write(h);
+		lock_calls_hash_write(0);
 		_hashRefresh(addr, port, c_branch, sdp_flags);
-		unlock_calls_hash_write(h);
+		unlock_calls_hash_write(0);
 	}
 }
 
 inline void Calltable::_hashRefresh(vmIP addr, vmPort port, CallBranch *c_branch, s_sdp_flags sdp_flags) {
-	node_call_rtp *n_call = hashfind_by_ip_port(addr, port, false);
-	for(; n_call; n_call = n_call->next) {
-		if(n_call->c_branch == c_branch) {
-			n_call->sdp_flags = sdp_flags;
-		}
-	}
-}
-
-inline node_call_rtp *create_node_call() {
-	node_call_rtp *node;
-	#if SEPARATE_HEAP_FOR_HASHTABLE
-		extern int opt_hashtable_heap_size;
-		extern cHeap *heap_hashtable;
-		if(opt_hashtable_heap_size) {
-			node = (node_call_rtp*)heap_hashtable->MAlloc(sizeof(node_call_rtp));
-		} else {
-			#if HAVE_LIBJEMALLOC
-				extern unsigned arena_index_hashtable;
-				node = (node_call_rtp*)mallocx(sizeof(node_call_rtp), MALLOCX_ARENA(arena_index_hashtable));
-			#else
-				node = new FILE_LINE(0) node_call_rtp;
-			#endif
-		}
-	#else
-		node = new FILE_LINE(0) node_call_rtp;
-	#endif //SEPARATE_HEAP_FOR_HASHTABLE
-	return(node);
-}
-
-inline void destroy_node_call(node_call_rtp *node) {
-	#if SEPARATE_HEAP_FOR_HASHTABLE
-		extern int opt_hashtable_heap_size;
-		extern cHeap *heap_hashtable;
-		if(opt_hashtable_heap_size) {
-			heap_hashtable->Free(node);
-		} else {
-			#if HAVE_LIBJEMALLOC
-				extern unsigned arena_index_hashtable;
-				dallocx(node, MALLOCX_ARENA(arena_index_hashtable));
-			#else
-				delete node;
-			#endif
-		}
-	#else
-		delete node;
-	#endif //SEPARATE_HEAP_FOR_HASHTABLE
-}
-
-inline node_call_rtp_ip_port *create_node() {
-	node_call_rtp_ip_port *node;
-	#if SEPARATE_HEAP_FOR_HASHTABLE
-		extern int opt_hashtable_heap_size;
-		extern cHeap *heap_hashtable;
-		if(opt_hashtable_heap_size) {
-			node = (node_call_rtp_ip_port*)heap_hashtable->MAlloc(sizeof(node_call_rtp_ip_port));
-		} else {
-			#if HAVE_LIBJEMALLOC
-				extern unsigned arena_index_hashtable;
-				node = (node_call_rtp_ip_port*)mallocx(sizeof(node_call_rtp_ip_port), MALLOCX_ARENA(arena_index_hashtable));
-			#else
-				node = new FILE_LINE(0) node_call_rtp_ip_port;
-			#endif
-		}
-	#else
-		node = new FILE_LINE(0) node_call_rtp_ip_port;
-	#endif //SEPARATE_HEAP_FOR_HASHTABLE
-	return(node);
-}
-
-inline void destroy_node(node_call_rtp_ip_port *node) {
-	#if SEPARATE_HEAP_FOR_HASHTABLE
-		extern int opt_hashtable_heap_size;
-		extern cHeap *heap_hashtable;
-		if(opt_hashtable_heap_size) {
-			heap_hashtable->Free(node);
-		} else {
-			#if HAVE_LIBJEMALLOC
-				extern unsigned arena_index_hashtable;
-				dallocx(node, MALLOCX_ARENA(arena_index_hashtable));
-			#else
-				delete node;
-			#endif
-		}
-	#else
-		delete node;
-	#endif //SEPARATE_HEAP_FOR_HASHTABLE
-}
-
-inline node_call_rtp *insert_node_call(node_call_rtp *&begin, CallBranch *c_branch, int iscaller, int is_rtcp, s_sdp_flags *sdp_flags, u_int8_t type_addr = 0) {
-	__SYNC_INC(c_branch->rtp_ip_port_counter);
-	#if CHECK_HASHTABLE_FOR_ALL_CALLS
-	__SYNC_INC(c_branch->rtp_ip_port_counter_add);
-	#endif
-	node_call_rtp *node_new = create_node_call();
-	node_new->next = begin;
-	node_new->c_branch = c_branch;
-	node_new->iscaller = iscaller;
-	node_new->is_rtcp = is_rtcp;
-	node_new->sdp_flags = *sdp_flags;
-	node_new->type_addr = type_addr;
-	begin = node_new;
-	return(node_new);
-}
-
-inline void replace_node_call(node_call_rtp *node, CallBranch *c_branch, int iscaller, int is_rtcp, s_sdp_flags *sdp_flags, u_int8_t type_addr = 0) {
-	__SYNC_INC(c_branch->rtp_ip_port_counter);
-	__SYNC_DEC(node->c_branch->rtp_ip_port_counter);
-	#if CHECK_HASHTABLE_FOR_ALL_CALLS
-	__SYNC_INC(c_branch->rtp_ip_port_counter_add);
-	#endif
-	node->c_branch = c_branch;
-	node->iscaller = iscaller;
-	node->is_rtcp = is_rtcp;
-	node->sdp_flags = *sdp_flags;
-	node->type_addr = type_addr;
-}
-
-inline node_call_rtp *delete_node_call(node_call_rtp *&begin, node_call_rtp *node, node_call_rtp *prev) {
-	node_call_rtp *next = node->next;
-	if(prev) {
-		prev->next = next;
-	} else {
-		begin = next;
-	}
-	__SYNC_DEC(node->c_branch->rtp_ip_port_counter);
-	destroy_node_call(node);
-	return(next);
-}
-
-inline node_call_rtp_ip_port *delete_node(node_call_rtp_ip_port *&begin, node_call_rtp_ip_port *node, node_call_rtp_ip_port *prev) {
-	node_call_rtp_ip_port *next = node->next;
-	if(prev) {
-		prev->next = node->next;
-	} else {
-		begin = node->next;
-	}
-	destroy_node(node);
-	return(next);
+	calls_hash.refresh(addr, port, c_branch, sdp_flags);
 }
 
 void Calltable::_hashAdd(vmIP addr, vmPort port, long int time_s, CallBranch *c_branch, int iscaller, int is_rtcp, s_sdp_flags sdp_flags, u_int8_t type_addr, bool useLock) {
@@ -12831,94 +12686,9 @@ void Calltable::_hashAdd(vmIP addr, vmPort port, long int time_s, CallBranch *c_
 		return;
 	}
 	
-	u_int32_t h;
-	node_call_rtp_ip_port *node = NULL;
-	node_call_rtp *node_call = NULL;
-
-	h = tuplehash(addr.getHashNumber(), port);
-	if (useLock) lock_calls_hash_write(h);
-	// check if there is not already call in hash 
-	for (node = calls_hash[h]; node != NULL; node = node->next) {
-		if ((node->port == port) && (node->addr == addr)) {
-			// there is already some call which is receiving packets to the same IP:port
-			// this can happen if the old call is waiting for hangup and is still in memory or two SIP different sessions shares the same call.
-			int found = 0;
-			int count = 0;
-			node_call_rtp *prev_node_call = NULL;
-			node_call = node->calls;
-			while(node_call != NULL) {
-				if(node_call->c_branch->call->timing.destroy_call_at != 0 &&
-				   (node_call->c_branch->seenbye ||
-				    node_call->c_branch->lastSIPresponseNum / 10 == 48 ||
-				    (time_s != 0 && time_s > node_call->c_branch->call->timing.destroy_call_at))) {
-					if(sverb.hash_rtp) {
-						cout << "remove call with destroy_call_at: " 
-						     << node_call->c_branch->call->id.call_id << " " << addr.getString() << ":" << port.getString() << " " 
-						     << endl;
-					}
-					node_call = delete_node_call(node->calls, node_call, prev_node_call);
-					continue;
-				}
-				prev_node_call = node_call;
-				count++;
-				if(node_call->c_branch == c_branch) {
-					found = 1;
-					node_call->sdp_flags = sdp_flags;
-				}
-				node_call = node_call->next;
-			}
-			if(!found) {
-				if(opt_sdp_multiplication == 0 && count == 1 && node->calls && node->calls->c_branch) {
-					replace_node_call(node->calls, c_branch, iscaller, is_rtcp, &sdp_flags, type_addr);
-				} else {
-					if(opt_sdp_multiplication > 0 && count >= opt_sdp_multiplication) {
-						// this port/ip combination is already in (opt_sdp_multiplication) calls - do not add to (opt_sdp_multiplication+1)th to not cause multiplication attack. 
-						if(!opt_disable_sdp_multiplication_warning && !c_branch->call->sip.syslog_sdp_multiplication) {
-							static u_int64_t lastTimeSyslog = 0;
-							u_int64_t actTime = getTimeMS();
-							if(actTime - 10 * 1000 > lastTimeSyslog) {
-								string call_ids;
-								node_call = node->calls;
-								while(node_call != NULL) {
-									if(!call_ids.empty()) {
-										call_ids += " ";
-									}
-									call_ids += string("[") + node_call->c_branch->call->fbasename + "]";
-									node_call = node_call->next;
-								}
-								syslog(LOG_NOTICE, "call-id[%s] SDP: %s:%u is already in calls %s. Limit is %u to not cause multiplication DDOS. You can increase it sdp_multiplication = N\n", 
-								       c_branch->call->fbasename, addr.getString().c_str(), (int)port,
-								       call_ids.c_str(),
-								       opt_sdp_multiplication);
-								c_branch->call->sip.syslog_sdp_multiplication = true;
-								lastTimeSyslog = actTime;
-							}
-						}
-						if (useLock) unlock_calls_hash_write(h);
-						return;
-					}
-				 
-					// the same ip/port is shared with some other call which is not yet in node - add it
-					insert_node_call(node->calls, c_branch, iscaller, is_rtcp, &sdp_flags, type_addr);
-				}
-			}
-			if (useLock) unlock_calls_hash_write(h);
-			return;
-		}
-	}
-
-	// addr / port combination not found - add it to hash at first position
-
-	node = create_node();
-	node->addr = addr;
-	node->port = port;
-	node->next = calls_hash[h];
-	node->calls = NULL;
-	calls_hash[h] = node;
-
-	insert_node_call(node->calls, c_branch, iscaller, is_rtcp, &sdp_flags, type_addr);
-	
-	if (useLock) unlock_calls_hash_write(h);
+	if(useLock) lock_calls_hash_write(0);
+	calls_hash.add(addr, port, time_s, c_branch, iscaller, is_rtcp, sdp_flags, type_addr);
+	if(useLock) unlock_calls_hash_write(0);
 	
 }
 
@@ -12978,30 +12748,9 @@ void Calltable::hashRemove(CallBranch *c_branch, vmIP addr, vmPort port, bool rt
 
 int Calltable::_hashRemove(CallBranch *c_branch, vmIP addr, vmPort port, bool rtcp, bool ignore_rtcp_check, bool use_lock) {
 	int removeCounter = 0;
-	node_call_rtp_ip_port *node = NULL, *prev_node = NULL;
-	node_call_rtp *node_call = NULL, *prev_node_call = NULL;
-	int h = tuplehash(addr.getHashNumber(), port);
-	if (use_lock) lock_calls_hash_write(h);
-	for (node = calls_hash[h]; node != NULL; node = node->next) {
-		if (node->port == port && node->addr == addr) {
-			for (node_call = node->calls; node_call != NULL; node_call = node_call->next) {
-				// walk through all calls under the node and check if the call matches
-				if(node_call->c_branch == c_branch &&
-				   (ignore_rtcp_check || !rtcp || (rtcp && (node_call->is_rtcp || !node_call->sdp_flags.rtcp_mux)))) {
-					delete_node_call(node->calls, node_call, prev_node_call);
-					++removeCounter;
-					break;
-				}
-				prev_node_call = node_call;
-			}
-			if(node->calls == NULL) {
-				delete_node(calls_hash[h], node, prev_node);
-			}
-			break;
-		}
-		prev_node = node;
-	}
-	if (use_lock) unlock_calls_hash_write(h);
+	if(use_lock) lock_calls_hash_write(0);
+	removeCounter = calls_hash.remove(c_branch, addr, port, rtcp, ignore_rtcp_check);
+	if(use_lock) unlock_calls_hash_write(0);
 	return(removeCounter);
 }
 
@@ -13038,32 +12787,9 @@ int Calltable::_hashRemove(CallBranch *c_branch, bool use_lock) {
 	#else
 	if(c_branch->rtp_ip_port_counter) {
 	#endif
-		node_call_rtp_ip_port *node = NULL, *prev_node = NULL;
-		node_call_rtp *node_call = NULL, *prev_node_call = NULL;
-		if (use_lock) lock_calls_hash();
-		for(int h = 0; h < MAXNODE; h++) {
-			if(!calls_hash[h]) continue;
-			prev_node = NULL;
-			for(node = calls_hash[h]; node != NULL;) {
-				prev_node_call = NULL;
-				for(node_call = node->calls; node_call != NULL;) {
-					if(node_call->c_branch == c_branch) {
-						node_call = delete_node_call(node->calls, node_call, prev_node_call);
-						++removeCounter;
-					} else {
-						prev_node_call = node_call;
-						node_call = node_call->next;
-					}
-				}
-				if(node->calls == NULL) {
-					node = delete_node(calls_hash[h], node, prev_node);
-				} else {
-					prev_node = node;
-					node = node->next;
-				}
-			}
-		}
-		if (use_lock) unlock_calls_hash();
+		if(use_lock) lock_calls_hash();
+		removeCounter = calls_hash.removeAllForBranch(c_branch);
+		if(use_lock) unlock_calls_hash();
 		c_branch->rtp_ip_port_counter = 0;
 	}
 	return(removeCounter);
@@ -13245,27 +12971,9 @@ Calltable::applyHashModifyQueue(bool setBegin, bool use_lock_calls_hash, bool fo
 
 string Calltable::getHashStats() {
 	lock_calls_hash_read_all();
-	unsigned count_use_nodes = 0;
-	unsigned max_node_size = 0;
-	unsigned sum_nodes_size = 0;
-	for(unsigned i = 0; i < MAXNODE; i++) {
-		if(calls_hash[i]) {
-			++count_use_nodes;
-			unsigned node_size = 0;
-			for(node_call_rtp_ip_port *node_ip_port = calltable->calls_hash[i]; node_ip_port; node_ip_port = node_ip_port->next) {
-				++node_size;
-			}
-			if(node_size > max_node_size) {
-				max_node_size = node_size;
-			}
-			sum_nodes_size += node_size;
-		}
-	}
+	string stats = calls_hash.getHashStats();
 	unlock_calls_hash_read_all();
-	return("nodes: " + intToString(count_use_nodes) + "\n" +
-	       "max size: " + intToString(max_node_size) + "\n" +
-	       "sum size: " + intToString(sum_nodes_size) + "\n" + 
-	       "avg size: " + (count_use_nodes ? floatToString((double)sum_nodes_size / count_use_nodes, 1) : "-") + "\n");
+	return(stats);
 }
 
 void Calltable::processCallsInAudioQueue(bool lock) {

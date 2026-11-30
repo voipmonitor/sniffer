@@ -70,8 +70,6 @@
 
 #define VMCODECS_MIN_VERSION 2001
 
-#define SEPARATE_HEAP_FOR_HASHTABLE true
-
 #define PREFER_VM_PEXEC true
 
 

@@ -2505,6 +2505,10 @@ private:
 	void rtp_batch(batch_packet_s_process *batch, unsigned count);
 	inline void rtp_packet_distr(packet_s_process_0 *packetS, int _process_rtp_packets_distribute_threads_use);
 	inline void find_hash(packet_s_process_0 *packetS, unsigned *counters, bool lock = true);
+	inline bool find_hash_add_call(packet_s_process_0 *packetS, CallBranch *c_branch, Call *call,
+				       int8_t iscaller, u_int16_t is_rtcp, const s_sdp_flags &sdp_flags,
+				       unsigned *counters, unsigned &counter_rtp_only_packets, bool &use_dtls_queue);
+	inline void find_hash_finalize(packet_s_process_0 *packetS, unsigned counter_rtp_only_packets);
 	void createNextHashThread();
 	void termNextHashThread();
 	void flushDownstream();

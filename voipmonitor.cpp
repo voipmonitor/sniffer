@@ -3843,49 +3843,6 @@ bool cHeap_VM_HP::initHugepages() {
 #endif //SEPARATE_HEAP_FOR_HUGETABLE
 
 
-#if SEPARATE_HEAP_FOR_HASHTABLE
-
-class cHeap_HASHTABLE : public cHeap {
-public:
-	cHeap_HASHTABLE(unsigned size_mb);
-protected:
-	void *initHeapBuffer(u_int32_t *size, u_int32_t *size_reserve);
-	void termHeapBuffer(void *ptr, u_int32_t size, u_int32_t size_reserve);
-private:
-	unsigned size_mb;
-};
-
-cHeap *heap_hashtable;
-
-cHeap_HASHTABLE::cHeap_HASHTABLE(unsigned size_mb) {
-	this->size_mb = size_mb;
-}
-
-void *cHeap_HASHTABLE::initHeapBuffer(u_int32_t *size, u_int32_t *size_reserve) {
-	size_t _size = size_mb * 1024 * 1024;
-	size_t _size_reserve = 16 * 1024;
-	void *ptr = calloc(1, _size + _size_reserve);
-	if(ptr) {
-		*size = _size;
-		*size_reserve = _size_reserve;
-		return(ptr);
-	}
-	return(NULL);
-}
-
-void cHeap_HASHTABLE::termHeapBuffer(void *ptr, u_int32_t size, u_int32_t size_reserve) {
-	free(ptr);
-}
-
-#if HAVE_LIBJEMALLOC
-
-unsigned arena_index_hashtable;
-
-#endif //HAVE_LIBJEMALLOC
-
-#endif //SEPARATE_HEAP_FOR_HASHTABLE
-
-
 int main(int argc, char *argv[]) {
 	extern unsigned int HeapSafeCheck;
 	extern unsigned int MemoryStatQuick;
@@ -4634,22 +4591,8 @@ int main(int argc, char *argv[]) {
 		#endif //SEPARATE_HEAP_FOR_HUGETABLE
 	}
 	
-	#if SEPARATE_HEAP_FOR_HASHTABLE
-		if(!is_client_packetbuffer_sender() && !is_sender()) {
-			if(opt_hashtable_heap_size) {
-				heap_hashtable = new cHeap_HASHTABLE(opt_hashtable_heap_size);
-			} else {
-				#if HAVE_LIBJEMALLOC
-					size_t arena_index_hashtable_size = sizeof(arena_index_hashtable);
-					mallctl("arenas.create", (void *)&arena_index_hashtable, &arena_index_hashtable_size, NULL, 0);
-				#endif
-			}
-		}
-	#else
-		if(opt_hashtable_heap_size) {
-			syslog(LOG_ERR, "option hashtable_heap_size need recompile with #define SEPARATE_HEAP_FOR_HASHTABLE 1");
-		}
-	#endif //SEPARATE_HEAP_FOR_HASHTABLE
+	// Calltable::calls_hash manages its own dynamic hugepage-backed SwissTable storage (cCallsHash);
+	// opt_hashtable_heap_size is retained as a no-op config option for backward compatibility.
 	
 	if(!is_read_from_file() && !is_set_gui_params() && command_line_data.size() && reloadLoopCounter == 0) {
 		cLogSensor::log(cLogSensor::notice, "start voipmonitor", "version %s", getVersionWithBuild().c_str());
@@ -9952,11 +9895,6 @@ void set_context_config() {
 		}
 		buffersControl.setMaxBufferMemMB(max_buffer_mem_mb, thread0_buffer_mb);
 		opt_pcap_queue_bypass_max_size = thread0_buffer_mb * 1024ull * 1024;
-		if(buffersControl.getMaxBufferMemMB() > 1000 && 
-		   !CONFIG.isSet("hashtable_heap_size") &&
-		   (!is_client_packetbuffer_sender() && !is_sender())) {
-			opt_hashtable_heap_size = 64;
-		}
 	}
 	
 	if(is_receiver() && !opt_use_id_sensor_for_receiver_in_files) {

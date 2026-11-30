@@ -33,6 +33,8 @@ struct sgParams {
 		time_200_ms_min = 100;
 		time_200_ms_max = 5000;
 		log_period = 2;
+		sdp_multiplication = 1;
+		sdp_multiplication_pct = 100;
 	}
 	void parse(const char *params);
 	void check();
@@ -50,6 +52,8 @@ struct sgParams {
 	unsigned time_200_ms_min;
 	unsigned time_200_ms_max;
 	unsigned log_period;
+	unsigned sdp_multiplication;
+	unsigned sdp_multiplication_pct;
 };
 
 class sgPackets {
@@ -353,6 +357,13 @@ public:
 		unsigned count;
 	};
 
+	struct sSharedRtpGroup {
+		sSharedRtpGroup() : rtp_src_port(0), rtp_dst_port(0), refcount(0) {}
+		u_int16_t rtp_src_port;
+		u_int16_t rtp_dst_port;
+		unsigned refcount;
+	};
+
 	sgCalls(sgMaster *master, unsigned master_index,
 		const char *callid_prefix,
 		vmIP sip_src_ip,
@@ -461,6 +472,8 @@ private:
 				  unsigned *packet_len,
 				  u_char *dst_buf = NULL);
 	sgCall *newCall(int32_t slot_idx, u_int64_t start_us);
+	void release_shared_rtp_group(int32_t group_idx);
+	bool is_shared_rtp_emitter(int32_t slot_idx, int32_t group_idx) const;
 	void sendPacket(const u_char *data, unsigned data_len,
 			vmIPport *src, vmIPport *dst, u_int16_t ip_id, u_int64_t time);
 	bool sendPrebuiltRtp(sgStream *stream, u_int64_t time);
@@ -493,6 +506,9 @@ private:
 	u_int64_t call_seq;
 	u_int64_t rng_state;
 	vector<sgCall*> call_slots;
+	vector<sSharedRtpGroup> shared_rtp_groups;
+	unsigned shared_rtp_group_size;
+	unsigned shared_rtp_slots;
 	unsigned active_calls;
 	u_int64_t wheel_fine_tick;
 	u_int64_t wheel_coarse_tick;
@@ -556,7 +572,8 @@ public:
 		rslt_rtp_skip = 3
 	};
 public:
-	sgCall(sgCalls *calls, u_int64_t start_us = 0);
+	sgCall(sgCalls *calls, u_int64_t start_us, int32_t slot_idx, int32_t shared_group_idx,
+	       u_int16_t rtp_src_port, u_int16_t rtp_dst_port);
 	~sgCall();
 private:
 	string create_callid();
@@ -587,6 +604,8 @@ private:
 	u_int8_t direction(eState state);
 private:
 	sgCalls *calls;
+	int32_t slot_idx;
+	int32_t shared_group_idx;
 	int32_t wheel_next;
 	string callid;
 	string from;

@@ -57,6 +57,8 @@ void sgParams::parse(const char *params) {
 	if(jsonData.getItem("time_200_ms_min")) time_200_ms_min = (unsigned)max(0, atoi(jsonData.getValue("time_200_ms_min").c_str()));
 	if(jsonData.getItem("time_200_ms_max")) time_200_ms_max = (unsigned)max(0, atoi(jsonData.getValue("time_200_ms_max").c_str()));
 	if(jsonData.getItem("log_period")) log_period = (unsigned)max(0, atoi(jsonData.getValue("log_period").c_str()));
+	if(jsonData.getItem("sdp_multiplication")) sdp_multiplication = (unsigned)max(0, atoi(jsonData.getValue("sdp_multiplication").c_str()));
+	if(jsonData.getItem("sdp_multiplication_pct")) sdp_multiplication_pct = (unsigned)max(0, atoi(jsonData.getValue("sdp_multiplication_pct").c_str()));
 }
 
 void sgParams::check() {
@@ -74,9 +76,32 @@ void sgParams::check() {
 		cout << "this is wrong: threads < 1 !!!" << endl;
 		exit(1);
 	}
+	if(sdp_multiplication < 1) {
+		cout << "this is wrong: sdp_multiplication < 1 !!!" << endl;
+		exit(1);
+	}
+	if(sdp_multiplication_pct > 100) {
+		cout << "this is wrong: sdp_multiplication_pct > 100 !!!" << endl;
+		exit(1);
+	}
 	unsigned max_calls_per_thread = (calls + threads - 1u) / threads;
-	if(max_calls_per_thread > 27767u) {
+	if(max_calls_per_thread > 55535u) {
 		cout << "this is wrong: calls/threads (" << max_calls_per_thread
+		     << ") exceeds max 55535 SIP source ports per thread (increase threads) !!!" << endl;
+		exit(1);
+	}
+	auto calc_rtp_ports = [&](unsigned thread_calls) -> unsigned {
+		unsigned mul_calls = (sdp_multiplication > 1u && sdp_multiplication_pct > 0u) ?
+				     (unsigned)((((u_int64_t)thread_calls * sdp_multiplication_pct) / 100ULL) / sdp_multiplication * sdp_multiplication) : 0u;
+		return((thread_calls - mul_calls) + (mul_calls / sdp_multiplication));
+	};
+	unsigned needed_rtp_ports = calc_rtp_ports(max_calls_per_thread);
+	if(calls % threads != 0u) {
+		unsigned min_calls_per_thread = calls / threads;
+		needed_rtp_ports = max(needed_rtp_ports, calc_rtp_ports(min_calls_per_thread));
+	}
+	if(needed_rtp_ports > 27767u) {
+		cout << "this is wrong: needed RTP ports per thread (" << needed_rtp_ports
 		     << ") exceeds max 27767 even RTP ports per thread (increase threads) !!!" << endl;
 		exit(1);
 	}
@@ -109,7 +134,9 @@ void sgParams::printParams() {
 	<< " - time_183_ms_max (default 1000ms)" << endl
 	<< " - time_200_ms_min (default 100ms)" << endl
 	<< " - time_200_ms_max (default 5000ms)" << endl
-	<< " - log_period (default 2s)" << endl;
+	<< " - log_period (default 2s)" << endl
+	<< " - sdp_multiplication (default 1; >1 shares RTP IP:port across N concurrent calls)" << endl
+	<< " - sdp_multiplication_pct (default 100; 0..100% of calls sharing RTP IP:port)" << endl;
 }
 
 sgPackets::sgPackets() {
@@ -632,6 +659,8 @@ sgCalls::sgCalls(sgMaster *master, unsigned master_index,
 	rng_state = (monotonic_us() ^ ((u_int64_t)getpid() << 16) ^ ((u_int64_t)(master_index + 1u) * 0x9E3779B97F4A7C15ULL));
 	if(!rng_state) rng_state = 1;
 	active_calls = 0;
+	shared_rtp_group_size = 1u;
+	shared_rtp_slots = 0u;
 	wheel_fine_tick = 0;
 	wheel_coarse_tick = 0;
 	for(unsigned i = 0; i < WHEEL_FINE_BUCKETS; i++) {
@@ -671,6 +700,9 @@ sgCalls::~sgCalls() {
 		delete call_slots[i];
 	}
 	call_slots.clear();
+	shared_rtp_groups.clear();
+	shared_rtp_group_size = 1u;
+	shared_rtp_slots = 0u;
 }
 
 void sgCalls::start(unsigned max_calls, unsigned max_time, bool run_in_thread) {
@@ -1118,10 +1150,25 @@ void sgCalls::process() {
 		delete call_slots[i];
 	}
 	call_slots.clear();
+	shared_rtp_groups.clear();
+	shared_rtp_group_size = 1u;
+	shared_rtp_slots = 0u;
 	active_calls = 0;
 	packets_counter = 0;
 	bytes_counter = 0;
 	tx_drops = 0;
+
+	unsigned mul = sg_params.sdp_multiplication;
+	unsigned mul_pct = sg_params.sdp_multiplication_pct;
+	if(mul > 1u && mul_pct > 0u) {
+		unsigned mul_calls = (unsigned)(((u_int64_t)max_calls * mul_pct) / 100ULL);
+		unsigned num_groups = mul_calls / mul;
+		if(num_groups > 0u) {
+			shared_rtp_groups.assign(num_groups, sSharedRtpGroup());
+			shared_rtp_group_size = mul;
+			shared_rtp_slots = num_groups * mul;
+		}
+	}
 
 	call_slots.assign(max_calls, (sgCall*)NULL);
 	wheel_init(begin_time);
@@ -1273,6 +1320,9 @@ void sgCalls::process() {
 		delete call_slots[i];
 	}
 	call_slots.clear();
+	shared_rtp_groups.clear();
+	shared_rtp_group_size = 1u;
+	shared_rtp_slots = 0u;
 	active_calls = 0;
 	__atomic_store_n(&end, true, __ATOMIC_SEQ_CST);
 	if(master) {
@@ -1357,13 +1407,66 @@ u_char *sgCalls::create_udp_packet(const u_char *data, unsigned int data_len,
 }
 
 sgCall *sgCalls::newCall(int32_t slot_idx, u_int64_t start_us) {
-	if(sip_src_port_used.empty() || rtp_src_port_used.empty() || rtp_dst_port_used.empty()) {
+	if(sip_src_port_used.empty()) {
 		return(NULL);
 	}
-	sgCall *call = new FILE_LINE(0) sgCall(this, start_us);
+	int32_t group_idx = -1;
+	u_int16_t rtp_src_port = 0;
+	u_int16_t rtp_dst_port = 0;
+	if(slot_idx >= 0 && (unsigned)slot_idx < shared_rtp_slots) {
+		group_idx = slot_idx / (int32_t)shared_rtp_group_size;
+		sSharedRtpGroup &grp = shared_rtp_groups[group_idx];
+		if(grp.refcount == 0u) {
+			if(rtp_src_port_used.empty() || rtp_dst_port_used.empty()) {
+				return(NULL);
+			}
+			grp.rtp_src_port = rtp_src_port_used.get();
+			grp.rtp_dst_port = rtp_dst_port_used.get();
+		}
+		++grp.refcount;
+		rtp_src_port = grp.rtp_src_port;
+		rtp_dst_port = grp.rtp_dst_port;
+	} else {
+		if(rtp_src_port_used.empty() || rtp_dst_port_used.empty()) {
+			return(NULL);
+		}
+		rtp_src_port = rtp_src_port_used.get();
+		rtp_dst_port = rtp_dst_port_used.get();
+	}
+	sgCall *call = new FILE_LINE(0) sgCall(this, start_us, slot_idx, group_idx, rtp_src_port, rtp_dst_port);
 	call_slots[slot_idx] = call;
 	++active_calls;
 	return(call);
+}
+
+void sgCalls::release_shared_rtp_group(int32_t group_idx) {
+	if(group_idx < 0 || (size_t)group_idx >= shared_rtp_groups.size()) {
+		return;
+	}
+	sSharedRtpGroup &grp = shared_rtp_groups[group_idx];
+	if(grp.refcount > 0u) {
+		--grp.refcount;
+		if(grp.refcount == 0u) {
+			rtp_src_port_used.free(grp.rtp_src_port);
+			rtp_dst_port_used.free(grp.rtp_dst_port);
+			grp.rtp_src_port = 0;
+			grp.rtp_dst_port = 0;
+		}
+	}
+}
+
+bool sgCalls::is_shared_rtp_emitter(int32_t slot_idx, int32_t group_idx) const {
+	if(group_idx < 0) {
+		return(true);
+	}
+	int32_t base = group_idx * (int32_t)shared_rtp_group_size;
+	for(int32_t s = base; s < slot_idx; ++s) {
+		sgCall *other = call_slots[s];
+		if(other && other->state == sgCall::state_streams) {
+			return(false);
+		}
+	}
+	return(true);
 }
 
 void sgCalls::sendPacket(const u_char *data, unsigned data_len,
@@ -1469,8 +1572,11 @@ bool sgCalls::sendPrebuiltRtp(sgStream *stream, u_int64_t time) {
 	}
 }
 
-sgCall::sgCall(sgCalls *calls, u_int64_t start_us)
+sgCall::sgCall(sgCalls *calls, u_int64_t start_us, int32_t slot_idx, int32_t shared_group_idx,
+	       u_int16_t rtp_src_port, u_int16_t rtp_dst_port)
  : calls(calls),
+   slot_idx(slot_idx),
+   shared_group_idx(shared_group_idx),
    wheel_next(-1) {
 	callid = create_callid();
 	from = create_number();
@@ -1489,8 +1595,8 @@ sgCall::sgCall(sgCalls *calls, u_int64_t start_us)
 	sip_ip_id_b = (u_int16_t)calls->next_rand();
 	sip_src = vmIPport(calls->sip_src_ip, calls->sip_src_port_used.get());
 	sip_dst = vmIPport(calls->sip_dst_ip, calls->sip_dst_port);
-	rtp_src = vmIPport(calls->rtp_src_ip, calls->rtp_src_port_used.get());
-	rtp_dst = vmIPport(calls->rtp_dst_ip, calls->rtp_dst_port_used.get());
+	rtp_src = vmIPport(calls->rtp_src_ip, rtp_src_port);
+	rtp_dst = vmIPport(calls->rtp_dst_ip, rtp_dst_port);
 	stream_a = new FILE_LINE(0) sgStream(this, 0);
 	stream_b = new FILE_LINE(0) sgStream(this, 1);
 	state = state_na;
@@ -1504,8 +1610,12 @@ sgCall::sgCall(sgCalls *calls, u_int64_t start_us)
 
 sgCall::~sgCall() {
 	calls->sip_src_port_used.free(sip_src.port.getPort());
-	calls->rtp_src_port_used.free(rtp_src.port.getPort());
-	calls->rtp_dst_port_used.free(rtp_dst.port.getPort());
+	if(shared_group_idx >= 0) {
+		calls->release_shared_rtp_group(shared_group_idx);
+	} else {
+		calls->rtp_src_port_used.free(rtp_src.port.getPort());
+		calls->rtp_dst_port_used.free(rtp_dst.port.getPort());
+	}
 	delete stream_a;
 	delete stream_b;
 }
@@ -1549,8 +1659,12 @@ sgCall::eRsltProcess sgCall::process_state(u_int64_t time) {
 			begin_streams_at = next_state_at ? next_state_at : time;
 		}
 		if(sg_params.rtp) {
-			create_rtp_packets(time);
-			rslt = rslt_rtp;
+			if(calls->is_shared_rtp_emitter(slot_idx, shared_group_idx)) {
+				create_rtp_packets(time);
+				rslt = rslt_rtp;
+			} else {
+				rslt = rslt_rtp_skip;
+			}
 		} else {
 			rslt = rslt_rtp_skip;
 		}

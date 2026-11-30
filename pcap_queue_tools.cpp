@@ -2715,20 +2715,16 @@ void sPcapStatData::sHeapHugepage::get_values(vector<sValue> &out) const {
 	out.push_back(sValue("mb", intToString(mb), "MB"));
 }
 
-#if SEPARATE_HEAP_FOR_HASHTABLE
-extern cHeap *heap_hashtable;
-#endif
-
 void sPcapStatData::sHeapHashtable::load() {
-#if SEPARATE_HEAP_FOR_HASHTABLE
-	if(::heap_hashtable) {
-		u_int64_t hashtable_heap_size = ::heap_hashtable->getSumSize();
-		u_int64_t hashtable_alloc_size = ::heap_hashtable->getAllocSize();
+	extern Calltable *calltable;
+	if(calltable) {
+		u_int64_t hashtable_alloc_size = 0;
+		u_int64_t hashtable_heap_size = 0;
+		calltable->getCallsHashMemory(&hashtable_alloc_size, &hashtable_heap_size);
 		alloc_mb = (u_int64_t)round((double)hashtable_alloc_size/(1024*1024));
 		size_mb = (u_int64_t)round((double)hashtable_heap_size/(1024*1024));
 		valid = true;
 	}
-#endif
 }
 
 string sPcapStatData::sHeapHashtable::render(bool with_title) const {
@@ -3254,9 +3250,9 @@ void sPcapStatData::sHeapHugepage::get_help(sHelp &out) const {
 }
 
 void sPcapStatData::sHeapHashtable::get_help(sHelp &out) const {
-	out.set("separate heap used for hashtables - format: [<alloc>/<size>]MB, only in a build with SEPARATE_HEAP_FOR_HASHTABLE");
-	out.add("alloc", "memory taken out of that heap");
-	out.add("size", "total size of that heap");
+	out.set("memory used by RTP calls hash table - format: [<alloc>/<size>]MB");
+	out.add("alloc", "live memory used by hash table entries");
+	out.add("size", "total reserved memory of hash table");
 }
 
 void sPcapStatData::sLoadAvg::get_help(sHelp &out) const {

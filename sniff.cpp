@@ -3268,7 +3268,7 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 		
 		if(memmem(sdp_media_text, sdp_media_text_len, "a=rtcp-mux", 10)) {
 			sdp_media_data_item->sdp_flags.rtcp_mux = 1;
-			call->sip.use_rtcp_mux = true;
+			__atomic_store_n(&call->proc.use_rtcp_mux, true, __ATOMIC_RELAXED);
 		}
 		
 		if(!sdp_media_data_item->ip.isSet() && memmem(sdp_media_text, sdp_media_text_len, "a=inactive", 10)) {
@@ -8194,14 +8194,14 @@ Call *process_packet__rtp_nosip(vmIP saddr, vmPort source, vmIP daddr, vmPort de
 
 }
 
-inline bool call_confirmation_for_rtp_processing(Call *call, call_rtp *call_rtp, CallBranch *c_branch, packet_s_process_calls_info *call_info, packet_s_process_0 *packetS) {
+inline bool call_confirmation_for_rtp_processing(Call *call, int8_t iscaller, u_int16_t is_rtcp, CallBranch *c_branch, packet_s_process_calls_info *call_info, packet_s_process_0 *packetS) {
 	if(call->proc.suppress_rtp_proc) {
 		return(false);
 	}
 	if(opt_call_branches && call->is_multibranch()) {
 		for(int i = 0; i < call_info->length; i++) {
 			if(call_info->calls[i].c_branch->call == call &&
-			   call_info->calls[i].is_rtcp == call_rtp->is_rtcp) {
+			   call_info->calls[i].is_rtcp == is_rtcp) {
 				return(false);
 			}
 		}
@@ -8217,7 +8217,7 @@ inline bool call_confirmation_for_rtp_processing(Call *call, call_rtp *call_rtp,
 	     calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), false) &&
 	     call->checkKnownIP_inSipCallerdIP(c_branch, packetS->saddr_()))) {
 		if(if_unlikely(
-		   (c_branch->seenbye_and_ok && opt_ignore_rtp_after_bye_confirmed &&
+		   (opt_ignore_rtp_after_bye_confirmed && c_branch->seenbye_and_ok &&
 		    c_branch->seenbye_and_ok_time_usec &&
 		    packetS->getTimeUS() > c_branch->seenbye_and_ok_time_usec) ||
 		   (opt_ignore_rtp_after_bye &&
@@ -8225,16 +8225,16 @@ inline bool call_confirmation_for_rtp_processing(Call *call, call_rtp *call_rtp,
 		      packetS->getTimeUS() > c_branch->seenbye_time_usec) ||
 		     (c_branch->seenokbye && c_branch->seenokbye_time_usec &&
 		      packetS->getTimeUS() > c_branch->seenokbye_time_usec))) ||
-		   (c_branch->seencancel_and_ok && opt_ignore_rtp_after_cancel_confirmed &&
+		   (opt_ignore_rtp_after_cancel_confirmed && c_branch->seencancel_and_ok &&
 		    c_branch->seencancel_and_ok_time_usec &&
 		    packetS->getTimeUS() > c_branch->seencancel_and_ok_time_usec) ||
-		   (c_branch->seenauthfailed && opt_ignore_rtp_after_auth_failed &&
+		   (opt_ignore_rtp_after_auth_failed && c_branch->seenauthfailed &&
 		    c_branch->seenauthfailed_time_usec &&
 		    packetS->getTimeUS() > c_branch->seenauthfailed_time_usec) ||
-		   (c_branch->ignore_rtp_after_response_time_usec && opt_ignore_rtp_after_response &&
+		   (opt_ignore_rtp_after_response && c_branch->ignore_rtp_after_response_time_usec &&
 		    packetS->getTimeUS() > c_branch->ignore_rtp_after_response_time_usec) ||
 		   (opt_ignore_rtp_before_connect && !call->timing.connect_time_us) ||
-		   (c_branch->end_call_rtp && hash_modify_queue_length_ms) ||
+		   (hash_modify_queue_length_ms && c_branch->end_call_rtp) ||
 		   (call->flags & FLAG_SKIPCDR))) {
 			return(false);
 		}
@@ -8244,20 +8244,20 @@ inline bool call_confirmation_for_rtp_processing(Call *call, call_rtp *call_rtp,
 		}
 		extern int opt_rtp_check_both_sides_by_sdp;
 		if(opt_rtp_check_both_sides_by_sdp >= 3 &&
-		   !call_rtp->is_rtcp &&
+		   !is_rtcp &&
 		   !(call->typeIs(SKINNY_NEW) ? opt_rtpfromsdp_onlysip_skinny : opt_rtpfromsdp_onlysip)) {
-			if(!iscaller_is_set(call_rtp->iscaller)) {
+			if(!iscaller_is_set(iscaller)) {
 				return(false);
 			}
 			if(call_info->find_by_dest ?
 			    calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), false) :
 			    calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), false)) {
 				if(opt_rtp_check_both_sides_by_sdp == 3) {
-					call->set_callerd_confirm_rtp_by_both_sides_sdp(call_rtp->iscaller);
+					call->set_callerd_confirm_rtp_by_both_sides_sdp(iscaller);
 				}
 				return(true);
 			} else if(opt_rtp_check_both_sides_by_sdp == 3 &&
-				  !call->get_callerd_confirm_rtp_by_both_sides_sdp(call_rtp->iscaller)) {
+				  !call->get_callerd_confirm_rtp_by_both_sides_sdp(iscaller)) {
 				return(true);
 			} else {
 				return(false);
@@ -8306,76 +8306,103 @@ bool _process_packet_rtp(packet_s_process_0 *packetS) {
 	call_info->length = 0;
 	call_info->find_by_dest = false;
 	calltable->lock_calls_hash();
-	node_call_rtp *n_call = NULL;
-	if((n_call = calltable->hashfind_by_ip_port(packetS->daddr_(), packetS->dest_(), false))) {
+	cCallsHash::sLookupResult hash_res;
+	if((hash_res = calltable->hashfind_by_ip_port(packetS->daddr_(), packetS->dest_())).found()) {
 		call_info->find_by_dest = true;
 		packetS->blockstore_addflag(25 /*pb lock flag*/);
 	} else {
-		n_call = calltable->hashfind_by_ip_port(packetS->saddr_(), packetS->source_(), false);
+		hash_res = calltable->hashfind_by_ip_port(packetS->saddr_(), packetS->source_());
 		packetS->blockstore_addflag(26 /*pb lock flag*/);
 	}
-	if(!n_call && opt_sdp_use_candidate_srflx) {
-		n_call = calltable->hashfind_by_ip_port(packetS->saddr_(), packetS->dest_(), false, ip_port_call_info::_ta_sdp_candidate);
-		if(!n_call) {
-			n_call = calltable->hashfind_by_ip_port(packetS->daddr_(), packetS->source_(), false, ip_port_call_info::_ta_sdp_candidate);
-			if(n_call) {
+	if(!hash_res.found() && opt_sdp_use_candidate_srflx) {
+		hash_res = calltable->hashfind_by_ip_port(packetS->saddr_(), packetS->dest_(), ip_port_call_info::_ta_sdp_candidate);
+		if(!hash_res.found()) {
+			hash_res = calltable->hashfind_by_ip_port(packetS->daddr_(), packetS->source_(), ip_port_call_info::_ta_sdp_candidate);
+			if(hash_res.found()) {
 				call_info->find_by_dest = true;
 			}
 		}
 	}
-	if(n_call) {
+	if(hash_res.found()) {
 		unsigned counter_rtp_only_packets = 0;
 		bool use_dtls_queue = false;
 		++counter_rtp_packets[0];
-		for (; n_call != NULL; n_call = n_call->next) {
-			call_rtp *call_rtp = n_call;
-			CallBranch *c_branch = call_rtp->c_branch;
-			Call *call = c_branch->call;
-			if(call_confirmation_for_rtp_processing(call, call_rtp, c_branch, call_info, packetS)) {
-				/*
-				if(packetS->getTimeUS() < (call->first_packet_time * 1000000ull + call->first_packet_usec) + (0 * 60 + 0) * 1000000ull) {
-					continue;
-				}
-				*/
-				++counter_rtp_packets[1];
-				if(!call_rtp->is_rtcp) {
-					++counter_rtp_only_packets;
-				}
-				if(ENABLE_DTLS_QUEUE &&
-				   call_rtp->sdp_flags.protocol == sdp_proto_srtp &&
-				   !call->existsSrtpCryptoConfig() &&
-				   call->existsSrtpFingerprint() &&
-				   !use_dtls_queue &&
-				   !call->dtls.queue_move) {
-					if(dtls_queue.existsContent()) {
-						dtls_queue.lock();
-						if(dtls_queue.existsLink(packetS) && !packetS->insert_packets) {
-							dtls_queue.moveToPacket(packetS, opt_ssl_dtls_queue_keep);
-							call->dtls.queue_move = true;
+		struct sCallMatchHelper {
+			packet_s_process_0 *packetS;
+			packet_s_process_calls_info *call_info;
+			unsigned &counter_rtp_only_packets;
+			bool &use_dtls_queue;
+			inline bool addMatchedCall(CallBranch *c_branch, Call *call, int8_t iscaller, u_int16_t is_rtcp, const s_sdp_flags &sdp_flags) {
+				if(call_confirmation_for_rtp_processing(call, iscaller, is_rtcp, c_branch, call_info, packetS)) {
+					++counter_rtp_packets[1];
+					if(!is_rtcp) {
+						++counter_rtp_only_packets;
+					}
+					if(ENABLE_DTLS_QUEUE &&
+					   sdp_flags.protocol == sdp_proto_srtp &&
+					   !call->existsSrtpCryptoConfig() &&
+					   call->existsSrtpFingerprint() &&
+					   !use_dtls_queue &&
+					   !call->dtls.queue_move) {
+						if(dtls_queue.existsContent()) {
+							dtls_queue.lock();
+							if(dtls_queue.existsLink(packetS) && !packetS->insert_packets) {
+								dtls_queue.moveToPacket(packetS, opt_ssl_dtls_queue_keep);
+								call->dtls.queue_move = true;
+							}
+							dtls_queue.unlock();
+							use_dtls_queue = true;
 						}
-						dtls_queue.unlock();
-						use_dtls_queue = true;
+					}
+					packetS->blockstore_addflag(27 /*pb lock flag*/);
+					call_info->calls[call_info->length].c_branch = c_branch;
+					call_info->calls[call_info->length].iscaller = iscaller;
+					call_info->calls[call_info->length].is_rtcp = is_rtcp;
+					call_info->calls[call_info->length].sdp_flags = sdp_flags;
+					if(__atomic_load_n(&call->proc.use_rtcp_mux, __ATOMIC_RELAXED) && !call_info->calls[call_info->length].sdp_flags.rtcp_mux) {
+						s_sdp_flags sdp_flags_other_side;
+						bool has_other = call_info->find_by_dest ?
+								 calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), &sdp_flags_other_side, false) :
+								 calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), &sdp_flags_other_side, false);
+						if(has_other && sdp_flags_other_side.rtcp_mux) {
+							call_info->calls[call_info->length].sdp_flags.rtcp_mux = true;
+						}
+					}
+					call_info->calls[call_info->length].multiple_calls = false;
+					call_info->calls[call_info->length].thread_num_rd = call->proc.thread_num_rd;
+					__SYNC_INC(call->queue.rtp_in);
+					__SYNC_INC(call_info->length);
+					if(call_info->length >= packet_s_process_calls_info::max_calls()) {
+						return(false);
 					}
 				}
-				packetS->blockstore_addflag(27 /*pb lock flag*/);
-				call_info->calls[call_info->length].c_branch = c_branch;
-				call_info->calls[call_info->length].iscaller = call_rtp->iscaller;
-				call_info->calls[call_info->length].is_rtcp = call_rtp->is_rtcp;
-				call_info->calls[call_info->length].sdp_flags = call_rtp->sdp_flags;
-				if(call->sip.use_rtcp_mux && !call_info->calls[call_info->length].sdp_flags.rtcp_mux) {
-					s_sdp_flags *sdp_flags_other_side = call_info->find_by_dest ?
-									     calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), false) :
-									     calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), false);
-					if(sdp_flags_other_side && sdp_flags_other_side->rtcp_mux) {
-						call_info->calls[call_info->length].sdp_flags.rtcp_mux = true;
+				return(true);
+			}
+		} match_helper = { packetS, call_info, counter_rtp_only_packets, use_dtls_queue };
+		if(hash_res.slot_ipv4) {
+			sCallsHashSlotIPv4 *slot = hash_res.slot_ipv4;
+			if(match_helper.addMatchedCall(slot->c_branch, slot->call, slot->iscaller, slot->is_rtcp, slot->sdp_flags) &&
+			   slot->sdp_mul_idx != 0u) {
+				const cCallsHash &calls_hash = calltable->getCallsHash();
+				for(u_int32_t idx = slot->sdp_mul_idx; idx != 0u; ) {
+					sSdpMultiplicationCallNode *mul_node = calls_hash.getSdpMultiplicationNode(idx);
+					if(!match_helper.addMatchedCall(mul_node->c_branch, mul_node->call, mul_node->iscaller, mul_node->is_rtcp, mul_node->sdp_flags)) {
+						break;
 					}
+					idx = mul_node->next_idx;
 				}
-				call_info->calls[call_info->length].multiple_calls = false;
-				call_info->calls[call_info->length].thread_num_rd = call->proc.thread_num_rd;
-				__SYNC_INC(call->queue.rtp_in);
-				__SYNC_INC(call_info->length);
-				if(call_info->length >= packet_s_process_calls_info::max_calls()) {
-					break;
+			}
+		} else if(hash_res.call_entry) {
+			call_rtp *call_entry = hash_res.call_entry;
+			if(match_helper.addMatchedCall(call_entry->c_branch, call_entry->call, call_entry->iscaller, call_entry->is_rtcp, call_entry->sdp_flags) &&
+			   hash_res.next_sdp_mul_idx != 0u) {
+				const cCallsHash &calls_hash = calltable->getCallsHash();
+				for(u_int32_t idx = hash_res.next_sdp_mul_idx; idx != 0u; ) {
+					sSdpMultiplicationCallNode *mul_node = calls_hash.getSdpMultiplicationNode(idx);
+					if(!match_helper.addMatchedCall(mul_node->c_branch, mul_node->call, mul_node->iscaller, mul_node->is_rtcp, mul_node->sdp_flags)) {
+						break;
+					}
+					idx = mul_node->next_idx;
 				}
 			}
 		}
@@ -15041,44 +15068,372 @@ void ProcessRtpPacket::flushDownstream() {
 	}
 }
 
+inline bool ProcessRtpPacket::find_hash_add_call(packet_s_process_0 *packetS, CallBranch *c_branch, Call *call,
+						 int8_t iscaller, u_int16_t is_rtcp, const s_sdp_flags &sdp_flags,
+						 unsigned *counters, unsigned &counter_rtp_only_packets, bool &use_dtls_queue) {
+	if(call->isAllocFlagOK() && !call->proc.stopProcessing) {
+		#if not EXPERIMENTAL_SUPPRESS_CALL_CONFIRMATION_FOR_RTP_PROCESSING
+		if(call_confirmation_for_rtp_processing(call, iscaller, is_rtcp, c_branch, &packetS->call_info, packetS)) {
+		#endif
+			++counters[1];
+			if(!is_rtcp) {
+				++counter_rtp_only_packets;
+			}
+			if(ENABLE_DTLS_QUEUE &&
+			   sdp_flags.protocol == sdp_proto_srtp &&
+			   !call->existsSrtpCryptoConfig() &&
+			   call->existsSrtpFingerprint() &&
+			   !use_dtls_queue) {
+				if(opt_ssl_enable_dtls_queue == 2) {
+					if(dtls_queue.existsContent()) {
+						unsigned c = dtls_queue.existsLink(packetS);
+						bool needMove = false;
+						call->dtls_queue_lock();
+						if(call->dtls.queue_move < c) {
+							call->dtls.queue_move = c;
+							needMove = true;
+						}
+						call->dtls_queue_unlock();
+						if(needMove && !packetS->insert_packets) {
+							dtls_queue.moveToPacket(packetS, true);
+							call->dtls.queue_move = c;
+						}
+						use_dtls_queue = true;
+					}
+				} else {
+					if(!call->dtls.queue_move && dtls_queue.existsContent()) {
+						dtls_queue.lock();
+						if(dtls_queue.existsLink(packetS) && !packetS->insert_packets) {
+							dtls_queue.moveToPacket(packetS, opt_ssl_dtls_queue_keep);
+							call->dtls.queue_move = true;
+						}
+						dtls_queue.unlock();
+						use_dtls_queue = true;
+					}
+				}
+			}
+			packetS->blockstore_addflag(34 /*pb lock flag*/);
+			int idx = packetS->call_info.length;
+			packetS->call_info.calls[idx].c_branch = c_branch;
+			packetS->call_info.calls[idx].iscaller = iscaller;
+			packetS->call_info.calls[idx].is_rtcp = is_rtcp;
+			packetS->call_info.calls[idx].sdp_flags = sdp_flags;
+			if(if_unlikely(__atomic_load_n(&call->proc.use_rtcp_mux, __ATOMIC_RELAXED) && !packetS->call_info.calls[idx].sdp_flags.rtcp_mux)) {
+				s_sdp_flags sdp_flags_other_side;
+				bool has_other = packetS->call_info.find_by_dest ?
+						 calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), &sdp_flags_other_side, false) :
+						 calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), &sdp_flags_other_side, false);
+				if(has_other && sdp_flags_other_side.rtcp_mux) {
+					packetS->call_info.calls[idx].sdp_flags.rtcp_mux = true;
+				}
+			}
+			packetS->call_info.calls[idx].multiple_calls = false;
+			packetS->call_info.calls[idx].thread_num_rd = call->proc.thread_num_rd;
+			__SYNC_INC(call->queue.rtp_in);
+			__SYNC_INC(packetS->call_info.length);
+			if(packetS->call_info.length >= packet_s_process_calls_info::max_calls()) {
+				return(false);
+			}
+		#if not EXPERIMENTAL_SUPPRESS_CALL_CONFIRMATION_FOR_RTP_PROCESSING
+		}
+		#endif
+	} else if(!call->isAllocFlagOK() && !__atomic_exchange_n(&call->lifecycle.bad_flags_warning[1], true, __ATOMIC_RELAXED)) {
+		syslog(LOG_WARNING, "WARNING: bad flags in call: %s: alloc_flag: %i, stop_processing: %i (find_hash)",
+		       call->id.call_id.c_str(),
+		       call->alloc_flag, call->proc.stopProcessing);
+	}
+	return(true);
+}
+
+inline void ProcessRtpPacket::find_hash_finalize(packet_s_process_0 *packetS, unsigned counter_rtp_only_packets) {
+	if(if_unlikely(counter_rtp_only_packets > 1
+	   #if not EXPERIMENTAL_SUPPRESS_AUDIOCODES
+	   && !packetS->audiocodes
+	   #endif
+	   )) {
+		for(int i = 0; i < packetS->call_info.length; i++) {
+			if(!packetS->call_info.calls[i].is_rtcp) {
+				packetS->call_info.calls[i].multiple_calls = true;
+			}
+		}
+	}
+}
+
 template<bool SemConsumeMode>
 inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets, unsigned range_begin, unsigned range_end,
 					      unsigned *counters, u_int16_t stack_queue_index,
 					      bool enable_dtls_with_lock, bool enable_dtls_lockless,
 					      sBatchBlockUnlock *batch_unlock) {
-	for(unsigned batch_index = range_begin; batch_index < range_end; batch_index++) {
-		if(if_likely(batch_index + 4 < range_end)) {
-			__builtin_prefetch(batch_packets[batch_index + 4], 1, 1);
+	const cCallsHash &calls_hash = calltable->getCallsHash();
+	const bool ipv4_ready = calls_hash.isReadyIPv4();
+	const bool check_end_call_rtp = (hash_modify_queue_length_ms != 0);
+	struct sMiniBatch {
+		packet_s_process_0 *packetS;
+		u_int64_t h_dst;
+		u_int64_t h_src;
+		sCallsHashSlotIPv4 *slot;
+		sSdpMultiplicationCallNode *sdp_mul_first;
+		sSdpMultiplicationCallNode *sdp_mul_prefetch;
+		u_int32_t d_ip;
+		u_int32_t s_ip;
+		int32_t slot_idx_dst;
+		int32_t slot_idx_src;
+		u_int16_t d_port;
+		u_int16_t s_port;
+		u_int8_t mode;    // 0 = skip, 1 = IPv4 fast path, 2 = IPv6 fallback
+		u_int8_t find_by_dest;
+	} items[16];
+	for(unsigned mb_base = range_begin; mb_base < range_end; mb_base += 16u) {
+		unsigned n = range_end - mb_base;
+		if(n > 16u) {
+			n = 16u;
 		}
-		packet_s_process_0 *packetS = batch_packets[batch_index];
-		if(if_unlikely(!packetS)) {
-			syslog(LOG_NOTICE, "NULL packetS in %s %i", __FILE__, __LINE__);
-			this->hash_find_flag[batch_index] = -2;
+		// Pass 1: validate packets, compute IPv4 hashes, prefetch L3-resident ctrl[] groups
+		for(unsigned k = 0; k < n; ++k) {
+			if(if_likely(mb_base + k + 8u < range_end)) {
+				__builtin_prefetch(batch_packets[mb_base + k + 8u], 1, 1);
+			}
+			packet_s_process_0 *packetS = batch_packets[mb_base + k];
+			items[k].packetS = packetS;
+			if(if_unlikely(!packetS)) {
+				syslog(LOG_NOTICE, "NULL packetS in %s %i", __FILE__, __LINE__);
+				items[k].mode = 0;
+				continue;
+			}
+			if(if_unlikely(enable_dtls_lockless && packetS->isDtlsHandshake())) {
+				items[k].mode = 0;
+				continue;
+			}
+			packetS->init2_rtp();
+			#if not EXPERIMENTAL_PACKETS_WITHOUT_IP
+			const vmIP *da = packetS->daddr_pt_();
+			const vmIP *sa = packetS->saddr_pt_();
+			if(if_unlikely(!ipv4_ready || cCallsHashUtil::isVmIPv6(*da) || cCallsHashUtil::isVmIPv6(*sa))) {
+				items[k].mode = 2;
+				continue;
+			}
+			items[k].d_ip = da->getIPv4();
+			items[k].s_ip = sa->getIPv4();
+			#else
+			vmIP da = packetS->daddr_();
+			vmIP sa = packetS->saddr_();
+			if(if_unlikely(!ipv4_ready || cCallsHashUtil::isVmIPv6(da) || cCallsHashUtil::isVmIPv6(sa))) {
+				items[k].mode = 2;
+				continue;
+			}
+			items[k].d_ip = da.getIPv4();
+			items[k].s_ip = sa.getIPv4();
+			#endif
+			items[k].d_port = packetS->dest_().getPort();
+			items[k].s_port = packetS->source_().getPort();
+			items[k].h_dst = cCallsHashUtil::hashIPv4(items[k].d_ip, items[k].d_port);
+			items[k].h_src = cCallsHashUtil::hashIPv4(items[k].s_ip, items[k].s_port);
+			calls_hash.prefetchCtrlIPv4(items[k].h_dst);
+			calls_hash.prefetchCtrlIPv4(items[k].h_src);
+			items[k].mode = 1;
+		}
+		// Pass 2: SIMD match ctrl[] -> prefetch 32B slots[] ONLY on hash tag hit
+		for(unsigned k = 0; k < n; ++k) {
+			if(if_unlikely(items[k].mode != 1)) {
+				continue;
+			}
+			int32_t slot_idx_dst = calls_hash.probeFirstGroupIPv4(items[k].h_dst);
+			items[k].slot_idx_dst = slot_idx_dst;
+			if(slot_idx_dst == 0) {
+				items[k].slot_idx_src = calls_hash.probeFirstGroupIPv4(items[k].h_src);
+			} else {
+				items[k].slot_idx_src = -2; // src probe skipped; falls back to full lookup if dst fails key verify
+			}
+		}
+		// Pass 3: verify slot key match, prefetch Call hot cache lines & first sdp_mul node
+		bool any_sdp_mul = false;
+		for(unsigned k = 0; k < n; ++k) {
+			if(if_unlikely(items[k].mode != 1)) {
+				continue;
+			}
+			sCallsHashSlotIPv4 *slot = NULL;
+			u_int8_t find_by_dest = 0;
+			int32_t slot_idx_dst = items[k].slot_idx_dst;
+			if(slot_idx_dst > 0) {
+				sCallsHashSlotIPv4 *dst_slot = calls_hash.getSlotIPv4ByIndex(slot_idx_dst);
+				if(if_likely(dst_slot->ipv4 == items[k].d_ip && dst_slot->port == items[k].d_port)) {
+					slot = dst_slot;
+					find_by_dest = 1;
+				}
+			} else if(if_unlikely(slot_idx_dst < 0)) {
+				sCallsHashSlotIPv4 *dst_slot = calls_hash.findIPv4ByHash(items[k].h_dst, items[k].d_ip, items[k].d_port);
+				if(dst_slot) {
+					slot = dst_slot;
+					find_by_dest = 1;
+				}
+			}
+			if(!slot) {
+				int32_t slot_idx_src = items[k].slot_idx_src;
+				if(slot_idx_src > 0) {
+					sCallsHashSlotIPv4 *src_slot = calls_hash.getSlotIPv4ByIndex(slot_idx_src);
+					if(if_likely(src_slot->ipv4 == items[k].s_ip && src_slot->port == items[k].s_port)) {
+						slot = src_slot;
+					}
+				} else if(if_unlikely(slot_idx_src < 0)) {
+					slot = calls_hash.findIPv4ByHash(items[k].h_src, items[k].s_ip, items[k].s_port);
+				}
+			}
+			items[k].slot = slot;
+			items[k].find_by_dest = find_by_dest;
+			items[k].sdp_mul_first = NULL;
+			items[k].sdp_mul_prefetch = NULL;
+			if(slot) {
+				Call *call = slot->call;
+				__builtin_prefetch(call, 0, 1);
+				__builtin_prefetch(&call->proc, 0, 1);
+				__builtin_prefetch((void*)&call->queue.rtp_in, 1, 1);
+				if(check_end_call_rtp) {
+					__builtin_prefetch((void*)&slot->c_branch->end_call_rtp, 0, 1);
+				}
+				u_int32_t mul_idx = slot->sdp_mul_idx;
+				if(mul_idx != 0u) {
+					sSdpMultiplicationCallNode *mul_node = calls_hash.getSdpMultiplicationNode(mul_idx);
+					items[k].sdp_mul_first = mul_node;
+					items[k].sdp_mul_prefetch = mul_node;
+					__builtin_prefetch(mul_node, 0, 1);
+					any_sdp_mul = true;
+				}
+			}
+		}
+		// Pass 3b (only when any packet in mini-batch has SDP multiplication):
+		// prefetch Call hot cache lines & next nodes across hops 2..5 in parallel
+		for(unsigned depth = 0; any_sdp_mul && depth < 4u; ++depth) {
+			any_sdp_mul = false;
+			for(unsigned k = 0; k < n; ++k) {
+				if(items[k].mode == 1 && items[k].sdp_mul_prefetch != NULL) {
+					sSdpMultiplicationCallNode *mul_node = items[k].sdp_mul_prefetch;
+					Call *mul_call = mul_node->call;
+					__builtin_prefetch(mul_call, 0, 1);
+					__builtin_prefetch(&mul_call->proc, 0, 1);
+					__builtin_prefetch((void*)&mul_call->queue.rtp_in, 1, 1);
+					if(check_end_call_rtp) {
+						__builtin_prefetch((void*)&mul_node->c_branch->end_call_rtp, 0, 1);
+					}
+					u_int32_t next_idx = mul_node->next_idx;
+					if(next_idx != 0u) {
+						sSdpMultiplicationCallNode *next_mul_node = calls_hash.getSdpMultiplicationNode(next_idx);
+						items[k].sdp_mul_prefetch = next_mul_node;
+						__builtin_prefetch(next_mul_node, 0, 1);
+						any_sdp_mul = true;
+					} else {
+						items[k].sdp_mul_prefetch = NULL;
+					}
+				}
+			}
+		}
+		// Pass 4: complete confirmation, call_info & dispatch in exact order
+		for(unsigned k = 0; k < n; ++k) {
+			unsigned batch_index = mb_base + k;
+			if(if_unlikely(items[k].mode == 0)) {
+				this->hash_find_flag[batch_index] = -2;
+				if(SemConsumeMode) {
+					sem_post(&this->sem_items_ready);
+				}
+				continue;
+			}
+			packet_s_process_0 *packetS = items[k].packetS;
+			if(if_unlikely(items[k].mode == 2)) {
+				this->find_hash(packetS, counters, false);
+			} else {
+				packetS->blockstore_addflag(31 /*pb lock flag*/);
+				packetS->call_info.length = 0;
+				packetS->call_info.find_by_dest = false;
+				sCallsHashSlotIPv4 *slot = items[k].slot;
+				if(slot) {
+					if(items[k].find_by_dest) {
+						packetS->call_info.find_by_dest = true;
+						packetS->blockstore_addflag(32 /*pb lock flag*/);
+					} else {
+						packetS->blockstore_addflag(33 /*pb lock flag*/);
+					}
+					unsigned counter_rtp_only_packets = 0;
+					bool use_dtls_queue = false;
+					++counters[0];
+					if(this->find_hash_add_call(packetS, slot->c_branch, slot->call,
+								    slot->iscaller, slot->is_rtcp, slot->sdp_flags,
+								    counters, counter_rtp_only_packets, use_dtls_queue) &&
+					   items[k].sdp_mul_first != NULL) {
+						for(sSdpMultiplicationCallNode *mul_node = items[k].sdp_mul_first; mul_node != NULL; ) {
+							u_int32_t next_idx = mul_node->next_idx;
+							sSdpMultiplicationCallNode *next_mul_node = next_idx ? calls_hash.getSdpMultiplicationNode(next_idx) : NULL;
+							if(next_mul_node) {
+								__builtin_prefetch(next_mul_node, 0, 1);
+							}
+							if(!this->find_hash_add_call(packetS, mul_node->c_branch, mul_node->call,
+										     mul_node->iscaller, mul_node->is_rtcp, mul_node->sdp_flags,
+										     counters, counter_rtp_only_packets, use_dtls_queue)) {
+								break;
+							}
+							mul_node = next_mul_node;
+						}
+					}
+					this->find_hash_finalize(packetS, counter_rtp_only_packets);
+				} else if(if_unlikely(opt_sdp_use_candidate_srflx)) {
+					cCallsHash::sLookupResult sdp_cand_res = calltable->hashfind_by_ip_port(packetS->saddr_(), vmPort(items[k].d_port), ip_port_call_info::_ta_sdp_candidate);
+					if(!sdp_cand_res.found()) {
+						sdp_cand_res = calltable->hashfind_by_ip_port(packetS->daddr_(), vmPort(items[k].s_port), ip_port_call_info::_ta_sdp_candidate);
+						if(sdp_cand_res.found()) {
+							packetS->call_info.find_by_dest = true;
+						}
+					}
+					if(sdp_cand_res.found()) {
+						unsigned counter_rtp_only_packets = 0;
+						bool use_dtls_queue = false;
+						++counters[0];
+						if(sdp_cand_res.slot_ipv4) {
+							sCallsHashSlotIPv4 *cand_slot = sdp_cand_res.slot_ipv4;
+							if(this->find_hash_add_call(packetS, cand_slot->c_branch, cand_slot->call,
+										    cand_slot->iscaller, cand_slot->is_rtcp, cand_slot->sdp_flags,
+										    counters, counter_rtp_only_packets, use_dtls_queue) &&
+							   cand_slot->sdp_mul_idx != 0u) {
+								for(u_int32_t idx = cand_slot->sdp_mul_idx; idx != 0u; ) {
+									sSdpMultiplicationCallNode *mul_node = calls_hash.getSdpMultiplicationNode(idx);
+									if(!this->find_hash_add_call(packetS, mul_node->c_branch, mul_node->call,
+												     mul_node->iscaller, mul_node->is_rtcp, mul_node->sdp_flags,
+												     counters, counter_rtp_only_packets, use_dtls_queue)) {
+										break;
+									}
+									idx = mul_node->next_idx;
+								}
+							}
+						} else if(sdp_cand_res.call_entry) {
+							call_rtp *call_entry = sdp_cand_res.call_entry;
+							if(this->find_hash_add_call(packetS, call_entry->c_branch, call_entry->call,
+										    call_entry->iscaller, call_entry->is_rtcp, call_entry->sdp_flags,
+										    counters, counter_rtp_only_packets, use_dtls_queue) &&
+							   sdp_cand_res.next_sdp_mul_idx != 0u) {
+								for(u_int32_t idx = sdp_cand_res.next_sdp_mul_idx; idx != 0u; ) {
+									sSdpMultiplicationCallNode *mul_node = calls_hash.getSdpMultiplicationNode(idx);
+									if(!this->find_hash_add_call(packetS, mul_node->c_branch, mul_node->call,
+												     mul_node->iscaller, mul_node->is_rtcp, mul_node->sdp_flags,
+												     counters, counter_rtp_only_packets, use_dtls_queue)) {
+										break;
+									}
+									idx = mul_node->next_idx;
+								}
+							}
+						}
+						this->find_hash_finalize(packetS, counter_rtp_only_packets);
+					}
+				}
+			}
+			if(if_likely(packetS->call_info.length > 0)) {
+				this->hash_find_flag[batch_index] = 1;
+			} else if(enable_dtls_with_lock && packetS->isDtlsHandshake()) {
+				dtls_queue.push(packetS, opt_ssl_dtls_queue_keep, true);
+				this->hash_find_flag[batch_index] = -2;
+			} else {
+				PACKET_S_PROCESS_PUSH_TO_STACK(&packetS, stack_queue_index, batch_unlock);
+				this->hash_find_flag[batch_index] = -1;
+			}
 			if(SemConsumeMode) {
 				sem_post(&this->sem_items_ready);
 			}
-			continue;
-		}
-		if(if_unlikely(enable_dtls_lockless && packetS->isDtlsHandshake())) {
-			this->hash_find_flag[batch_index] = -2;
-			if(SemConsumeMode) {
-				sem_post(&this->sem_items_ready);
-			}
-			continue;
-		}
-		packetS->init2_rtp();
-		this->find_hash(packetS, counters, false);
-		if(if_likely(packetS->call_info.length > 0)) {
-			this->hash_find_flag[batch_index] = 1;
-		} else if(enable_dtls_with_lock && packetS->isDtlsHandshake()) {
-			dtls_queue.push(packetS, opt_ssl_dtls_queue_keep, true);
-			this->hash_find_flag[batch_index] = -2;
-		} else {
-			PACKET_S_PROCESS_PUSH_TO_STACK(&packetS, stack_queue_index, batch_unlock);
-			this->hash_find_flag[batch_index] = -1;
-		}
-		if(SemConsumeMode) {
-			sem_post(&this->sem_items_ready);
 		}
 	}
 }
@@ -15440,133 +15795,83 @@ void ProcessRtpPacket::find_hash(packet_s_process_0 *packetS, unsigned *counters
 	if(if_unlikely(lock)) {
 		calltable->lock_calls_hash_read_all();
 	}
-	node_call_rtp *n_call = NULL;
+	cCallsHash::sLookupResult hash_res;
 	#if not EXPERIMENTAL_PACKETS_WITHOUT_IP
 		#if EXPERIMENTAL_PRECREATION_RTP_HASH_INDEX
-			n_call = calltable->hashfind_by_ip_port(h_dst, packetS->daddr_pt_(), packetS->dest_(), false);
+			hash_res = calltable->hashfind_by_ip_port(h_dst, packetS->daddr_pt_(), packetS->dest_());
 		#else
-			n_call = calltable->hashfind_by_ip_port(packetS->daddr_pt_(), packetS->dest_(), false);
+			hash_res = calltable->hashfind_by_ip_port(packetS->daddr_pt_(), packetS->dest_());
 		#endif
 	#else
-		n_call = calltable->hashfind_by_ip_port(packetS->daddr_(), packetS->dest_(), false);
+		hash_res = calltable->hashfind_by_ip_port(packetS->daddr_(), packetS->dest_());
 	#endif
-	if(n_call) {
+	if(hash_res.found()) {
 		packetS->call_info.find_by_dest = true;
 		packetS->blockstore_addflag(32 /*pb lock flag*/);
 	} else {
 		#if not EXPERIMENTAL_PACKETS_WITHOUT_IP
 			#if EXPERIMENTAL_PRECREATION_RTP_HASH_INDEX
-				n_call = calltable->hashfind_by_ip_port(h_src, packetS->saddr_pt_(), packetS->source_(), false);
+				hash_res = calltable->hashfind_by_ip_port(h_src, packetS->saddr_pt_(), packetS->source_());
 			#else
-				n_call = calltable->hashfind_by_ip_port(packetS->saddr_pt_(), packetS->source_(), false);
+				hash_res = calltable->hashfind_by_ip_port(packetS->saddr_pt_(), packetS->source_());
 			#endif
 		#else
-			n_call = calltable->hashfind_by_ip_port(packetS->saddr_(), packetS->source_(), false);
+			hash_res = calltable->hashfind_by_ip_port(packetS->saddr_(), packetS->source_());
 		#endif
-		if(n_call) {
+		if(hash_res.found()) {
 			packetS->blockstore_addflag(33 /*pb lock flag*/);
 		}
 	}
-	if(!n_call && opt_sdp_use_candidate_srflx) {
-		n_call = calltable->hashfind_by_ip_port(packetS->saddr_(), packetS->dest_(), false, ip_port_call_info::_ta_sdp_candidate);
-		if(!n_call) {
-			n_call = calltable->hashfind_by_ip_port(packetS->daddr_(), packetS->source_(), false, ip_port_call_info::_ta_sdp_candidate);
-			if(n_call) {
+	if(!hash_res.found() && opt_sdp_use_candidate_srflx) {
+		hash_res = calltable->hashfind_by_ip_port(packetS->saddr_(), packetS->dest_(), ip_port_call_info::_ta_sdp_candidate);
+		if(!hash_res.found()) {
+			hash_res = calltable->hashfind_by_ip_port(packetS->daddr_(), packetS->source_(), ip_port_call_info::_ta_sdp_candidate);
+			if(hash_res.found()) {
 				packetS->call_info.find_by_dest = true;
 			}
 		}
 	}
 	packetS->call_info.length = 0;
-	if(n_call) {
+	if(hash_res.found()) {
 		unsigned counter_rtp_only_packets = 0;
 		bool use_dtls_queue = false;
 		++counters[0];
-		for (; n_call != NULL; n_call = n_call->next) {
-			call_rtp *call_rtp = n_call;
-			CallBranch *c_branch = call_rtp->c_branch;
-			Call *call = c_branch->call;
-			if(call->isAllocFlagOK() && !call->proc.stopProcessing) {
-				#if not EXPERIMENTAL_SUPPRESS_CALL_CONFIRMATION_FOR_RTP_PROCESSING
-				if(call_confirmation_for_rtp_processing(call, call_rtp, c_branch, &packetS->call_info, packetS)) {
-				#endif
-					++counters[1];
-					if(!call_rtp->is_rtcp) {
-						++counter_rtp_only_packets;
-					}
-					if(ENABLE_DTLS_QUEUE &&
-					   call_rtp->sdp_flags.protocol == sdp_proto_srtp &&
-					   !call->existsSrtpCryptoConfig() &&
-					   call->existsSrtpFingerprint() &&
-					   !use_dtls_queue) {
-						if(opt_ssl_enable_dtls_queue == 2) {
-							if(dtls_queue.existsContent()) {
-								unsigned c = dtls_queue.existsLink(packetS);
-								bool needMove = false;
-								call->dtls_queue_lock();
-								if(call->dtls.queue_move < c) {
-									call->dtls.queue_move = c;
-									needMove = true;
-								}
-								call->dtls_queue_unlock();
-								if(needMove && !packetS->insert_packets) {
-									dtls_queue.moveToPacket(packetS, true);
-									call->dtls.queue_move = c;
-								}
-								use_dtls_queue = true;
-							}
-						} else {
-							if(!call->dtls.queue_move && dtls_queue.existsContent()) {
-								dtls_queue.lock();
-								if(dtls_queue.existsLink(packetS) && !packetS->insert_packets) {
-									dtls_queue.moveToPacket(packetS, opt_ssl_dtls_queue_keep);
-									call->dtls.queue_move = true;
-								}
-								dtls_queue.unlock();
-								use_dtls_queue = true;
-							}
-						}
-					}
-					packetS->blockstore_addflag(34 /*pb lock flag*/);
-					packetS->call_info.calls[packetS->call_info.length].c_branch = c_branch;
-					packetS->call_info.calls[packetS->call_info.length].iscaller = call_rtp->iscaller;
-					packetS->call_info.calls[packetS->call_info.length].is_rtcp = call_rtp->is_rtcp;
-					packetS->call_info.calls[packetS->call_info.length].sdp_flags = call_rtp->sdp_flags;
-					if(call->sip.use_rtcp_mux && !packetS->call_info.calls[packetS->call_info.length].sdp_flags.rtcp_mux) {
-						s_sdp_flags *sdp_flags_other_side = packetS->call_info.find_by_dest ?
-										     calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), false) :
-										     calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), false);
-						if(sdp_flags_other_side && sdp_flags_other_side->rtcp_mux) {
-							packetS->call_info.calls[packetS->call_info.length].sdp_flags.rtcp_mux = true;
-						}
-					}
-					packetS->call_info.calls[packetS->call_info.length].multiple_calls = false;
-					packetS->call_info.calls[packetS->call_info.length].thread_num_rd = call->proc.thread_num_rd;
-					__SYNC_INC(call->queue.rtp_in);
-					__SYNC_INC(packetS->call_info.length);
-					if(packetS->call_info.length >= packet_s_process_calls_info::max_calls()) {
+		if(hash_res.slot_ipv4) {
+			sCallsHashSlotIPv4 *slot = hash_res.slot_ipv4;
+			if(this->find_hash_add_call(packetS, slot->c_branch, slot->call,
+						    slot->iscaller, slot->is_rtcp, slot->sdp_flags,
+						    counters, counter_rtp_only_packets, use_dtls_queue) &&
+			   slot->sdp_mul_idx != 0u) {
+				const cCallsHash &calls_hash = calltable->getCallsHash();
+				for(u_int32_t idx = slot->sdp_mul_idx; idx != 0u; ) {
+					sSdpMultiplicationCallNode *mul_node = calls_hash.getSdpMultiplicationNode(idx);
+					if(!this->find_hash_add_call(packetS, mul_node->c_branch, mul_node->call,
+								     mul_node->iscaller, mul_node->is_rtcp, mul_node->sdp_flags,
+								     counters, counter_rtp_only_packets, use_dtls_queue)) {
 						break;
 					}
-				#if not EXPERIMENTAL_SUPPRESS_CALL_CONFIRMATION_FOR_RTP_PROCESSING
-				}
-				#endif
-			} else if(!call->isAllocFlagOK() && !call->lifecycle.bad_flags_warning[1]) {
-				syslog(LOG_WARNING, "WARNING: bad flags in call: %s: alloc_flag: %i, stop_processing: %i (find_hash)", 
-				       call->id.call_id.c_str(),
-				       call->alloc_flag, call->proc.stopProcessing);
-				call->lifecycle.bad_flags_warning[1] = true;
-			}
-		}
-		if(counter_rtp_only_packets > 1
-		   #if not EXPERIMENTAL_SUPPRESS_AUDIOCODES
-		   && !packetS->audiocodes
-		   #endif
-		   ) {
-			for(int i = 0; i < packetS->call_info.length; i++) {
-				if(!packetS->call_info.calls[i].is_rtcp) {
-					packetS->call_info.calls[i].multiple_calls = true;
+					idx = mul_node->next_idx;
 				}
 			}
+		} else if(hash_res.call_entry) {
+			call_rtp *call_entry = hash_res.call_entry;
+			if(this->find_hash_add_call(packetS, call_entry->c_branch, call_entry->call,
+						    call_entry->iscaller, call_entry->is_rtcp, call_entry->sdp_flags,
+						    counters, counter_rtp_only_packets, use_dtls_queue) &&
+			   hash_res.next_sdp_mul_idx != 0u) {
+				const cCallsHash &calls_hash = calltable->getCallsHash();
+				for(u_int32_t idx = hash_res.next_sdp_mul_idx; idx != 0u; ) {
+					sSdpMultiplicationCallNode *mul_node = calls_hash.getSdpMultiplicationNode(idx);
+					if(!this->find_hash_add_call(packetS, mul_node->c_branch, mul_node->call,
+								     mul_node->iscaller, mul_node->is_rtcp, mul_node->sdp_flags,
+								     counters, counter_rtp_only_packets, use_dtls_queue)) {
+						break;
+					}
+					idx = mul_node->next_idx;
+				}
+			}
 		}
+		this->find_hash_finalize(packetS, counter_rtp_only_packets);
 	}
 	if(if_unlikely(lock)) {
 		calltable->unlock_calls_hash_read_all();
