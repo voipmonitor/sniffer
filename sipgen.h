@@ -3,8 +3,8 @@
 
 
 #include <string>
-#include <map>
-#include <set>
+#include <vector>
+#include <list>
 
 #include "ip.h"
 #include "tools.h"
@@ -81,6 +81,9 @@ public:
 	bool is_full() {
 		return(full);
 	}
+	bool is_aged(u_int64_t now_us) const {
+		return(first_time && now_us >= first_time + max_time);
+	}
 	u_char *get_packet(u_int16_t &size, u_int64_t &time) {
 		if(pos >= packets.size()) {
 			return(NULL);
@@ -120,6 +123,12 @@ public:
 	}
 	void force_push() {
 		if(packets_in) {
+			push(packets_in);
+			packets_in = NULL;
+		}
+	}
+	void flush_if_aged(u_int64_t now_us) {
+		if(packets_in && packets_in->is_aged(now_us)) {
 			push(packets_in);
 			packets_in = NULL;
 		}
@@ -238,28 +247,35 @@ public:
 		sStat() {
 			calls = 0;
 			packets_per_sec = 0;
+			bytes_per_sec = 0;
+			tx_drops = 0;
 		}
 		unsigned calls;
-		unsigned packets_per_sec;
+		u_int64_t packets_per_sec;
+		u_int64_t bytes_per_sec;
+		u_int64_t tx_drops;
 	};
 public:
 	sgMaster(unsigned count_calls_instances);
 	~sgMaster();
-	void set_start_params(unsigned max_calls, unsigned max_time);
+	void set_start_params(unsigned max_calls, unsigned max_time, unsigned remainder_calls = 0);
 	void set_dst_pcap(const char *pcap_filename);
 	void set_interface(const char *interface);
 	void start();
+	bool has_failed() const;
+	void set_failed();
 private:
 	void process();
 	void process_packet(u_char *packet, u_int16_t size, u_int64_t time);
 	void evEnd();
-	void evStat(unsigned index, unsigned calls, unsigned packets_per_sec);
+	void evStat(unsigned index, unsigned calls, u_int64_t packets_per_sec, u_int64_t bytes_per_sec, u_int64_t tx_drops);
 	void printStat();
 	void checkEnd();
 	static void *start_destroy_thread(void *arg);
 	void destroy_thread();
 	static void *start_stat_thread(void *arg);
 	void stat_thread_proc();
+	static void onSignal(int sig);
 private:
 	unsigned count_calls_instances;
 	sgCalls **calls_instances;
@@ -268,6 +284,7 @@ private:
 	sgPacketsPool *packets_pool;
 	u_int64_t time_delay;
 	unsigned max_calls;
+	unsigned remainder_calls;
 	unsigned max_time;
 	string pcap_filename;
 	PcapDumper *dumper;
@@ -275,34 +292,188 @@ private:
 	volatile bool end;
 	sgPacketsDestroyQueue destroy_queue;
 	pthread_t destroy_queue_thread;
+	bool destroy_thread_started;
 	pthread_t stat_thread;
+	bool stat_thread_started;
 	volatile bool terminating;
+	volatile bool failed;
 friend class sgCalls;
 };
 
 class sgCalls {
 public:
+	static const u_int64_t WHEEL_FINE_TICK_US = 100ULL;
+	static const unsigned WHEEL_FINE_BUCKETS = 512u;
+	static const unsigned WHEEL_FINE_MASK = WHEEL_FINE_BUCKETS - 1u;
+	static const u_int64_t WHEEL_COARSE_TICK_US = 10000ULL;
+	static const unsigned WHEEL_COARSE_BUCKETS = 1024u;
+	static const unsigned WHEEL_COARSE_MASK = WHEEL_COARSE_BUCKETS - 1u;
+	static const unsigned TX_RING_FRAME_SIZE = 2048u;
+	static const unsigned TX_RING_BLOCK_SIZE = 65536u;
+	static const unsigned TX_RING_BLOCK_NR = 128u; // 4096 frames (8 MB) per worker
+	static const unsigned TX_BATCH_SIZE = 256u;
+
+	// FIFO circular port pool ensuring maximum cooldown before port reuse.
+	struct sPortPool {
+		sPortPool() : buf(NULL), cap(0), head(0), tail(0), count(0) {}
+		~sPortPool() { delete [] buf; }
+		void init(u_int16_t begin_port, u_int16_t end_port, u_int16_t step) {
+			delete [] buf;
+			cap = (end_port >= begin_port) ? (((end_port - begin_port) / step) + 1u) : 0u;
+			buf = cap ? new FILE_LINE(0) u_int16_t[cap] : NULL;
+			head = 0;
+			tail = 0;
+			count = cap;
+			for(unsigned i = 0; i < cap; i++) {
+				buf[i] = (u_int16_t)(begin_port + i * step);
+			}
+		}
+		inline u_int16_t get() {
+			if(!count) {
+				return(0);
+			}
+			u_int16_t p = buf[head];
+			if(++head >= cap) head = 0;
+			--count;
+			return(p);
+		}
+		inline void free(u_int16_t p) {
+			if(!p || count >= cap) {
+				return;
+			}
+			buf[tail] = p;
+			if(++tail >= cap) tail = 0;
+			++count;
+		}
+		inline bool empty() const { return(count == 0); }
+		u_int16_t *buf;
+		unsigned cap;
+		unsigned head;
+		unsigned tail;
+		unsigned count;
+	};
+
 	sgCalls(sgMaster *master, unsigned master_index,
 		const char *callid_prefix,
 		vmIP sip_src_ip,
 		vmIP sip_dst_ip,
 		vmIP rtp_src_ip,
 		vmIP rtp_dst_ip,
-		vmPort sip_dst_port);
+		vmPort sip_dst_port,
+		int cpu_core = -1);
 	~sgCalls();
 	void start(unsigned max_calls, unsigned max_time, bool run_in_thread);
+	void join();
 	static void *start_process(void *arg);
 	void process();
 	void set_dst_pcap(const char *pcap_filename);
 	void set_interface(const char *interface);
+	static void init_clock();
+	static inline u_int64_t now_us() {
+		#if defined(__x86_64__) && defined(__SIZEOF_INT128__)
+		u_int64_t mul = __atomic_load_n(&clock_us_mul, __ATOMIC_ACQUIRE);
+		if(__builtin_expect(mul != 0, 1)) {
+			u_int64_t cur = rdtsc();
+			u_int64_t base_c = __atomic_load_n(&clock_base_tsc, __ATOMIC_RELAXED);
+			u_int64_t delta = cur >= base_c ? (cur - base_c) : 0ULL;
+			return(clock_base_mono_us + (u_int64_t)(((__uint128_t)delta * mul) >> CLOCK_US_SHIFT));
+		}
+		#endif
+		return(monotonic_us());
+	}
+	static inline u_int64_t monotonic_us() {
+		timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		return((u_int64_t)ts.tv_sec * 1000000ULL + (u_int64_t)ts.tv_nsec / 1000ULL);
+	}
+	static inline u_int64_t realtime_offset_us() {
+		return(__atomic_load_n(&clock_epoch_offset_us, __ATOMIC_ACQUIRE));
+	}
+	static inline u_int32_t csum_sum(const void *data, unsigned len) {
+		const u_char *p = (const u_char*)data;
+		u_int32_t sum = 0;
+		unsigned i = 0;
+		for(; i + 1 < len; i += 2) {
+			u_int16_t w;
+			memcpy(&w, p + i, 2);
+			sum += w;
+		}
+		if(i < len) {
+			u_int16_t last = 0;
+			((u_char*)&last)[0] = p[i];
+			sum += last;
+		}
+		return(sum);
+	}
+	static inline u_int16_t csum_fold16(u_int32_t sum) {
+		while(sum >> 16) {
+			sum = (sum & 0xFFFFu) + (sum >> 16);
+		}
+		return((u_int16_t)sum);
+	}
+	static inline u_int16_t csum_finalize(u_int32_t sum) {
+		return((u_int16_t)~csum_fold16(sum));
+	}
+	static inline u_int16_t csum_finalize_udp(u_int32_t sum) {
+		u_int16_t c = csum_finalize(sum);
+		return(c ? c : 0xFFFFu);
+	}
+	static inline u_int32_t csum_ipv4_pseudo(u_int32_t saddr_be, u_int32_t daddr_be, u_int16_t udp_len_be) {
+		u_int32_t sum = 0;
+		sum += (saddr_be & 0xFFFFu) + (saddr_be >> 16);
+		sum += (daddr_be & 0xFFFFu) + (daddr_be >> 16);
+		sum += htons(IPPROTO_UDP);
+		sum += udp_len_be;
+		return(sum);
+	}
+	inline u_int32_t next_rand() {
+		u_int64_t x = rng_state;
+		x ^= x >> 12;
+		x ^= x << 25;
+		x ^= x >> 27;
+		rng_state = x;
+		return((u_int32_t)((x * 2685821657736338717ULL) >> 32));
+	}
+	inline u_int32_t rand_range(u_int32_t min_val, u_int32_t max_val) {
+		if(max_val <= min_val) {
+			return(min_val);
+		}
+		return(min_val + (next_rand() % (max_val - min_val + 1u)));
+	}
+	static inline u_int32_t mix32(u_int32_t h) {
+		h ^= h >> 16;
+		h *= 0x85ebca6bu;
+		h ^= h >> 13;
+		h *= 0xc2b2ae35u;
+		h ^= h >> 16;
+		return(h ? h : 1u);
+	}
+	inline u_int32_t alloc_ssrc() {
+		u_int32_t seq = ++ssrc_seq;
+		u_int32_t key = ((u_int32_t)(master_index & 0xFFu) << 24) ^ (seq & 0x00FFFFFFu) ^ 0x9E3779B9u;
+		return(mix32(key));
+	}
 private:
-	u_char *create_udp_packet(u_char *data, unsigned int data_len,
+	static void init_clock_once();
+	u_char *create_udp_packet(const u_char *data, unsigned int data_len,
 				  vmIPport *src, vmIPport *dst,
-				  unsigned *packet_len);
-	static pcap_pkthdr *create_pcap_pkthdr(u_int64_t time, unsigned packet_len);
-	void newCall();
-	void sendPacket(u_char *data, unsigned data_len,
-			vmIPport *src, vmIPport *dst, u_int64_t time);
+				  u_int16_t ip_id,
+				  unsigned *packet_len,
+				  u_char *dst_buf = NULL);
+	sgCall *newCall(int32_t slot_idx, u_int64_t start_us);
+	void sendPacket(const u_char *data, unsigned data_len,
+			vmIPport *src, vmIPport *dst, u_int16_t ip_id, u_int64_t time);
+	bool sendPrebuiltRtp(sgStream *stream, u_int64_t time);
+	int open_tx_ring();
+	void close_tx_ring();
+	u_char *acquire_tx_frame(unsigned max_len);
+	void commit_tx_frame(u_int16_t len);
+	int flush_tx_ring(bool force = false);
+	void wheel_init(u_int64_t start_us);
+	void wheel_schedule(int32_t slot_idx, u_int64_t due_us);
+	int32_t wheel_pop_fine();
+	int32_t wheel_pop_coarse();
+	u_int64_t wheel_next_due_us() const;
 private:
 	sgMaster *master;
 	unsigned master_index;
@@ -312,22 +483,52 @@ private:
 	vmIP rtp_src_ip;
 	vmIP rtp_dst_ip;
 	vmPort sip_dst_port;
-	cBitSet sip_src_port_used;
-	cBitSet rtp_src_port_used;
-	cBitSet rtp_dst_port_used;
-	set<u_int32_t> ssrc_used;
-	map<string, sgCall*> calls;
+	int cpu_core;
+	u_char src_mac[6];
+	u_char dst_mac[6];
+	sPortPool sip_src_port_used;
+	sPortPool rtp_src_port_used;
+	sPortPool rtp_dst_port_used;
+	u_int32_t ssrc_seq;
+	u_int64_t call_seq;
+	u_int64_t rng_state;
+	vector<sgCall*> call_slots;
+	unsigned active_calls;
+	u_int64_t wheel_fine_tick;
+	u_int64_t wheel_coarse_tick;
+	int32_t wheel_fine_head[WHEEL_FINE_BUCKETS];
+	int32_t wheel_fine_tail[WHEEL_FINE_BUCKETS];
+	int32_t wheel_coarse_head[WHEEL_COARSE_BUCKETS];
+	int32_t wheel_coarse_tail[WHEEL_COARSE_BUCKETS];
 	unsigned max_calls;
 	unsigned max_time;
+	u_int64_t stop_time_us;
 	string pcap_filename;
 	PcapDumper *dumper;
 	string interface;
 	pcap_t *pcap;
+	int tx_fd;
+	u_char *tx_ring;
+	size_t tx_ring_size;
+	unsigned tx_frame_nr;
+	unsigned tx_ring_mask;
+	unsigned tx_ring_idx;
+	unsigned tx_pending;
+	void *tx_cur_hdr;
+	u_int64_t tx_drops;
 	sgPacketsQueue packets_queue;
 	pthread_t thread;
+	bool thread_started;
 	volatile bool end;
-	unsigned packets_counter;
+	u_int64_t packets_counter;
+	u_int64_t bytes_counter;
 	u_int64_t packets_counter_last_time;
+	static const unsigned int CLOCK_US_SHIFT = 40u;
+	static pthread_once_t clock_once;
+	static u_int64_t clock_base_tsc;
+	static u_int64_t clock_base_mono_us;
+	static u_int64_t clock_us_mul;
+	static u_int64_t clock_epoch_offset_us;
 friend class sgMaster;
 friend class sgCall;
 friend class sgStream;
@@ -355,7 +556,7 @@ public:
 		rslt_rtp_skip = 3
 	};
 public:
-	sgCall(sgCalls *calls);
+	sgCall(sgCalls *calls, u_int64_t start_us = 0);
 	~sgCall();
 private:
 	string create_callid();
@@ -363,14 +564,15 @@ private:
 	string create_domain();
 	string create_tag();
 	inline string rand_str(const char *charset, const int charset_size, int len_min, int len_max) {
-		int len = len_min + (rand() % (len_max - len_min + 1));
+		int len = (int)calls->rand_range((u_int32_t)len_min, (u_int32_t)len_max);
 		string rslt;
+		rslt.reserve(len);
 		for(int i = 0; i < len; ++i) {
-			rslt += charset[rand() % charset_size];
+			rslt += charset[calls->next_rand() % (u_int32_t)charset_size];
 		}
 		return(rslt);
 	}
-	eRsltProcess process_state(u_int64_t time, u_int16_t &packets);
+	eRsltProcess process_state(u_int64_t time);
 	void set_next_state();
 	void create_sip_packet(u_int64_t time);
 	void create_rtp_packets(u_int64_t time);
@@ -385,6 +587,7 @@ private:
 	u_int8_t direction(eState state);
 private:
 	sgCalls *calls;
+	int32_t wheel_next;
 	string callid;
 	string from;
 	string from_domain;
@@ -392,10 +595,15 @@ private:
 	string to;
 	string to_domain;
 	string to_tag;
+	string branch_invite;
+	string branch_ack;
+	string branch_bye;
 	string ua_src;
 	string ua_dst;
 	u_int16_t cseq_invite;
 	u_int16_t cseq_bye;
+	u_int16_t sip_ip_id_a;
+	u_int16_t sip_ip_id_b;
 	vmIPport sip_src;
 	vmIPport sip_dst;
 	vmIPport rtp_src;
@@ -415,15 +623,74 @@ friend class sgStream;
 
 class sgStream {
 public:
+	static const unsigned RTP_PAYLOAD_SIZE = 160u;
+	static const unsigned RTP_FRAME_SIZE = 14u + 20u + 8u + 12u + RTP_PAYLOAD_SIZE; // 214 B
+	static const unsigned MELODY_FRAMES = 384u; // 7.68 s @ 20 ms (4 bars of 125 BPM Atari Ghostbusters loop)
 	sgStream(sgCall *call, u_int8_t direction);
 	~sgStream();
 	void create_rtp_packet(u_int64_t time);
+	inline u_int16_t emit_ipv4_frame(u_char *dst_buf) {
+		memcpy(dst_buf, hdr_tpl, 54u);
+		u_char *ip_p = dst_buf + 14u;
+		u_char *udp_p = dst_buf + 34u;
+		u_char *rtp_p = dst_buf + 42u;
+
+		u_int16_t id_be = htons(ip_id++);
+		memcpy(ip_p + 4, &id_be, 2);
+		u_int32_t ip_s = (u_int32_t)ip_csum_base + (u_int32_t)id_be;
+		ip_s = (ip_s & 0xFFFFu) + (ip_s >> 16);
+		u_int16_t ip_csum = (u_int16_t)~ip_s;
+		memcpy(ip_p + 10, &ip_csum, 2);
+
+		u_char b1 = first_pkt ? (u_char)(0x80u | 8u) : (u_char)8u;
+		first_pkt = false;
+		rtp_p[1] = b1;
+		u_int16_t seq_be = htons(seq++);
+		u_int32_t ts_be = htonl(ts);
+		ts += RTP_PAYLOAD_SIZE;
+		memcpy(rtp_p + 2, &seq_be, 2);
+		memcpy(rtp_p + 4, &ts_be, 4);
+
+		unsigned f = melody_pos;
+		if(++melody_pos >= MELODY_FRAMES) melody_pos = 0;
+		u_int8_t ch = direction ? 1u : 0u;
+		const u_char *payload = pcma_frame(ch, f);
+
+		u_int16_t w0;
+		memcpy(&w0, rtp_p, 2);
+		u_int32_t us = (u_int32_t)udp_csum_base + (u_int32_t)pcma_frame_csum(ch, f) +
+			       (u_int32_t)w0 + (u_int32_t)seq_be + (ts_be & 0xFFFFu) + (ts_be >> 16);
+		us = (us & 0xFFFFu) + (us >> 16);
+		us = (us & 0xFFFFu) + (us >> 16);
+		u_int16_t ucs = (u_int16_t)~us;
+		if(!ucs) ucs = 0xFFFFu;
+		memcpy(udp_p + 6, &ucs, 2);
+
+		memcpy(dst_buf + 54u, payload, RTP_PAYLOAD_SIZE);
+		return((u_int16_t)RTP_FRAME_SIZE);
+	}
+	static void init_pcma_melody();
+	static const u_char *pcma_frame(u_int8_t channel, unsigned frame_idx);
+	static u_int16_t pcma_frame_csum(u_int8_t channel, unsigned frame_idx);
 private:
+	void init_ipv4_template();
+	static void init_pcma_melody_once();
+	static u_char linear_to_alaw(int16_t pcm_val);
 	sgCall *call;
 	u_int8_t direction;
 	u_int32_t ssrc;
 	u_int16_t seq;
 	u_int32_t ts;
+	u_int16_t ip_id;
+	unsigned melody_pos;
+	bool first_pkt;
+	bool is_ipv4;
+	u_char hdr_tpl[54];
+	u_int16_t ip_csum_base;
+	u_int16_t udp_csum_base;
+	static pthread_once_t pcma_once;
+	static u_char pcma_buf[2][MELODY_FRAMES][RTP_PAYLOAD_SIZE];
+	static u_int16_t pcma_csum[2][MELODY_FRAMES];
 };
 
 
