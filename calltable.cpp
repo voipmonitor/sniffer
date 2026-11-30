@@ -1366,7 +1366,7 @@ Call::closeRawFiles() {
 
 int Call::add_ip_port(CallBranch *c_branch,
 		      vmIP sip_src_addr, vmIP addr, ip_port_call_info::eTypeAddr type_addr, vmPort port, struct timeval *ts, 
-		      char *sessid, char *sdp_label, 
+		      const char *sessid, char *sdp_label, 
 		      list<srtp_crypto_config> *srtp_crypto_config_list, string *srtp_fingerprint,
 		      char *to, char *to_uri, char *domain_to, char *domain_to_uri, char *branch, 
 		      int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime,
@@ -1543,7 +1543,7 @@ bool Call::refresh_data_ip_port(CallBranch *c_branch,
 
 void Call::add_ip_port_hash(CallBranch *c_branch,
 			    vmIP sip_src_addr, vmIP addr, ip_port_call_info::eTypeAddr type_addr, vmPort port, struct timeval *ts, 
-			    char *sessid, char *sdp_label, bool multipleSdpMedia, 
+			    const char *sessid, char *sdp_label, bool multipleSdpMedia, 
 			    list<srtp_crypto_config> *srtp_crypto_config_list, string *srtp_fingerprint,
 			    char *to, char *to_uri, char *domain_to, char *domain_to_uri, char *branch,
 			    int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime,
@@ -1553,18 +1553,19 @@ void Call::add_ip_port_hash(CallBranch *c_branch,
 	}
 
 	if(sessid && !multipleSdpMedia) {
-		int sessidIndex = get_index_by_sessid_to(c_branch, sessid, to, sip_src_addr, type_addr);
+		int sessidIndex = get_index_by_sessid_to(c_branch, sessid, to, sip_src_addr, type_addr, iscaller, addr, port);
 		if(sessidIndex >= 0) {
+			int new_iscaller = iscaller_is_set(iscaller) ? iscaller : c_branch->ip_port[sessidIndex].iscaller;
 			if(c_branch->ip_port[sessidIndex].sip_src_addr == sip_src_addr &&
 			   (c_branch->ip_port[sessidIndex].addr != addr ||
 			    c_branch->ip_port[sessidIndex].port != port ||
-			    c_branch->ip_port[sessidIndex].iscaller != iscaller)) {
+			    c_branch->ip_port[sessidIndex].iscaller != new_iscaller)) {
 				((Calltable*)calltable)->hashRemove(c_branch, c_branch->ip_port[sessidIndex].addr, c_branch->ip_port[sessidIndex].port);
-				((Calltable*)calltable)->hashAdd(addr, port, getTimeUS(ts), c_branch, iscaller, 0, sdp_flags, type_addr, sip_seq);
+				((Calltable*)calltable)->hashAdd(addr, port, getTimeUS(ts), c_branch, new_iscaller, 0, sdp_flags, type_addr, sip_seq);
 				if(opt_rtcp) {
 					((Calltable*)calltable)->hashRemove(c_branch, c_branch->ip_port[sessidIndex].addr, c_branch->ip_port[sessidIndex].port.inc(), true);
 					if(!sdp_flags.rtcp_mux && !sdp_flags.is_mt_application()) {
-						((Calltable*)calltable)->hashAdd(addr, port.inc(), getTimeUS(ts), c_branch, iscaller, 1, sdp_flags, type_addr, sip_seq);
+						((Calltable*)calltable)->hashAdd(addr, port.inc(), getTimeUS(ts), c_branch, new_iscaller, 1, sdp_flags, type_addr, sip_seq);
 					}
 				}
 				//cout << "change ip/port for sessid " << sessid << " ip:" << addr.getString() << "/" << this->ip_port[sessidIndex].addr.getString() << " port:" << port << "/" <<  this->ip_port[sessidIndex].port << endl;
@@ -1574,11 +1575,11 @@ void Call::add_ip_port_hash(CallBranch *c_branch,
 					c_branch->ip_port[sessidIndex].addr = addr;
 					c_branch->ip_port[sessidIndex].port = port;
 				}
-				c_branch->ip_port[sessidIndex].iscaller = iscaller;
+				c_branch->ip_port[sessidIndex].iscaller = new_iscaller;
 			}
 			this->refresh_data_ip_port(c_branch, addr, port, ts, 
 						   srtp_crypto_config_list, srtp_fingerprint,
-						   iscaller, rtpmap, sdp_flags, ptime, sip_seq);
+						   new_iscaller, rtpmap, sdp_flags, ptime, sip_seq);
 			return;
 		}
 	}
@@ -1641,18 +1642,27 @@ int Call::get_index_by_ip_port(CallBranch *c_branch, vmIP addr, vmPort port, boo
 	return -1;
 }
 
-int Call::get_index_by_sessid_to(CallBranch *c_branch, const char *sessid, const char *to, vmIP sip_src_addr, ip_port_call_info::eTypeAddr type_addr) {
+int Call::get_index_by_sessid_to(CallBranch *c_branch, const char *sessid, const char *to, vmIP sip_src_addr, ip_port_call_info::eTypeAddr type_addr, int iscaller, vmIP addr, vmPort port) {
+	int match_fallback = -1;
 	for(int i = 0; i < c_branch->ipport_n; i++) {
 		if(!strcmp(c_branch->ip_port[i].sessid.c_str(), sessid) &&
 		   (!to || !strcmp(c_branch->ip_port[i].to.c_str(), to)) &&
 		   c_branch->ip_port[i].sip_src_addr == sip_src_addr &&
 		   c_branch->ip_port[i].type_addr == type_addr) {
-			// we have found it
-			return i;
+			if(c_branch->ip_port[i].iscaller == iscaller) {
+				// exact match including direction
+				return i;
+			}
+			if(c_branch->ip_port[i].addr == addr && c_branch->ip_port[i].port == port) {
+				// same media endpoint (e.g. direction refined from -1 or 183 -> 200 OK)
+				match_fallback = i;
+			} else if(match_fallback < 0 && !iscaller_is_set(c_branch->ip_port[i].iscaller)) {
+				// existing entry had unknown direction (-1)
+				match_fallback = i;
+			}
 		}
 	}
-	// not found
-	return -1;
+	return match_fallback;
 }
 
 int Call::get_index_by_iscaller(CallBranch *c_branch, int iscaller) {

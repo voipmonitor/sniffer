@@ -51,7 +51,6 @@ typedef vector<RTP*> CALL_RTP_DYNAMIC_ARRAY_TYPE;
 #define MAX_RTPMAP 40          //!< max rtpmap records
 #define MAXNODE 150000
 #define MAX_SIPCALLERDIP 8
-#define MAXLEN_SDP_SESSID 30
 #define MAXLEN_SDP_LABEL 20
 
 #define INVITE 1
@@ -2843,7 +2842,7 @@ public:
 		}
 		return(index_call_ip_port_by_src);
 	}
-	int get_index_by_sessid_to(CallBranch *c_branch, const char *sessid, const char *to, vmIP sip_src_addr, ip_port_call_info::eTypeAddr type_addr);
+	int get_index_by_sessid_to(CallBranch *c_branch, const char *sessid, const char *to, vmIP sip_src_addr, ip_port_call_info::eTypeAddr type_addr, int iscaller, vmIP addr, vmPort port);
 	int get_index_by_iscaller(CallBranch *c_branch, int iscaller);
 	
 	bool is_multiple_to_branch(CallBranch *c_branch);
@@ -2901,7 +2900,7 @@ public:
 	
 	int add_ip_port(CallBranch *c_branch,
 			vmIP sip_src_addr, vmIP addr, ip_port_call_info::eTypeAddr type_addr, vmPort port, struct timeval *ts, 
-			char *sessid, char *sdp_label, 
+			const char *sessid, char *sdp_label, 
 			list<srtp_crypto_config> *srtp_crypto_config_list, string *srtp_fingerprint,
 			char *to, char *to_uri, char *domain_to, char *domain_to_uri, char *branch,
 			int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime,
@@ -2913,7 +2912,7 @@ public:
 				  u_int32_t sip_seq = 0);
 	void add_ip_port_hash(CallBranch *c_branch,
 			      vmIP sip_src_addr, vmIP addr, ip_port_call_info::eTypeAddr type_addr, vmPort port, struct timeval *ts, 
-			      char *sessid, char *sdp_label, bool multipleSdpMedia, 
+			      const char *sessid, char *sdp_label, bool multipleSdpMedia,  
 			      list<srtp_crypto_config> *srtp_crypto_config_list, string *rtp_fingerprint,
 			      char *to, char *to_uri, char *domain_to, char *domain_to_uri, char *branch,
 			      int iscaller, RTPMAP *rtpmap, s_sdp_flags sdp_flags, u_int16_t ptime,

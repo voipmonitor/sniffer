@@ -2945,7 +2945,7 @@ int get_rtpmap_from_sdp(char *sdp_text, unsigned long len, bool is_video, RTPMAP
 }
 
 int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, size_t sdp_text_len,
-			 int sip_method, char *sessid, 
+			 int sip_method, string *sessid, 
 			 s_sdp_media_data *sdp_media_data,
 			 list<s_sdp_media_data*> **next_sdp_media_data) {
  
@@ -2958,22 +2958,54 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 	
 	s = _gettag(sdp_text,sdp_text_len, "o=", &l);
 	if(l == 0) return 0;
-	while(l > 0 && *s != ' ') {
-		++s;
-		--l;
+	// o=<username> <sess-id> <sess-version> <nettype> <addrtype> <unicast-address>
+	// RFC 4566: the tuple of all fields except <sess-version> is the globally unique session identifier;
+	// <sess-id> alone is not unique (e.g. the answerer may reuse the offerer's sess-id)
+	unsigned long line_len = 0;
+	while(line_len < l && s[line_len] != '\r' && s[line_len] != '\n') {
+		++line_len;
 	}
-	if(l <= 1) return 0;
-	++s;
-	--l;
-	unsigned long ispace = 0;
-	char *space = s;
-	while(ispace < l - 1 && *space != ' ') {
-		++ispace;
-		++space;
+	struct {
+		unsigned long begin;
+		unsigned long len;
+	} tokens[32];
+	unsigned token_count = 0;
+	unsigned long sessid_pos = 0;
+	while(sessid_pos < line_len && token_count < sizeof(tokens) / sizeof(tokens[0])) {
+		while(sessid_pos < line_len && s[sessid_pos] == ' ') {
+			++sessid_pos;
+		}
+		if(sessid_pos >= line_len) {
+			break;
+		}
+		unsigned long field_begin = sessid_pos;
+		while(sessid_pos < line_len && s[sessid_pos] != ' ') {
+			++sessid_pos;
+		}
+		tokens[token_count].begin = field_begin;
+		tokens[token_count].len = sessid_pos - field_begin;
+		++token_count;
 	}
-	unsigned sessid_length = MIN(ispace, MAXLEN_SDP_SESSID - 1);
-	memcpy(sessid, s, sessid_length);
-	sessid[sessid_length] = 0;
+	if(token_count < 2) return 0;
+	// <sess-version> is normally field 2, but locate it relative to <nettype> ("IN") when present
+	// to also tolerate spaces in <username> (token_count > 6) or empty <username> (o= <sess-id> ...)
+	unsigned skip_field_index = 2;
+	if(token_count >= 5 &&
+	   tokens[token_count - 3].len == 2 &&
+	   !strncasecmp(s + tokens[token_count - 3].begin, "IN", 2) &&
+	   (token_count >= 6 || (s > sdp_text && s[-1] == ' '))) {
+		skip_field_index = token_count - 4;
+	}
+	sessid->clear();
+	sessid->reserve(sessid_pos);
+	for(unsigned i = 0; i < token_count; ++i) {
+		if(i != skip_field_index) {
+			if(!sessid->empty()) {
+				*sessid += ' ';
+			}
+			sessid->append(s + tokens[i].begin, tokens[i].len);
+		}
+	}
 	
 	s = _gettag(sdp_text,sdp_text_len, "s=", &l);
 	if(s && l > 0 &&
@@ -4797,11 +4829,11 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 			sdplen = datalen - (sdp - from_data);
 		}
 	}
-	char sessid[MAXLEN_SDP_SESSID];
+	string sessid;
 	s_sdp_media_data sdp_media_data;
 	list<s_sdp_media_data*> *next_sdp_media_data = NULL;
 	if(get_ip_port_from_sdp(call, packetS, sdp, sdplen,
-				packetS->sip_method, sessid,
+				packetS->sip_method, &sessid,
 				&sdp_media_data,
 				&next_sdp_media_data)) {
 		unsigned sdp_media_data_count = 1 + (next_sdp_media_data ? next_sdp_media_data->size() : 0);
@@ -4852,7 +4884,7 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 					     (c_branch->saddr == packetS->daddr_() && c_branch->sport == packetS->dest_())))) {
 						//printf("sdp [%u] port[%u]\n", tmp_addr, tmp_port);
 						call->add_ip_port_hash(c_branch, packetS->saddr_(), sdp_media_data_item->ip, ip_port_call_info::_ta_base, sdp_media_data_item->port, packetS->getTimeval_pt(), 
-								       sessid, sdp_media_data_item->label, sdp_media_data_count > 1, 
+								       sessid.c_str(), sdp_media_data_item->label, sdp_media_data_count > 1, 
 								       sdp_media_data_item->srtp_crypto_config_list, sdp_media_data_item->srtp_fingerprint,
 								       to, to_uri, domain_to, domain_to_uri, branch,
 								       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction, packetS->sip_rtp_sync_seq);
@@ -4866,14 +4898,14 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 						}
 						if(alias.isSet()) {
 							call->add_ip_port_hash(c_branch, packetS->saddr_(), alias, ip_port_call_info::_ta_natalias, sdp_media_data_item->port, packetS->getTimeval_pt(), 
-									       sessid, sdp_media_data_item->label, sdp_media_data_count > 1, 
+									       sessid.c_str(), sdp_media_data_item->label, sdp_media_data_count > 1, 
 									       sdp_media_data_item->srtp_crypto_config_list, sdp_media_data_item->srtp_fingerprint,
 									       to, to_uri, domain_to, domain_to_uri, branch,
 									       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction, packetS->sip_rtp_sync_seq);
 						}
 						if(opt_sdp_reverse_ipport) {
 							call->add_ip_port_hash(c_branch, packetS->saddr_(), packetS->saddr_(), ip_port_call_info::_ta_sdp_reverse_ipport, sdp_media_data_item->port, packetS->getTimeval_pt(),
-									       sessid, sdp_media_data_item->label, sdp_media_data_count > 1,
+									       sessid.c_str(), sdp_media_data_item->label, sdp_media_data_count > 1,
 									       sdp_media_data_item->srtp_crypto_config_list, sdp_media_data_item->srtp_fingerprint,
 									       to, to_uri, domain_to, domain_to_uri, branch,
 									       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction, packetS->sip_rtp_sync_seq);
@@ -4883,7 +4915,7 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 								if(c_branch->ip_port[port_i].iscaller != iscaller &&
 								   c_branch->ip_port[port_i].addr != sdp_media_data_item->sdp_srflx_addr[srflx_i]) {
 									call->add_ip_port_hash(c_branch, packetS->saddr_(), sdp_media_data_item->sdp_srflx_addr[srflx_i], ip_port_call_info::_ta_sdp_candidate, c_branch->ip_port[port_i].port, packetS->getTimeval_pt(),
-											       sessid, sdp_media_data_item->label, sdp_media_data_count > 1,
+											       sessid.c_str(), sdp_media_data_item->label, sdp_media_data_count > 1,
 											       sdp_media_data_item->srtp_crypto_config_list, sdp_media_data_item->srtp_fingerprint,
 											       to, to_uri, domain_to, domain_to_uri, branch,
 											       iscaller, sdp_media_data_item->rtpmap, sdp_media_data_item->sdp_flags, sdp_media_data_item->ptime, skip_close_check_due_to_reverse_direction, packetS->sip_rtp_sync_seq);
