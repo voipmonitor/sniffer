@@ -34,6 +34,26 @@ struct sDpdkHeaderPacket {
 	u_char *packet;
 };
 
+struct sDpdkBurstTimestampRun {
+	u_int64_t timestamp_us;
+	u_int32_t tv_sec;
+	u_int32_t tv_usec;
+	u_int16_t end_idx;
+	u_int16_t _pad;
+
+	static inline void append(sDpdkBurstTimestampRun *runs_out, u_int16_t &runs_count, u_int16_t end_idx, u_int64_t timestamp_us) {
+		if(runs_count > 0 && runs_out[runs_count - 1].timestamp_us == timestamp_us) {
+			runs_out[runs_count - 1].end_idx = end_idx;
+			return;
+		}
+		sDpdkBurstTimestampRun &run = runs_out[runs_count++];
+		run.timestamp_us = timestamp_us;
+		run.tv_sec = (u_int32_t)(timestamp_us / 1000000ULL);
+		run.tv_usec = (u_int32_t)(timestamp_us % 1000000ULL);
+		run.end_idx = end_idx;
+	}
+};
+
 struct sDpdkCallback {
 	void *packet_user;
 	sDpdkHeaderPacket *header_packet;
@@ -41,11 +61,21 @@ struct sDpdkCallback {
 	void (*packet_completion)(void *user, pcap_pkthdr *pcap_header, u_char *packet);
 	bool (*packet_completion_plus)(void *user, pcap_pkthdr *pcap_header, u_char *packet, void *pcap_header_plus2,
 				       void *checkProtocolData);
+	void (*packets_complete_range)(void *user, u_int32_t start, u_int32_t end,
+				       const u_int32_t *pkts_len, u_int32_t snaplen,
+				       void *const *headers, void *const *packets,
+				       const sDpdkBurstTimestampRun *ts_runs, u_int16_t ts_runs_count,
+				       void *checkProtocolData);
 	void (*packet_process)(void *user, u_int32_t caplen);
 	void (*packets_get_pointers)(void *user, u_int32_t start, u_int32_t max, u_int32_t *pkts_len, u_int32_t snaplen,
 				     void **headers, void **packets, u_int32_t *count, bool *filled);
 	void (*packets_push)(void *user);
 	void (*packet_process__mbufs_in_packetbuffer)(void *user, pcap_pkthdr *pcap_header, void *mbuf);
+	void (*packets_process__mbufs_in_packetbuffer)(void *user, void *const *mbufs,
+						       u_char *const *packets, const u_int32_t *pkts_len,
+						       u_int32_t count, u_int32_t snaplen,
+						       const sDpdkBurstTimestampRun *ts_runs, u_int16_t ts_runs_count,
+						       void *checkProtocolData);
 	void (*check_block)(void *user, unsigned pos, unsigned count);
 };
 
@@ -93,6 +123,7 @@ string get_dpdk_cpu_cores(bool without_main, bool detect_ht);
 
 u_char *dpdk_mbuf_to_packet(void *mbuf);
 void dpdk_mbuf_free(void *mbuf);
+void dpdk_mbuf_free_bulk(void **mbufs, unsigned int count);
 void dpdk_memcpy(void *dst, void *src, size_t size);
 
 void dpdk_check_configuration();
@@ -101,6 +132,8 @@ void dpdk_check_affinity();
 void init_dpdk();
 void term_dpdk();
 
+
+class cCpuCoreInfo;
 
 class cGlobalDpdkTools {
 public:
@@ -113,6 +146,8 @@ public:
 	static void getThreadsAffinity(string *read, string *worker, string *worker2);
 	static void clearThreadsAffinity();
 private:
+	static bool allocateThreadsAffinity(cCpuCoreInfo *coreInfo, const map<unsigned, unsigned> &ci,
+					    string *read, string *worker, string *worker2);
 	static unsigned get_planned_memory_consumption_mb(string *log = NULL);
 private:
 	static string dpdk_read_thread_lcore;

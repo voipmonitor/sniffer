@@ -8,6 +8,7 @@
 #include "tools.h"
 #include "tools_global.h"
 #include "sync.h"
+#include "sync_modern.h"
 #include "pcap_queue.h"
 #include "voipmonitor_define.h"
 
@@ -108,19 +109,22 @@ extern cThreadMonitor threadMonitor;
 // #endif
 
 #define DPDK_ENV_CFG 0
-#define DPDK_TIMESTAMP_IN_MBUF 1
+#define DPDK_TIMESTAMP_IN_MBUF 0
 #define DPDK_WAIT_FOR_EMPTY_RING_IF_FULL 1
 #define WORKER2_THREAD_SUPPORT 0
 #define DPDK_ZC_SUPPORT 0
 
 #define DPDK_MAX_COUNT_RTE_READ_THREADS 16
+#define DPDK_BURST_TS_RING_SIZE 16384u
+#define DPDK_BURST_TS_RING_MASK (DPDK_BURST_TS_RING_SIZE - 1u)
 
 #define DEBUG_CYCLES false
 #define DEBUG_CYCLES_MAX_LT_MS 100
 #define DEBUG_EXT_STAT false
 
 #define ENABLE_WORKER_SLAVE (opt_dpdk_worker_slave_thread && !opt_dpdk_mbufs_in_packetbuffer)
-#define NEED_INIT_PB_BLOCK (ENABLE_WORKER_SLAVE && !opt_dpdk_copy_packetbuffer)
+#define USE_BATCH_WORKER_PATH (!opt_dpdk_mbufs_in_packetbuffer)
+#define NEED_INIT_PB_BLOCK (USE_BATCH_WORKER_PATH && !opt_dpdk_copy_packetbuffer)
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 
@@ -157,10 +161,456 @@ struct sDpdk_cycles {
 };
 #endif
 
-struct dpdk_ts_helper{
-	volatile uint64_t start_time;
-	volatile uint64_t start_cycles;
-	volatile uint64_t hz;
+class cDpdkTimer {
+public:
+	void initLock() {
+		rte_spinlock_init(&lock);
+	}
+	int init(bool use_lock = true);
+	inline uint64_t getHz() const {
+		return(__atomic_load_n(&hz, __ATOMIC_RELAXED));
+	}
+	inline u_int64_t getTimestampUs() {
+		uint64_t start_time_us_local;
+		uint64_t start_cycles_local;
+		uint64_t reset_cycles_local;
+		#if defined(__SIZEOF_INT128__)
+		uint64_t us_mul_local;
+		uint32_t us_shift_local;
+		#else
+		uint64_t hz_local;
+		#endif
+		for(;;) {
+			uint32_t seq1 = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
+			if(unlikely(seq1 & 1u)) {
+				rte_pause();
+				continue;
+			}
+			start_time_us_local = __atomic_load_n(&start_time_us, __ATOMIC_RELAXED);
+			start_cycles_local = __atomic_load_n(&start_cycles, __ATOMIC_RELAXED);
+			reset_cycles_local = __atomic_load_n(&reset_cycles, __ATOMIC_RELAXED);
+			#if defined(__SIZEOF_INT128__)
+			us_mul_local = __atomic_load_n(&us_per_cycle_mul, __ATOMIC_RELAXED);
+			us_shift_local = __atomic_load_n(&us_per_cycle_shift, __ATOMIC_RELAXED);
+			#else
+			hz_local = __atomic_load_n(&hz, __ATOMIC_RELAXED);
+			#endif
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			uint32_t seq2 = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+			if(likely(seq1 == seq2)) {
+				break;
+			}
+			rte_pause();
+		}
+		uint64_t now_cycles = rte_get_timer_cycles();
+		uint64_t delta_cycles = now_cycles >= start_cycles_local ? (now_cycles - start_cycles_local) : 0;
+		if(unlikely(delta_cycles >= reset_cycles_local)) {
+			return(refreshLocked());
+		}
+		#if defined(__SIZEOF_INT128__)
+		return(start_time_us_local + (uint64_t)(((__uint128_t)delta_cycles * us_mul_local) >> us_shift_local));
+		#else
+		uint64_t shift_s = delta_cycles / hz_local;
+		return(start_time_us_local + shift_s * 1000000ull + (delta_cycles % hz_local) * 1000000ull / hz_local);
+		#endif
+	}
+private:
+	u_int64_t refreshLocked() __attribute__((noinline, cold));
+private:
+	char _pad_begin[VM_CACHELINE_SIZE];
+	volatile uint32_t seq;
+	uint64_t start_time_us;
+	uint64_t start_cycles;
+	uint64_t hz;
+	uint64_t reset_cycles;
+	uint64_t us_per_cycle_mul;
+	uint32_t us_per_cycle_shift;
+	char _pad_lock[VM_CACHELINE_SIZE];
+	rte_spinlock_t lock;
+	char _pad_end[VM_CACHELINE_SIZE];
+};
+
+class cDpdkIdleWait {
+public:
+	static const u_int32_t READ_MAX_IDLE_SLEEP_US = 250u;
+	static const u_int32_t WORKER_MAX_IDLE_SLEEP_US = 1000u;
+
+	cDpdkIdleWait(int usleep_if_no_packet, eDpdkTypeUsleep usleep_type, u_int32_t max_idle_sleep_us)
+		: usleep_if_no_packet(usleep_if_no_packet),
+		  usleep_type(usleep_type),
+		  max_idle_sleep_us(max_idle_sleep_us),
+		  empty_polls(0),
+		  last_rx_burst(0) {
+	}
+
+	inline void onPackets(uint32_t rx_count) {
+		last_rx_burst = rx_count;
+		empty_polls = 0;
+	}
+
+	inline void wait() {
+		if(!usleep_if_no_packet) {
+			return;
+		}
+		if(usleep_type == _dpdk_usleep_type_rte) {
+			rte_delay_us_block(usleep_if_no_packet);
+		} else if(usleep_type == _dpdk_usleep_type_rte_pause) {
+			rte_pause();
+		} else {
+			// Under heavy bursts absorb micro-gaps with a brief pause before sleeping;
+			// when consecutively idle, ramp sleep up to max_idle_sleep_us to cut idle wakeups.
+			if(last_rx_burst >= 128 && empty_polls < 16) {
+				rte_pause();
+				++empty_polls;
+				return;
+			}
+			u_int32_t base_us = (u_int32_t)usleep_if_no_packet;
+			u_int32_t cap_us = base_us > max_idle_sleep_us ? base_us : max_idle_sleep_us;
+			u_int32_t sleep_us = base_us;
+			u_int32_t idle_steps = empty_polls >= 16 ? (empty_polls - 16) : empty_polls;
+			if(idle_steps >= 4) {
+				u_int32_t shift = idle_steps - 3;
+				if(shift > 10) {
+					shift = 10;
+				}
+				u_int64_t scaled = (u_int64_t)base_us << shift;
+				sleep_us = scaled > cap_us ? cap_us : (u_int32_t)scaled;
+			}
+			USLEEP(sleep_us);
+			++empty_polls;
+		}
+	}
+
+private:
+	int usleep_if_no_packet;
+	eDpdkTypeUsleep usleep_type;
+	u_int32_t max_idle_sleep_us;
+	u_int32_t empty_polls;
+	uint32_t last_rx_burst;
+};
+
+// Cache-line-isolated barrier between rte_worker_thread (master) and rte_worker_slave_thread (slave).
+// Uses brief PAUSE spinning under load for sub-microsecond handoff, falling back to cAdaptiveWake
+// futex sleep when idle (~0% idle CPU, eliminating 15k+/s USLEEP(1) stalls).
+class cDpdkWorkerSlaveSync {
+public:
+	enum eState {
+		_state_idle = 0,
+		_state_work_ready = 1,
+		_state_done = 2
+	};
+
+	cDpdkWorkerSlaveSync() : state(_state_idle), slave_start(0), slave_end(0), slave_sleeping(0), slave_exited(0) {
+	}
+
+	inline bool isSlaveSleeping() const {
+		return(__atomic_load_n(&slave_sleeping, __ATOMIC_RELAXED) != 0);
+	}
+
+	inline bool hasSlaveExited() const {
+		return(__atomic_load_n(&slave_exited, __ATOMIC_ACQUIRE) != 0);
+	}
+
+	inline void dispatch(u_int32_t start, u_int32_t end) {
+		slave_start = start;
+		slave_end = end;
+		VM_ATOMIC_STORE_RELEASE(state, _state_work_ready);
+		wake_slave.notify();
+	}
+
+	inline bool slaveWaitWork(volatile bool &terminating, eDpdkTypeUsleep usleep_type, int usleep_us) {
+		if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) == _state_work_ready) {
+			return(!terminating);
+		}
+		if(!usleep_us || usleep_type == _dpdk_usleep_type_rte_pause) {
+			while(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_work_ready) {
+				if(unlikely(terminating)) {
+					return(false);
+				}
+				rte_pause();
+			}
+			return(true);
+		}
+		if(usleep_type == _dpdk_usleep_type_rte) {
+			while(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_work_ready) {
+				if(unlikely(terminating)) {
+					return(false);
+				}
+				rte_delay_us_block(usleep_us);
+			}
+			return(true);
+		}
+		// Short spin catches back-to-back sub-batches (~0.2-0.4 us) without burning cycles
+		// while master is sleeping in USLEEP(1) between RX bursts.
+		for(int sp = 0; sp < 16; sp++) {
+			rte_pause();
+			if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) == _state_work_ready) {
+				return(!terminating);
+			}
+			if(unlikely(terminating)) {
+				return(false);
+			}
+		}
+		while(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_work_ready) {
+			if(unlikely(terminating)) {
+				return(false);
+			}
+			uint32_t tok = wake_slave.prepare_sleep();
+			if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_work_ready && !terminating) {
+				VM_ATOMIC_STORE_RELAXED(slave_sleeping, 1);
+				wake_slave.sleep_if_marked(tok, 10000U);
+				VM_ATOMIC_STORE_RELAXED(slave_sleeping, 0);
+			} else {
+				wake_slave.cancel_sleep();
+			}
+		}
+		return(!terminating);
+	}
+
+	inline void slaveSignalDone() {
+		VM_ATOMIC_STORE_RELEASE(state, _state_done);
+		wake_master.notify();
+	}
+
+	inline void slaveSignalExit() {
+		VM_ATOMIC_STORE_RELEASE(slave_exited, 1);
+		wake_master.notify();
+	}
+
+	// Waits until the slave has either finished the dispatched slice (returns true) or exited
+	// without taking it (returns false, in which case the caller must free the slave slice's mbufs).
+	// Never returns while the slave is still executing processPacketRange(), preventing UAF on shutdown.
+	inline bool masterWaitDone() {
+		if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_done) {
+			for(int sp = 0; sp < 4096; sp++) {
+				rte_pause();
+				if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) == _state_done) {
+					break;
+				}
+				if(unlikely(hasSlaveExited())) {
+					break;
+				}
+			}
+			while(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_done && !hasSlaveExited()) {
+				uint32_t tok = wake_master.prepare_sleep();
+				if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_done && !hasSlaveExited()) {
+					wake_master.sleep_if_marked(tok, 1000U);
+				} else {
+					wake_master.cancel_sleep();
+				}
+			}
+		}
+		bool completed = (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == _state_done);
+		VM_ATOMIC_STORE_RELAXED(state, _state_idle);
+		return(completed);
+	}
+
+	inline void wakeAll() {
+		wake_slave.notify_all();
+		wake_master.notify_all();
+	}
+
+	inline u_int32_t getSlaveStart() const {
+		return(slave_start);
+	}
+
+	inline u_int32_t getSlaveEnd() const {
+		return(slave_end);
+	}
+
+private:
+	char _pad0[VM_CACHELINE_SIZE];
+	volatile uint32_t state;
+	u_int32_t slave_start;
+	u_int32_t slave_end;
+	char _pad1[VM_CACHELINE_SIZE];
+	volatile uint8_t slave_sleeping;
+	volatile uint8_t slave_exited;
+	char _pad2[VM_CACHELINE_SIZE];
+	cAdaptiveWake wake_slave;
+	cAdaptiveWake wake_master;
+};
+
+struct sDpdkBurstTimestampEntry {
+	u_int64_t timestamp_us;
+	u_int32_t pkt_count;
+	u_int32_t _pad;
+};
+
+// Cache-line-isolated SPSC queue from one DPDK read thread to the worker thread.
+// Stores RX burst timestamps in a compact paired SPSC ring (256 KB, L2-resident) so
+// read/worker threads never touch the second cache line of rte_mbuf (dynfield at offset 104).
+struct sDpdkRxToWorkerQueue {
+	rte_ring *mbuf_ring;
+	sDpdkBurstTimestampEntry *ts_ring;
+	char _pad_prod[VM_CACHELINE_SIZE];
+	volatile u_int32_t ts_write_pos;
+	u_int32_t cached_ts_read_pos;
+	u_int64_t ring_full_drop;
+	u_int64_t count_packets_read;
+	char _pad_cons[VM_CACHELINE_SIZE];
+	volatile u_int32_t ts_read_pos;
+	u_int32_t cached_ts_write_pos;
+	u_int32_t ts_head_remaining;
+	u_int64_t ts_head_timestamp_us;
+	char _pad_end[VM_CACHELINE_SIZE];
+
+	static unsigned int calcPerQueueRingSize(unsigned int total_ring_size, uint16_t nb_queues) {
+		if(nb_queues < 1) {
+			nb_queues = 1;
+		}
+		unsigned int per_queue = (total_ring_size + nb_queues - 1) / nb_queues;
+		if(per_queue < 4096u) {
+			per_queue = 4096u;
+		}
+		unsigned int pow2 = 4096u;
+		while(pow2 < per_queue && pow2 < (1u << 28)) {
+			pow2 <<= 1;
+		}
+		return(pow2);
+	}
+
+	bool init(const char *ring_name, unsigned int ring_size, int socket_id) {
+		mbuf_ring = rte_ring_create(ring_name, ring_size, socket_id, RING_F_SP_ENQ | RING_F_SC_DEQ);
+		if(!mbuf_ring) {
+			return(false);
+		}
+		ts_ring = new FILE_LINE(0) sDpdkBurstTimestampEntry[DPDK_BURST_TS_RING_SIZE];
+		memset(ts_ring, 0, sizeof(sDpdkBurstTimestampEntry) * DPDK_BURST_TS_RING_SIZE);
+		ts_write_pos = 0;
+		cached_ts_read_pos = 0;
+		ts_read_pos = 0;
+		cached_ts_write_pos = 0;
+		ts_head_remaining = 0;
+		ts_head_timestamp_us = 0;
+		ring_full_drop = 0;
+		count_packets_read = 0;
+		return(true);
+	}
+
+	void destroy() {
+		if(mbuf_ring) {
+			rte_mbuf *drain_burst[64];
+			unsigned int nb;
+			while((nb = rte_ring_sc_dequeue_burst(mbuf_ring, (void**)drain_burst, 64, NULL)) > 0) {
+				rte_pktmbuf_free_bulk(drain_burst, nb);
+			}
+			rte_ring_free(mbuf_ring);
+			mbuf_ring = NULL;
+		}
+		if(ts_ring) {
+			delete [] ts_ring;
+			ts_ring = NULL;
+		}
+		ts_write_pos = 0;
+		cached_ts_read_pos = 0;
+		ts_read_pos = 0;
+		cached_ts_write_pos = 0;
+		ts_head_remaining = 0;
+		ts_head_timestamp_us = 0;
+	}
+
+	inline bool peek_oldest_timestamp(u_int64_t *timestamp_us_out) {
+		if(ts_head_remaining > 0) {
+			*timestamp_us_out = ts_head_timestamp_us;
+			return(true);
+		}
+		if(ts_read_pos == cached_ts_write_pos) {
+			cached_ts_write_pos = __atomic_load_n(&ts_write_pos, __ATOMIC_ACQUIRE);
+			if(ts_read_pos == cached_ts_write_pos) {
+				return(false);
+			}
+		}
+		*timestamp_us_out = ts_ring[ts_read_pos & DPDK_BURST_TS_RING_MASK].timestamp_us;
+		return(true);
+	}
+
+	inline bool has_ts_space() {
+		u_int32_t write_pos = ts_write_pos;
+		if(unlikely((u_int32_t)(write_pos - cached_ts_read_pos) >= DPDK_BURST_TS_RING_SIZE)) {
+			cached_ts_read_pos = __atomic_load_n(&ts_read_pos, __ATOMIC_ACQUIRE);
+			if(unlikely((u_int32_t)(write_pos - cached_ts_read_pos) >= DPDK_BURST_TS_RING_SIZE)) {
+				return(false);
+			}
+		}
+		return(true);
+	}
+
+	inline void record_timestamp_burst(uint16_t nb_enq, u_int64_t timestamp_us) {
+		u_int32_t write_pos = ts_write_pos;
+		sDpdkBurstTimestampEntry &slot = ts_ring[write_pos & DPDK_BURST_TS_RING_MASK];
+		slot.timestamp_us = timestamp_us;
+		slot.pkt_count = nb_enq;
+		VM_ATOMIC_STORE_RELEASE(ts_write_pos, write_pos + 1);
+	}
+
+	inline uint16_t enqueue_burst(rte_mbuf **pkts, uint16_t nb_rx, u_int64_t timestamp_us) {
+		if(unlikely(!has_ts_space())) {
+			rte_pktmbuf_free_bulk(pkts, nb_rx);
+			ring_full_drop += nb_rx;
+			return(0);
+		}
+		uint16_t nb_enq = (uint16_t)rte_ring_sp_enqueue_burst(mbuf_ring, (void *const *)pkts, nb_rx, NULL);
+		if(likely(nb_enq > 0)) {
+			record_timestamp_burst(nb_enq, timestamp_us);
+		}
+		if(unlikely(nb_enq < nb_rx)) {
+			rte_pktmbuf_free_bulk(pkts + nb_enq, nb_rx - nb_enq);
+			ring_full_drop += nb_rx - nb_enq;
+		}
+		return(nb_enq);
+	}
+
+	// Dequeue up to max_pkts mbufs whose burst timestamp <= max_timestamp_us
+	// (always takes at least the oldest pending entry/remainder if max_pkts > 0),
+	// recording burst timestamps compactly into runs_out[].
+	inline uint16_t dequeue_burst_runs_until(rte_mbuf **pkts_out, uint16_t base_idx,
+						 sDpdkBurstTimestampRun *runs_out, uint16_t &runs_count,
+						 uint16_t max_pkts, u_int64_t max_timestamp_us) {
+		uint16_t collected = 0;
+		u_int32_t read_pos = ts_read_pos;
+		u_int32_t write_pos = cached_ts_write_pos;
+		if(ts_head_remaining > 0) {
+			uint16_t take = (uint16_t)MIN((u_int32_t)max_pkts, ts_head_remaining);
+			collected = take;
+			ts_head_remaining -= take;
+			sDpdkBurstTimestampRun::append(runs_out, runs_count, base_idx + collected, ts_head_timestamp_us);
+		}
+		if(collected < max_pkts && read_pos == write_pos) {
+			write_pos = __atomic_load_n(&ts_write_pos, __ATOMIC_ACQUIRE);
+			cached_ts_write_pos = write_pos;
+		}
+		while(collected < max_pkts && read_pos != write_pos) {
+			const sDpdkBurstTimestampEntry &slot = ts_ring[read_pos & DPDK_BURST_TS_RING_MASK];
+			u_int64_t entry_ts = slot.timestamp_us;
+			if(collected > 0 && entry_ts > max_timestamp_us) {
+				break;
+			}
+			u_int32_t entry_count = slot.pkt_count;
+			++read_pos;
+			uint16_t space = max_pkts - collected;
+			if(entry_count <= space) {
+				collected += (uint16_t)entry_count;
+				sDpdkBurstTimestampRun::append(runs_out, runs_count, base_idx + collected, entry_ts);
+			} else {
+				collected += space;
+				ts_head_remaining = entry_count - space;
+				ts_head_timestamp_us = entry_ts;
+				sDpdkBurstTimestampRun::append(runs_out, runs_count, base_idx + collected, entry_ts);
+				break;
+			}
+		}
+		if(collected == 0) {
+			return(0);
+		}
+		// Producer always enqueues into mbuf_ring BEFORE releasing ts_write_pos, so all `collected`
+		// mbufs are guaranteed to be visible in mbuf_ring.
+		uint16_t nb_deq = (uint16_t)rte_ring_sc_dequeue_burst(mbuf_ring, (void**)pkts_out, collected, NULL);
+		if(read_pos != ts_read_pos) {
+			VM_ATOMIC_STORE_RELEASE(ts_read_pos, read_pos);
+		}
+		return(nb_deq);
+	}
 };
 
 class cDpdkTools {
@@ -182,6 +632,7 @@ public:
 	int getMainThreadLcore();
 	void getCoresForLcore(int lcore, list<int> *cores);
 	string getCoresForLcore(int lcore);
+	static uint16_t calcRxFreeThresh(uint16_t nb_rx_desc, uint16_t burst_size, uint16_t default_rx_free_thresh);
 private:
 	int getFreeLcore(map<int, bool> &main_map, int numa_node);
 	bool lcoreIsUsed(int lcore);
@@ -200,9 +651,12 @@ private:
 struct sDpdk {
 	uint16_t portid;
 	bool portid_set;
+	uint16_t nb_rxq;
+	uint16_t nb_rx_desc;
 	int must_clear_promisc;
 	rte_mempool *pktmbuf_pool;
-	rte_ring *rx_to_worker_ring;
+	sDpdkRxToWorkerQueue *rx_queues;
+	uint16_t nb_rx_queues;
 	#if WORKER2_THREAD_SUPPORT
 	rte_ring *worker_to_worker2_ring;
 	#endif
@@ -210,8 +664,7 @@ struct sDpdk {
 	u_int64_t curr_ts_us;
 	rte_eth_stats prev_stats;
 	rte_eth_stats curr_stats;
-	dpdk_ts_helper ts_helper;
-	rte_spinlock_t ts_helper_lock;
+	cDpdkTimer timer;
 	ETHER_ADDR_TYPE eth_addr;
 	char mac_addr[DPDK_MAC_ADDR_SIZE];
 	char pci_addr[DPDK_PCI_ADDR_SIZE];
@@ -223,7 +676,7 @@ struct sDpdk {
 	#if WORKER2_THREAD_SUPPORT
 	uint64_t ring2_full_drop;
 	#endif
-	bool terminating;
+	volatile bool terminating;
 	int rte_read_thread_pid[DPDK_MAX_COUNT_RTE_READ_THREADS];
 	int rte_worker_thread_pid;
 	int rte_worker_slave_thread_pid;
@@ -243,12 +696,12 @@ struct sDpdk {
 	#endif
 	bool cycles_reset;
 	rte_mbuf **pkts_burst;
+	sDpdkBurstTimestampRun *pkts_ts_runs;
+	uint16_t pkts_ts_runs_count;
 	u_int32_t *pkts_len;
 	void **pb_headers;
 	void **pb_packets;
-	volatile u_int32_t batch_start;
-	volatile u_int32_t batch_count;
-	volatile int worker_slave_state;
+	cDpdkWorkerSlaveSync *worker_slave_sync;
 	u_int64_t timestamp_us;
 	#if LOG_PACKETS_SUM
 	u_int64_t count_packets[2];
@@ -262,32 +715,101 @@ struct sDpdk {
 	u_int64_t last_stat_ring2_full_drop;
 	sDpdk() {
 		memset((void*)this, 0, sizeof(*this));
+		timer.initLock();
+	}
+	inline uint16_t dequeueRxBurst(rte_mbuf **pkts_out,
+				       sDpdkBurstTimestampRun *runs_out, uint16_t &runs_count_out,
+				       uint16_t max_pkts) {
+		runs_count_out = 0;
+		if(nb_rx_queues == 1) {
+			return(rx_queues[0].dequeue_burst_runs_until(pkts_out, 0, runs_out, runs_count_out, max_pkts, UINT64_MAX));
+		}
+		uint16_t collected = 0;
+		while(collected < max_pkts) {
+			int best_q = -1;
+			u_int64_t best_ts = 0;
+			u_int64_t next_best_ts = UINT64_MAX;
+			for(uint16_t q = 0; q < nb_rx_queues; q++) {
+				u_int64_t q_ts;
+				if(rx_queues[q].peek_oldest_timestamp(&q_ts)) {
+					if(best_q < 0 || q_ts < best_ts) {
+						if(best_q >= 0) {
+							next_best_ts = best_ts;
+						}
+						best_q = q;
+						best_ts = q_ts;
+					} else if(q_ts < next_best_ts) {
+						next_best_ts = q_ts;
+					}
+				}
+			}
+			if(best_q < 0) {
+				break;
+			}
+			uint16_t nb = rx_queues[best_q].dequeue_burst_runs_until(pkts_out + collected, collected,
+										 runs_out, runs_count_out,
+										 max_pkts - collected, next_best_ts);
+			if(unlikely(nb == 0)) {
+				break;
+			}
+			collected += nb;
+		}
+		return(collected);
+	}
+	void processPacketRange(uint32_t range_start, uint32_t range_end, void *check_protocol_data);
+	void processMbufsInPacketbuffer(uint16_t nb_rx, void *check_protocol_data);
+	void destroy_rx_queues() {
+		if(rx_queues) {
+			for(uint16_t q = 0; q < nb_rx_queues; q++) {
+				rx_queues[q].destroy();
+			}
+			delete [] rx_queues;
+			rx_queues = NULL;
+			nb_rx_queues = 0;
+		}
+		if(worker_slave_sync) {
+			delete worker_slave_sync;
+			worker_slave_sync = NULL;
+		}
 	}
 	void worker_alloc() {
 		pkts_burst = new FILE_LINE(0) rte_mbuf*[MAX_PKT_BURST];
-		if(ENABLE_WORKER_SLAVE) {
-			if(!pkts_len) {
-				pkts_len = new FILE_LINE(0) u_int32_t[MAX_PKT_BURST];
-			}
+		pkts_ts_runs = new FILE_LINE(0) sDpdkBurstTimestampRun[MAX_PKT_BURST];
+		pkts_ts_runs_count = 0;
+		if(!pkts_len) {
+			pkts_len = new FILE_LINE(0) u_int32_t[MAX_PKT_BURST];
+		}
+		if(!pb_packets) {
+			pb_packets = new FILE_LINE(0) void*[MAX_PKT_BURST];
+		}
+		if(USE_BATCH_WORKER_PATH) {
 			if(!pb_headers) {
 				pb_headers = new FILE_LINE(0) void*[MAX_PKT_BURST];
-			}
-			if(!pb_packets) {
-				pb_packets = new FILE_LINE(0) void*[MAX_PKT_BURST];
 			}
 		}
 	}
 	void worker_free() {
 		if(pkts_len) {
 			delete [] pkts_len;
+			pkts_len = NULL;
 		}
 		if(pb_headers) {
 			delete [] pb_headers;
+			pb_headers = NULL;
 		}
 		if(pb_packets) {
 			delete [] pb_packets;
+			pb_packets = NULL;
 		}
-		delete [] pkts_burst;
+		if(pkts_ts_runs) {
+			delete [] pkts_ts_runs;
+			pkts_ts_runs = NULL;
+			pkts_ts_runs_count = 0;
+		}
+		if(pkts_burst) {
+			delete [] pkts_burst;
+			pkts_burst = NULL;
+		}
 	}
 };
 
@@ -314,18 +836,18 @@ static int rte_worker_slave_thread(void *arg);
 #if WORKER2_THREAD_SUPPORT
 static int rte_worker2_thread(void *arg);
 #endif
-static inline void dpdk_process_packet(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us);
-static inline void dpdk_process_packet_2__std(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us
+static inline void dpdk_process_packet(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec);
+static inline void dpdk_process_packet_2__std(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec
 					      #if WORKER2_THREAD_SUPPORT
 					      ,bool free_mbuff
 					      #endif
 					      );
-static inline void dpdk_process_packet_2__std_2(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us
+static inline void dpdk_process_packet_2__std_2(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec
 						#if WORKER2_THREAD_SUPPORT
 						,bool free_mbuff
 						#endif
 						);
-static inline void dpdk_process_packet_2__mbufs_in_packetbuffer(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us
+static inline void dpdk_process_packet_2__mbufs_in_packetbuffer(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec
 								#if WORKER2_THREAD_SUPPORT
 								,bool free_mbuff
 								#endif
@@ -334,14 +856,12 @@ static inline void dpdk_copy_data(unsigned char *data, uint32_t maxlen, struct r
 static inline uint32_t dpdk_gather_data(unsigned char *data, uint32_t maxlen, struct rte_mbuf *mbuf);
 static inline u_int32_t get_len(rte_mbuf *mbuf);
 static inline u_int32_t get_caplen(u_int32_t len, sDpdk *dpdk);
-static inline u_int64_t get_timestamp_us(sDpdk *dpdk);
 static int dpdk_pre_init(string *error_str);
 static uint16_t portid_by_device(const char * device);
 #if DPDK_ENV_CFG
 static int parse_dpdk_cfg(char* dpdk_cfg,char** dargv);
 #endif
 static void dpdk_eval_res(int res_no, const char *cust_error, int syslog_print, string *error_str, const char *fmt, ...);
-static int dpdk_init_timer(sDpdk *dpdk, bool use_lock);
 static void eth_addr_str(ETHER_ADDR_TYPE *addrp, char* mac_str, int len);
 static int check_link_status(uint16_t portid, struct rte_eth_link *plink);
 
@@ -368,14 +888,22 @@ sDpdkHandle *create_dpdk_handle() {
 
 void destroy_dpdk_handle(sDpdkHandle *dpdk) {
 	dpdk->terminating = true;
+	if(dpdk->worker_slave_sync) {
+		dpdk->worker_slave_sync->wakeAll();
+	}
 	u_int64_t wait_start = getTimeMS_rdtsc();
-	while(dpdk->rte_threads_running > 0) {
+	while(ATOMIC_LOAD(dpdk->rte_threads_running) > 0) {
 		if(getTimeMS_rdtsc() > wait_start + 2000) {
 			syslog(LOG_ERR, "DPDK - rte threads not terminated (%s)", dpdk->config.device);
 			return;
 		}
+		if(dpdk->worker_slave_sync) {
+			dpdk->worker_slave_sync->wakeAll();
+		}
 		USLEEP(1000);
 	}
+	dpdk->worker_free();
+	dpdk->destroy_rx_queues();
 	if(dpdk->portid_set) {
 		if(dpdk->must_clear_promisc) {
 			rte_eth_promiscuous_disable(dpdk->portid);
@@ -413,7 +941,7 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 		*error = "DPDK is not available on this machine";
 		return(PCAP_ERROR_NO_SUCH_DEVICE);
 	}
-	ret = dpdk_init_timer(dpdk, true);
+	ret = dpdk->timer.init(true);
 	dpdk_eval_res(ret, NULL, 2, error,
 		      "dpdk_activate(%s) - dpdk_init_timer",
 		      config->device);
@@ -512,18 +1040,20 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 	// get MAC addr
 	rte_eth_macaddr_get(portid, &(dpdk->eth_addr));
 	eth_addr_str(&(dpdk->eth_addr), dpdk->mac_addr, DPDK_MAC_ADDR_SIZE-1);
+	dpdk->nb_rxq = nb_rxq;
+	dpdk->nb_rx_desc = nb_rx;
 	// init RX queues
 	for(uint16_t q = 0; q < nb_rxq; q++) {
 		rxq_conf = dev_info.default_rxconf;
 		rxq_conf.offloads = local_port_conf.rxmode.offloads;
-		rxq_conf.rx_free_thresh = MAX_PKT_BURST;
+		rxq_conf.rx_free_thresh = cDpdkTools::calcRxFreeThresh(nb_rx, MAX_PKT_BURST, dev_info.default_rxconf.rx_free_thresh);
 		ret = rte_eth_rx_queue_setup(portid, q, nb_rx,
 					     rte_eth_dev_socket_id(portid),
 					     &rxq_conf,
 					     dpdk->pktmbuf_pool);
 		dpdk_eval_res(ret, NULL, 2, error,
-			      "dpdk_activate(%s) - rte_eth_rx_queue_setup(queue:%i, nb_rx: %i)",
-			      config->device, q, nb_rx);
+			      "dpdk_activate(%s) - rte_eth_rx_queue_setup(queue:%i, nb_rx: %i, rx_free_thresh: %i)",
+			      config->device, q, nb_rx, rxq_conf.rx_free_thresh);
 		if(ret < 0) {
 			return(PCAP_ERROR);
 		}
@@ -560,13 +1090,20 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 		return(PCAP_ERROR);
 	}
 	if(config->type_worker_thread != _dpdk_twt_na) {
-		dpdk->rx_to_worker_ring = rte_ring_create((string("rx_to_worker") + "_" + config->device).c_str(), RING_SIZE, rte_socket_id(), 
-							  count_rte_read_threads() > 1 ? RING_F_MP_RTS_ENQ | RING_F_SC_DEQ : RING_F_SP_ENQ | RING_F_SC_DEQ);
-		dpdk_eval_res(dpdk->rx_to_worker_ring == NULL ? -rte_errno : 0, NULL, 2, error,
-			      "dpdk_activate(%s) - rte_ring_create(rx_to_worker)",
-			      config->device);
-		if(dpdk->rx_to_worker_ring == NULL) {
-			return(PCAP_ERROR);
+		uint16_t nb_rx_queues = config->type_read_thread == _dpdk_trt_rte ? count_rte_read_threads() : 1;
+		unsigned int per_queue_ring_size = sDpdkRxToWorkerQueue::calcPerQueueRingSize(RING_SIZE, nb_rx_queues);
+		dpdk->rx_queues = new FILE_LINE(0) sDpdkRxToWorkerQueue[nb_rx_queues];
+		memset((void*)dpdk->rx_queues, 0, sizeof(sDpdkRxToWorkerQueue) * nb_rx_queues);
+		dpdk->nb_rx_queues = nb_rx_queues;
+		for(uint16_t q = 0; q < nb_rx_queues; q++) {
+			string ring_name = string("rx_to_worker_") + intToString(q) + "_" + config->device;
+			bool init_ok = dpdk->rx_queues[q].init(ring_name.c_str(), per_queue_ring_size, rte_socket_id());
+			dpdk_eval_res(!init_ok ? -rte_errno : 0, NULL, 2, error,
+				      "dpdk_activate(%s) - rte_ring_create(%s, size:%u)",
+				      config->device, ring_name.c_str(), per_queue_ring_size);
+			if(!init_ok) {
+				return(PCAP_ERROR);
+			}
 		}
 	}
 	#if WORKER2_THREAD_SUPPORT
@@ -575,12 +1112,16 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 		dpdk_eval_res(dpdk->worker_to_worker2_ring == NULL ? -rte_errno : 0, NULL, 2, error,
 			      "dpdk_activate(%s) - rte_ring_create(worker_to_worker2)",
 			      config->device);
-		if(dpdk->rx_to_worker_ring == NULL) {
+		if(dpdk->worker_to_worker2_ring == NULL) {
 			return(PCAP_ERROR);
 		}
 	}
 	#endif
 	dpdk->config = *config;
+	if(config->type_worker_thread == _dpdk_twt_rte &&
+	   ENABLE_WORKER_SLAVE) {
+		dpdk->worker_slave_sync = new FILE_LINE(0) cDpdkWorkerSlaveSync();
+	}
 	if(config->type_worker_thread == _dpdk_twt_rte) {
 		int lcore_id = dpdk_tools->getFreeLcore(cDpdkTools::_tlc_worker, numa_node);
 		dpdk_eval_res(lcore_id, lcore_id < 0 ? "not available free lcore for worker thread" : NULL, 2, error,
@@ -617,6 +1158,9 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 			      "dpdk_activate(%s) - getFreeLcore(cDpdkTools::_tlc_worker)",
 			      config->device);
 		if(lcore_id < 0) {
+			if(dpdk->worker_slave_sync) {
+				dpdk->worker_slave_sync->slaveSignalExit();
+			}
 			return(PCAP_ERROR);
 		} else {
 			__SYNC_INC(dpdk->rte_threads_running);
@@ -635,6 +1179,9 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 				      cores_info.c_str());
 			if(ret < 0) {
 				__SYNC_DEC(dpdk->rte_threads_running);
+				if(dpdk->worker_slave_sync) {
+					dpdk->worker_slave_sync->slaveSignalExit();
+				}
 				return(PCAP_ERROR);
 			}
 			dpdk_tools->setUseLcore(lcore_id);
@@ -816,22 +1363,33 @@ int dpdk_do_pre_init(std::string *error) {
 
 
 void dpdk_set_initialized(sDpdkHandle *dpdk) {
+	if(dpdk->config.type_read_thread == _dpdk_trt_rte) {
+		dpdk_reset_statistics(dpdk, true);
+	}
+	__sync_synchronize();
 	dpdk->initialized = true;
 }
 
 
 void dpdk_reset_statistics(sDpdkHandle *dpdk, bool flush_buffer) {
 	if(flush_buffer) {
-		u_int16_t nb_rx;
+		uint16_t nb_rxq = dpdk->nb_rxq > 0 ? dpdk->nb_rxq : 1;
+		uint32_t max_drain_pkts = (dpdk->nb_rx_desc > 0 ? (uint32_t)dpdk->nb_rx_desc : 4096u) * 2u;
 		rte_mbuf *pkts_burst[MAX_PKT_BURST];
-		while((nb_rx = rte_eth_rx_burst(dpdk->portid, 0, pkts_burst, MAX_PKT_BURST)) > 0) {
-			for(u_int16_t i = 0; i < nb_rx; i++) {
-				rte_pktmbuf_free(pkts_burst[i]);
+		for(uint16_t q = 0; q < nb_rxq; q++) {
+			uint32_t drained_pkts = 0;
+			u_int16_t nb_rx;
+			while(drained_pkts < max_drain_pkts &&
+			      (nb_rx = rte_eth_rx_burst(dpdk->portid, q, pkts_burst, MAX_PKT_BURST)) > 0) {
+				for(u_int16_t i = 0; i < nb_rx; i++) {
+					rte_pktmbuf_free(pkts_burst[i]);
+				}
+				drained_pkts += nb_rx;
 			}
 		}
 	}
 	rte_eth_stats_reset(dpdk->portid);
-	dpdk->prev_ts_us = get_timestamp_us(dpdk);
+	dpdk->prev_ts_us = dpdk->timer.getTimestampUs();
 	rte_eth_stats_get(dpdk->portid, &(dpdk->prev_stats));
 }
 
@@ -839,59 +1397,30 @@ void dpdk_reset_statistics(sDpdkHandle *dpdk, bool flush_buffer) {
 int dpdk_read_proc(sDpdk *dpdk) {
 	rte_mbuf *pkts_burst[MAX_PKT_BURST];
 	u_int64_t timestamp_us;
-	if(dpdk->rx_to_worker_ring) {
-		#if 0
-		while(true) {
-			u_int16_t nb_rx = rte_eth_rx_burst(dpdk->portid, 0, pkts_burst, MAX_PKT_BURST);
-			if(nb_rx > 0) {
-				for(u_int16_t i = 0; i < nb_rx; i++) {
-					rte_pktmbuf_free(pkts_burst[i]);
-				}
-				//printf(" * %i\n", nb_rx);
-			}
-		}
-		return(0);
-		#else
+	if(dpdk->rx_queues) {
+		sDpdkRxToWorkerQueue *rx_queue = &dpdk->rx_queues[0];
 		int nb_rx_sum = 0;
+		cDpdkIdleWait idle_wait(dpdk->config.read_usleep_if_no_packet, dpdk->config.read_usleep_type, cDpdkIdleWait::READ_MAX_IDLE_SLEEP_US);
 		for(int i = 0; i < dpdk->config.iterations_per_call; i++) {
 			int nb_rx = (int)rte_eth_rx_burst(dpdk->portid, 0, pkts_burst, MAX_PKT_BURST);
 			if(likely(nb_rx)) {
-				#if DPDK_TIMESTAMP_IN_MBUF
-				timestamp_us = get_timestamp_us(dpdk);
-				for(u_int16_t i = 0; i < nb_rx; i++) {
-					#if DPDK_TIMESTAMP_IN_MBUF == 1
-					*RTE_MBUF_DYNFIELD(pkts_burst[i], timestamp_dynfield_offset, u_int64_t*) = timestamp_us;
-					#elif DPDK_TIMESTAMP_IN_MBUF == 2
-					*(u_int64_t*)&pkts_burst[i]->dynfield1[0] = timestamp_us;
-					#endif
-				}
-				#endif
-				u_int16_t nb_rx_enqueue = rte_ring_enqueue_burst(dpdk->rx_to_worker_ring, (void *const *)pkts_burst, nb_rx, NULL);
-				if(nb_rx_enqueue < nb_rx) {
-					for(u_int16_t i = nb_rx_enqueue; i < nb_rx; i++) {
-						rte_pktmbuf_free(pkts_burst[i]);
-					}
-					dpdk->ring_full_drop += nb_rx - nb_rx_enqueue;
-				}
+				timestamp_us = dpdk->timer.getTimestampUs();
+				rx_queue->enqueue_burst(pkts_burst, (uint16_t)nb_rx, timestamp_us);
 				nb_rx_sum += nb_rx;
-			} else if(dpdk->config.read_usleep_if_no_packet) {
-				if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte) {
-					rte_delay_us_block(dpdk->config.read_usleep_if_no_packet);
-				} else if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte_pause) {
-					rte_pause();
-				} else {
-					USLEEP(dpdk->config.read_usleep_if_no_packet);
-				}
+				idle_wait.onPackets((uint16_t)nb_rx);
+			} else {
+				idle_wait.wait();
 			}
 		}
 		return(nb_rx_sum);
-		#endif
 	} else {
 		int nb_rx = (int)rte_eth_rx_burst(dpdk->portid, 0, pkts_burst, MAX_PKT_BURST);
 		if(likely(nb_rx)) {
-			timestamp_us = get_timestamp_us(dpdk);
+			timestamp_us = dpdk->timer.getTimestampUs();
+			u_int32_t tv_sec = (u_int32_t)(timestamp_us / 1000000ULL);
+			u_int32_t tv_usec = (u_int32_t)(timestamp_us % 1000000ULL);
 			for(int i = 0; i < nb_rx; i++) {
-				dpdk_process_packet(dpdk, pkts_burst[i], timestamp_us);
+				dpdk_process_packet(dpdk, pkts_burst[i], tv_sec, tv_usec);
 			}
 		}
 		return(nb_rx);
@@ -904,24 +1433,20 @@ int dpdk_worker_proc(sDpdk *dpdk) {
 	dpdk->cycles[9].setBegin();
 	#endif
 	rte_mbuf *pkts_burst[MAX_PKT_BURST];
-	#if not DPDK_TIMESTAMP_IN_MBUF
-	u_int64_t timestamp_us;
-	#endif
-	int nb_rx = (int)rte_ring_dequeue_burst(dpdk->rx_to_worker_ring, (void**)pkts_burst, MAX_PKT_BURST, NULL);
+	sDpdkBurstTimestampRun pkts_ts_runs[MAX_PKT_BURST];
+	uint16_t runs_count = 0;
+	int nb_rx = (int)dpdk->dequeueRxBurst(pkts_burst, pkts_ts_runs, runs_count, MAX_PKT_BURST);
 	if(likely(nb_rx)) {
-		#if not DPDK_TIMESTAMP_IN_MBUF
-		timestamp_us = get_timestamp_us(dpdk);
-		#endif
+		uint16_t run_idx = 0;
 		for(int i = 0; i < nb_rx; i++) {
-			dpdk_process_packet(dpdk, pkts_burst[i],
-					    #if DPDK_TIMESTAMP_IN_MBUF == 1
-					    *RTE_MBUF_DYNFIELD(pkts_burst[i], timestamp_dynfield_offset, u_int64_t*)
-					    #elif DPDK_TIMESTAMP_IN_MBUF == 2
-					    *(u_int64_t*)&pkts_burst[i]->dynfield1[0]
-					    #else
-					    timestamp_us
-					    #endif
-					    );
+			if(unlikely(dpdk->terminating)) {
+				rte_pktmbuf_free_bulk(&pkts_burst[i], nb_rx - i);
+				break;
+			}
+			while(unlikely((uint16_t)i >= pkts_ts_runs[run_idx].end_idx)) {
+				++run_idx;
+			}
+			dpdk_process_packet(dpdk, pkts_burst[i], pkts_ts_runs[run_idx].tv_sec, pkts_ts_runs[run_idx].tv_usec);
 		}
 	}
 	#if DEBUG_CYCLES
@@ -932,7 +1457,7 @@ int dpdk_worker_proc(sDpdk *dpdk) {
 
 
 int pcap_dpdk_stats(sDpdk *dpdk, pcap_stat *ps, string *str_out) {
-	dpdk->curr_ts_us = get_timestamp_us(dpdk);
+	dpdk->curr_ts_us = dpdk->timer.getTimestampUs();
 	rte_eth_stats_get(dpdk->portid,&(dpdk->curr_stats));
 	if(ps) {
 		ps->ps_recv = dpdk->curr_stats.ipackets;
@@ -970,24 +1495,37 @@ int pcap_dpdk_stats(sDpdk *dpdk, pcap_stat *ps, string *str_out) {
 		dpdk->last_stat_imissed = dpdk->curr_stats.imissed;
 		dpdk->last_stat_nombuf = dpdk->curr_stats.rx_nombuf;
 		#if LOG_PACKETS_SUM
-		if(dpdk->count_packets[0] > 0) {
-			outStr << "; packets_read: " << (dpdk->count_packets[0] - dpdk->last_stat_cout_packets[0]);
-			dpdk->last_stat_cout_packets[0] = dpdk->count_packets[0];
+		u_int64_t packets_read_sum = dpdk->count_packets[0];
+		if(dpdk->rx_queues) {
+			for(uint16_t q = 0; q < dpdk->nb_rx_queues; q++) {
+				packets_read_sum += dpdk->rx_queues[q].count_packets_read;
+			}
+		}
+		if(packets_read_sum > 0) {
+			outStr << "; packets_read: " << (packets_read_sum - dpdk->last_stat_cout_packets[0]);
+			dpdk->last_stat_cout_packets[0] = packets_read_sum;
 		}
 		if(dpdk->count_packets[1] > 0) {
 			outStr << "; packets_worker: " << (dpdk->count_packets[1] - dpdk->last_stat_cout_packets[1]);
 			dpdk->last_stat_cout_packets[1] = dpdk->count_packets[1];
 		}
 		#endif
-		if(dpdk->rx_to_worker_ring) {
-			unsigned int ring_count = rte_ring_count(dpdk->rx_to_worker_ring);
+		if(dpdk->rx_queues) {
+			unsigned int ring_count = 0;
+			u_int64_t ring_full_drop_sum = dpdk->ring_full_drop;
+			for(uint16_t q = 0; q < dpdk->nb_rx_queues; q++) {
+				if(dpdk->rx_queues[q].mbuf_ring) {
+					ring_count += rte_ring_count(dpdk->rx_queues[q].mbuf_ring);
+				}
+				ring_full_drop_sum += dpdk->rx_queues[q].ring_full_drop;
+			}
 			if(ring_count > 0) {
 				outStr << "; ring count: " << ring_count;
 			}
-			if(dpdk->ring_full_drop > dpdk->last_stat_ring_full_drop) {
-				outStr << "; ring full: " << (dpdk->ring_full_drop - dpdk->last_stat_ring_full_drop);
+			if(ring_full_drop_sum > dpdk->last_stat_ring_full_drop) {
+				outStr << "; ring full: " << (ring_full_drop_sum - dpdk->last_stat_ring_full_drop);
 			}
-			dpdk->last_stat_ring_full_drop = dpdk->ring_full_drop;
+			dpdk->last_stat_ring_full_drop = ring_full_drop_sum;
 		}
 		#if WORKER2_THREAD_SUPPORT
 		if(dpdk->worker_to_worker2_ring) {
@@ -1035,11 +1573,11 @@ int pcap_dpdk_stats(sDpdk *dpdk, pcap_stat *ps, string *str_out) {
 		for(unsigned i = 0; i < sizeof(dpdk->cycles) / sizeof(dpdk->cycles[0]); i++) {
 			if(dpdk->cycles[i].count && 
 			   (!DEBUG_CYCLES_MAX_LT_MS || 
-			    dpdk->cycles[i].max * 1000000000 / dpdk->ts_helper.hz > DEBUG_CYCLES_MAX_LT_MS * 1000000ul)) {
+			    dpdk->cycles[i].max * 1000000000 / dpdk->timer.getHz() > DEBUG_CYCLES_MAX_LT_MS * 1000000ul)) {
 				outStr << " * C" << i 
-				       << " " << dpdk->cycles[i].sum / dpdk->cycles[i].count * 1000000000 / dpdk->ts_helper.hz
-				       << " " << dpdk->cycles[i].min * 1000000000 / dpdk->ts_helper.hz
-				       << " " << dpdk->cycles[i].max * 1000000000 / dpdk->ts_helper.hz
+				       << " " << dpdk->cycles[i].sum / dpdk->cycles[i].count * 1000000000 / dpdk->timer.getHz()
+				       << " " << dpdk->cycles[i].min * 1000000000 / dpdk->timer.getHz()
+				       << " " << dpdk->cycles[i].max * 1000000000 / dpdk->timer.getHz()
 				       << endl;
 			}
 			dpdk->cycles[i].reset = true;
@@ -1048,7 +1586,7 @@ int pcap_dpdk_stats(sDpdk *dpdk, pcap_stat *ps, string *str_out) {
 		*str_out = outStr.str();
 	}
 	dpdk->prev_stats = dpdk->curr_stats;
-	dpdk->prev_ts_us = get_timestamp_us(dpdk);
+	dpdk->prev_ts_us = dpdk->timer.getTimestampUs();
 	return 0;
 }
 
@@ -1060,10 +1598,13 @@ sDpdkConfig *dpdk_config(sDpdk *dpdk) {
 
 void dpdk_terminating(sDpdk *dpdk) {
 	dpdk->terminating = true;
+	if(dpdk->worker_slave_sync) {
+		dpdk->worker_slave_sync->wakeAll();
+	}
 }
 
 bool dpdk_rte_threads_running(sDpdk *dpdk) {
-	return(dpdk->rte_threads_running > 0);
+	return(ATOMIC_LOAD(dpdk->rte_threads_running) > 0);
 }
 
 void dpdk_check_params() {
@@ -1125,7 +1666,7 @@ double rte_worker_slave_thread_cpu_usage(sDpdk *dpdk) {
 	if(dpdk->rte_worker_slave_thread_pstat_data[0].cpu_total_time) {
 		dpdk->rte_worker_slave_thread_pstat_data[1] = dpdk->rte_worker_slave_thread_pstat_data[0];
 	}
-	pstat_get_data(dpdk->rte_worker_thread_pid, dpdk->rte_worker_slave_thread_pstat_data);
+	pstat_get_data(dpdk->rte_worker_slave_thread_pid, dpdk->rte_worker_slave_thread_pstat_data);
 	double ucpu_usage, scpu_usage;
 	if(dpdk->rte_worker_slave_thread_pstat_data[0].cpu_total_time && dpdk->rte_worker_slave_thread_pstat_data[1].cpu_total_time) {
 		pstat_calc_cpu_usage_pct(
@@ -1158,7 +1699,7 @@ double rte_worker2_thread_cpu_usage(sDpdk *dpdk) {
 
 
 string get_dpdk_cpu_cores(bool without_main, bool detect_ht) {
-	if(!without_main && !opt_dpdk_cpu_cores.empty()) {
+	if(!without_main && !detect_ht && !opt_dpdk_cpu_cores.empty() && opt_dpdk_cpu_cores_map.empty()) {
 		return(opt_dpdk_cpu_cores);
 	}
 	cDpdkTools tools;
@@ -1178,15 +1719,15 @@ static int rte_read_thread(void *arg) {
 	syslog(LOG_INFO, "DPDK - READ (rte) THREAD %i (thread_id=%d, rxq=%d)\n", 
 	       dpdk->rte_read_thread_pid[read_thread_id], read_thread_id, rxq);
 	threadMonitor.registerThread(dpdk->rte_read_thread_pid[read_thread_id], ("DPDK - READ (rte) - rxq=" + intToString(rxq)).c_str());
-	while(!dpdk->initialized) {
+	while(!ATOMIC_LOAD(dpdk->initialized)) {
 		if(dpdk->terminating) {
 			threadMonitor.unregisterThread(dpdk->rte_read_thread_pid[read_thread_id]);
 			return 0;
 		}
 		USLEEP(1000);
 	}
-	dpdk_reset_statistics(dpdk, true);
-	void (*dpdk_process_packet_2)(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us
+	__sync_synchronize();
+	void (*dpdk_process_packet_2)(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec
 				      #if WORKER2_THREAD_SUPPORT
 				      ,bool free_mbuff
 				      #endif
@@ -1196,37 +1737,44 @@ static int rte_read_thread(void *arg) {
 		 dpdk_process_packet_2__std;
 	#if DPDK_ZC_SUPPORT
 	extern int opt_dpdk_zc;
-	if(opt_dpdk_zc && dpdk->rx_to_worker_ring) {
+	if(opt_dpdk_zc && dpdk->rx_queues) {
+		sDpdkRxToWorkerQueue *rx_queue = &dpdk->rx_queues[read_thread_id];
+		rte_ring *zc_ring = rx_queue->mbuf_ring;
+		uint16_t zc_rxq = rxq >= 0 ? (uint16_t)rxq : 0;
 		rte_ring_zc_data zcd;
 		uint16_t nb_zcd, nb_rx;
+		cDpdkIdleWait idle_wait(dpdk->config.read_usleep_if_no_packet, dpdk->config.read_usleep_type, cDpdkIdleWait::READ_MAX_IDLE_SLEEP_US);
 		while(!dpdk->terminating) {
-			nb_zcd = rte_ring_enqueue_zc_burst_start(dpdk->rx_to_worker_ring, MAX_PKT_BURST, &zcd, NULL);
+			if(unlikely(!rx_queue->has_ts_space())) {
+				++rx_queue->ring_full_drop;
+				idle_wait.wait();
+				continue;
+			}
+			nb_zcd = rte_ring_enqueue_zc_burst_start(zc_ring, MAX_PKT_BURST, &zcd, NULL);
 			if(nb_zcd > 0) {
-				nb_rx = rte_eth_rx_burst(dpdk->portid, 0, (rte_mbuf**)zcd.ptr1, zcd.n1);
+				nb_rx = rte_eth_rx_burst(dpdk->portid, zc_rxq, (rte_mbuf**)zcd.ptr1, zcd.n1);
 				if(nb_rx == zcd.n1 && nb_zcd > zcd.n1) {
-					nb_rx += rte_eth_rx_burst(dpdk->portid, 0, (rte_mbuf**)zcd.ptr2, nb_zcd - zcd.n1);
+					nb_rx += rte_eth_rx_burst(dpdk->portid, zc_rxq, (rte_mbuf**)zcd.ptr2, nb_zcd - zcd.n1);
 				}
 				#if LOG_PACKETS_SUM
-				dpdk->count_packets[0] += nb_rx;
+				rx_queue->count_packets_read += nb_rx;
 				#endif
-				rte_ring_enqueue_zc_finish(dpdk->rx_to_worker_ring, nb_rx);
-				if(!nb_rx && dpdk->config.read_usleep_if_no_packet) {
-					if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte) {
-						rte_delay_us_block(dpdk->config.read_usleep_if_no_packet);
-					} else if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte_pause) {
-						rte_pause();
-					} else {
-						USLEEP(dpdk->config.read_usleep_if_no_packet);
-					}
+				rte_ring_enqueue_zc_finish(zc_ring, nb_rx);
+				if(likely(nb_rx)) {
+					rx_queue->record_timestamp_burst(nb_rx, dpdk->timer.getTimestampUs());
+					idle_wait.onPackets(nb_rx);
+				} else {
+					idle_wait.wait();
 				}
 			} else {
-				++dpdk->ring_full_drop;
+				++rx_queue->ring_full_drop;
 			}
 		}
 		threadMonitor.unregisterThread(dpdk->rte_read_thread_pid[read_thread_id]);
 		return 0;
 	}
 	#endif
+	cDpdkIdleWait idle_wait(dpdk->config.read_usleep_if_no_packet, dpdk->config.read_usleep_type, cDpdkIdleWait::READ_MAX_IDLE_SLEEP_US);
 	if(opt_dpdk_batch_read > 1) {
 		extern int opt_dpdk_nb_rxq;
 		uint16_t nb_rxq = opt_dpdk_nb_rxq > 0 ? opt_dpdk_nb_rxq : 1;
@@ -1234,88 +1782,72 @@ static int rte_read_thread(void *arg) {
 		rte_mbuf *pkts_burst[opt_dpdk_batch_read][MAX_PKT_BURST];
 		uint16_t nb_rx[opt_dpdk_batch_read * nb_rxq];
 		u_int64_t timestamp_us[opt_dpdk_batch_read];
-		uint16_t nb_rx_enqueue;
-		if(dpdk->rx_to_worker_ring) {
+		if(dpdk->rx_queues) {
+			sDpdkRxToWorkerQueue *rx_queue = &dpdk->rx_queues[read_thread_id];
 			uint16_t rxq_begin = rxq >= 0 ? rxq : 0;
 			uint16_t rxq_end = rxq >= 0 ? rxq : nb_rxq - 1;
 			while(!dpdk->terminating) {
 				pkts_burst_cnt = 0;
+				uint32_t total_rx = 0;
 				while(pkts_burst_cnt < (unsigned)opt_dpdk_batch_read) {
-					for(uint16_t q = rxq_begin; q <= rxq_end; q++) {
+					bool got_any = false;
+					for(uint16_t q = rxq_begin; q <= rxq_end && pkts_burst_cnt < (unsigned)opt_dpdk_batch_read; q++) {
 						nb_rx[pkts_burst_cnt] = rte_eth_rx_burst(dpdk->portid, q, pkts_burst[pkts_burst_cnt], MAX_PKT_BURST);
 						if(!nb_rx[pkts_burst_cnt]) {
-							break;
+							continue;
 						}
+						got_any = true;
+						total_rx += nb_rx[pkts_burst_cnt];
 						#if LOG_PACKETS_SUM
-						dpdk->count_packets[0] += nb_rx[pkts_burst_cnt];
+						rx_queue->count_packets_read += nb_rx[pkts_burst_cnt];
 						#endif
-						#if DPDK_TIMESTAMP_IN_MBUF
-						timestamp_us[pkts_burst_cnt] = get_timestamp_us(dpdk);
-						#endif
+						timestamp_us[pkts_burst_cnt] = dpdk->timer.getTimestampUs();
 						++pkts_burst_cnt;
+					}
+					if(!got_any) {
+						break;
 					}
 				}
 				if(likely(pkts_burst_cnt)) {
 					for(unsigned i = 0; i < pkts_burst_cnt; i++) {
-						#if DPDK_TIMESTAMP_IN_MBUF
-						for(u_int16_t j = 0; j < nb_rx[i]; j++) {
-							#if DPDK_TIMESTAMP_IN_MBUF == 1
-							*RTE_MBUF_DYNFIELD(pkts_burst[i][j], timestamp_dynfield_offset, u_int64_t*) = timestamp_us[i];
-							#elif DPDK_TIMESTAMP_IN_MBUF == 2
-							*(u_int64_t*)&pkts_burst[i][j]->dynfield1[0] = timestamp_us[i];
-							#endif
-						}
-						#endif
-						nb_rx_enqueue = rte_ring_enqueue_burst(dpdk->rx_to_worker_ring, (void *const *)pkts_burst[i], nb_rx[i], NULL);
-						if(unlikely(nb_rx_enqueue < nb_rx[i])) {
-							for(u_int16_t j = nb_rx_enqueue; j < nb_rx[i]; j++) {
-								rte_pktmbuf_free(pkts_burst[i][j]);
-							}
-							dpdk->ring_full_drop += nb_rx[i] - nb_rx_enqueue;
-						}
+						rx_queue->enqueue_burst(pkts_burst[i], nb_rx[i], timestamp_us[i]);
 					}
-				} else if(dpdk->config.read_usleep_if_no_packet) {
-					if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte) {
-						rte_delay_us_block(dpdk->config.read_usleep_if_no_packet);
-					} else if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte_pause) {
-						rte_pause();
-					} else {
-						USLEEP(dpdk->config.read_usleep_if_no_packet);
-					}
+					idle_wait.onPackets(total_rx);
+				} else {
+					idle_wait.wait();
 				}
 			}
 		} else {
 			while(!dpdk->terminating) {
 				pkts_burst_cnt = 0;
+				uint32_t total_rx = 0;
 				while(pkts_burst_cnt < (unsigned)opt_dpdk_batch_read) {
 					nb_rx[pkts_burst_cnt] = rte_eth_rx_burst(dpdk->portid, 0, pkts_burst[pkts_burst_cnt], MAX_PKT_BURST);
 					if(!nb_rx[pkts_burst_cnt]) {
 						break;
 					}
+					total_rx += nb_rx[pkts_burst_cnt];
 					#if LOG_PACKETS_SUM
 					dpdk->count_packets[0] += nb_rx[pkts_burst_cnt];
 					#endif
-					timestamp_us[pkts_burst_cnt] = get_timestamp_us(dpdk);
+					timestamp_us[pkts_burst_cnt] = dpdk->timer.getTimestampUs();
 					++pkts_burst_cnt;
 				}
 				if(likely(pkts_burst_cnt)) {
 					for(unsigned i = 0; i < pkts_burst_cnt; i++) {
+						u_int32_t tv_sec = (u_int32_t)(timestamp_us[i] / 1000000ULL);
+						u_int32_t tv_usec = (u_int32_t)(timestamp_us[i] % 1000000ULL);
 						for(u_int16_t j = 0; j < nb_rx[i]; j++) {
-							dpdk_process_packet_2(dpdk, pkts_burst[i][j], timestamp_us[i]
+							dpdk_process_packet_2(dpdk, pkts_burst[i][j], tv_sec, tv_usec
 									      #if WORKER2_THREAD_SUPPORT
 									      ,true
 									      #endif
 									      );
 						}
 					}
-				} else if(dpdk->config.read_usleep_if_no_packet) {
-					if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte) {
-						rte_delay_us_block(dpdk->config.read_usleep_if_no_packet);
-					} else if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte_pause) {
-						rte_pause();
-					} else {
-						USLEEP(dpdk->config.read_usleep_if_no_packet);
-					}
+					idle_wait.onPackets(total_rx);
+				} else {
+					idle_wait.wait();
 				}
 			}
 		}
@@ -1323,7 +1855,8 @@ static int rte_read_thread(void *arg) {
 		rte_mbuf *pkts_burst[MAX_PKT_BURST];
 		uint16_t nb_rx, nb_rx_enqueue;
 		u_int64_t timestamp_us;
-		if(dpdk->rx_to_worker_ring) {
+		if(dpdk->rx_queues) {
+			sDpdkRxToWorkerQueue *rx_queue = &dpdk->rx_queues[read_thread_id];
 			extern int opt_dpdk_nb_rxq;
 			uint16_t nb_rxq = opt_dpdk_nb_rxq > 0 ? opt_dpdk_nb_rxq : 1;
 			uint16_t rxq_begin = rxq >= 0 ? rxq : 0;
@@ -1335,6 +1868,7 @@ static int rte_read_thread(void *arg) {
 				dpdk->cycles[0].setBegin();
 				dpdk->cycles[1].setBegin();
 				#endif
+				uint32_t iter_rx_total = 0;
 				for(uint16_t q = rxq_begin; q <= rxq_end; q++) {
 					#if TEST_RTE_READ_MULTI_THREADS
 					__SYNC_LOCK(rte_read_sync);
@@ -1348,42 +1882,25 @@ static int rte_read_thread(void *arg) {
 					dpdk->cycles[2].setBegin();
 					#endif
 					if(likely(nb_rx)) {
+						iter_rx_total += nb_rx;
 						#if LOG_PACKETS_SUM
-						dpdk->count_packets[0] += nb_rx;
+						rx_queue->count_packets_read += nb_rx;
 						#endif
-						#if DPDK_TIMESTAMP_IN_MBUF
-						timestamp_us = get_timestamp_us(dpdk);
-						for(u_int16_t i = 0; i < nb_rx; i++) {
-							#if DPDK_TIMESTAMP_IN_MBUF == 1
-							*RTE_MBUF_DYNFIELD(pkts_burst[i], timestamp_dynfield_offset, u_int64_t*) = timestamp_us;
-							#elif DPDK_TIMESTAMP_IN_MBUF == 2
-							*(u_int64_t*)&pkts_burst[i]->dynfield1[0] = timestamp_us;
-							#endif
+						timestamp_us = dpdk->timer.getTimestampUs();
+						nb_rx_enqueue = rx_queue->enqueue_burst(pkts_burst, nb_rx, timestamp_us);
+						#if DPDK_WAIT_FOR_EMPTY_RING_IF_FULL
+						if(unlikely(!nb_rx_enqueue)) {
+							while(!rte_ring_empty(rx_queue->mbuf_ring) && !dpdk->terminating) {
+								USLEEP(1000);
+							}
 						}
 						#endif
-						nb_rx_enqueue = rte_ring_enqueue_burst(dpdk->rx_to_worker_ring, (void *const *)pkts_burst, nb_rx, NULL);
-						if(unlikely(nb_rx_enqueue < nb_rx)) {
-							for(u_int16_t i = nb_rx_enqueue; i < nb_rx; i++) {
-								rte_pktmbuf_free(pkts_burst[i]);
-							}
-							dpdk->ring_full_drop += nb_rx - nb_rx_enqueue;
-							#if DPDK_WAIT_FOR_EMPTY_RING_IF_FULL
-							if(unlikely(!nb_rx_enqueue)) {
-								while(!rte_ring_empty(dpdk->rx_to_worker_ring) && !dpdk->terminating) {
-									USLEEP(1000);
-								}
-							}
-							#endif
-						}
-					} else if(dpdk->config.read_usleep_if_no_packet) {
-						if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte) {
-							rte_delay_us_block(dpdk->config.read_usleep_if_no_packet);
-						} else if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte_pause) {
-							rte_pause();
-						} else {
-							USLEEP(dpdk->config.read_usleep_if_no_packet);
-						}
 					}
+				}
+				if(likely(iter_rx_total > 0)) {
+					idle_wait.onPackets(iter_rx_total);
+				} else {
+					idle_wait.wait();
 				}
 				#if DEBUG_CYCLES
 				dpdk->cycles[2].setEnd();
@@ -1405,22 +1922,19 @@ static int rte_read_thread(void *arg) {
 					#if LOG_PACKETS_SUM
 					dpdk->count_packets[0] += nb_rx;
 					#endif
-					timestamp_us = get_timestamp_us(dpdk);
+					timestamp_us = dpdk->timer.getTimestampUs();
+					u_int32_t tv_sec = (u_int32_t)(timestamp_us / 1000000ULL);
+					u_int32_t tv_usec = (u_int32_t)(timestamp_us % 1000000ULL);
 					for(uint16_t i = 0; i < nb_rx; i++) {
-						dpdk_process_packet_2(dpdk, pkts_burst[i], timestamp_us
+						dpdk_process_packet_2(dpdk, pkts_burst[i], tv_sec, tv_usec
 								      #if WORKER2_THREAD_SUPPORT
 								      ,true 
 								      #endif
 								      );
 					}
-				} else if(dpdk->config.read_usleep_if_no_packet) {
-					if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte) {
-						rte_delay_us_block(dpdk->config.read_usleep_if_no_packet);
-					} else if(dpdk->config.read_usleep_type == _dpdk_usleep_type_rte_pause) {
-						rte_pause();
-					} else {
-						USLEEP(dpdk->config.read_usleep_if_no_packet);
-					}
+					idle_wait.onPackets(nb_rx);
+				} else {
+					idle_wait.wait();
 				}
 				#if DEBUG_CYCLES
 				dpdk->cycles[2].setEnd();
@@ -1440,203 +1954,93 @@ static int rte_worker_thread(void *arg) {
 	sDpdk *dpdk = (sDpdk*)arg;
 	sRteThreadRunningGuard rte_thread_running_guard(dpdk);
 	dpdk->rte_worker_thread_pid = get_unix_tid();
+	setpriority(PRIO_PROCESS, dpdk->rte_worker_thread_pid, -19);
 	syslog(LOG_INFO, "DPDK - WORKER (rte) THREAD %i\n", dpdk->rte_worker_thread_pid);
 	threadMonitor.registerThread(dpdk->rte_worker_thread_pid, "DPDK - WORKER (rte)");
-	void (*dpdk_process_packet_2)(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us
-				      #if WORKER2_THREAD_SUPPORT
-				      ,bool free_mbuff
-				      #endif
-				      ) =
-		opt_dpdk_mbufs_in_packetbuffer ?
-		 dpdk_process_packet_2__mbufs_in_packetbuffer :
-		 //dpdk_process_packet_2__std;
-		 dpdk_process_packet_2__std_2;
 	uint16_t nb_rx;
-	pcap_pkthdr header;
-	unsigned caplen;
+	cDpdkIdleWait idle_wait(dpdk->config.worker_usleep_if_no_packet, dpdk->config.worker_usleep_type, cDpdkIdleWait::WORKER_MAX_IDLE_SLEEP_US);
 	PcapQueue_readFromInterface_base::sCheckProtocolData checkProtocolData;
 	dpdk->worker_alloc();
-	#if DPDK_DEBUG
-	bool enable_slave = false;
-	bool per_1_packet = true;
-	u_char *last_pb_headers = NULL;
-	unsigned last_caplen = 0;
-	u_int64_t last_timestamp_us = 0;
-	PcapQueue_readFromInterfaceThread::pcap_dispatch_data *_dd = (PcapQueue_readFromInterfaceThread::pcap_dispatch_data*)dpdk->config.callback.packet_user;
-	#endif
 	u_int32_t batch_count = 0;
+	const bool use_batch_path = USE_BATCH_WORKER_PATH;
+	const bool use_slave = ENABLE_WORKER_SLAVE && dpdk->worker_slave_sync != NULL;
 	if(NEED_INIT_PB_BLOCK) {
 		dpdk->config.callback.packet_allocation(dpdk->config.callback.packet_user, 0, true, true);
 	}
 	while(!dpdk->terminating) {
-		nb_rx = rte_ring_dequeue_burst(dpdk->rx_to_worker_ring, (void**)dpdk->pkts_burst, MAX_PKT_BURST, NULL);
+		nb_rx = dpdk->dequeueRxBurst(dpdk->pkts_burst, dpdk->pkts_ts_runs, dpdk->pkts_ts_runs_count, MAX_PKT_BURST);
 		if(likely(nb_rx)) {
+			idle_wait.onPackets(nb_rx);
 			#if LOG_PACKETS_SUM
 			dpdk->count_packets[1] += nb_rx;
 			#endif
-			//cout << " * " << nb_rx << endl;
-			#if not DPDK_TIMESTAMP_IN_MBUF
-			dpdk->timestamp_us = get_timestamp_us(dpdk);
-			#endif
-			//if(false) {
-			if(ENABLE_WORKER_SLAVE && nb_rx > 20) {
+			if(likely(use_batch_path)) {
 				for(uint16_t i = 0; i < nb_rx; i++) {
+					if(i + 4 < nb_rx) {
+						rte_prefetch0(dpdk->pkts_burst[i + 4]);
+					}
 					dpdk->pkts_len[i] = get_len(dpdk->pkts_burst[i]);
 				}
 				uint16_t pkts_i = 0;
 				while(pkts_i < nb_rx) {
-					__SYNC_SET_TO(dpdk->worker_slave_state, 0);
 					bool filled = false;
-					#if DPDK_DEBUG
-					if(per_1_packet) {
-						dpdk->config.callback.packet_allocation(dpdk->config.callback.packet_user, dpdk->pkts_len[pkts_i], true, true);
-						dpdk->pb_headers[pkts_i] = (void*)_dd->pcap_header_plus2; 
-						dpdk->pb_packets[pkts_i] = (void*)_dd->headerPacket.packet;
-						dpdk->batch_start = pkts_i;
-						dpdk->batch_count = 1;
-					} else {
-					#endif
-						dpdk->config.callback.packets_get_pointers(dpdk->config.callback.packet_user, pkts_i, nb_rx, dpdk->pkts_len, dpdk->config.snapshot,
-											   dpdk->pb_headers, dpdk->pb_packets, &batch_count, &filled);
-						dpdk->batch_start = pkts_i;
-						dpdk->batch_count = batch_count;
-					#if DPDK_DEBUG
-					}
-					if(enable_slave) {
-					#endif
-						__SYNC_SET_TO(dpdk->worker_slave_state, 1);
-					#if DPDK_DEBUG
-					}
-					if(dpdk->batch_count > 0) {
-					#endif
-						for(unsigned i = dpdk->batch_start; i < dpdk->batch_start + dpdk->batch_count; i++) {
-							if(!(i % 2)
-							#if DPDK_DEBUG
-							|| !enable_slave
-							#endif
-							) {
-								rte_mbuf *mbuff = dpdk->pkts_burst[i];
-								rte_prefetch0(rte_pktmbuf_mtod(mbuff, void *));
-								caplen = get_caplen(dpdk->pkts_len[i], dpdk);
-								dpdk_copy_data((u_char*)dpdk->pb_packets[i], caplen, mbuff);
-								rte_pktmbuf_free(mbuff);
-								u_int64_t _timestamp_us = 
-											  #if DPDK_TIMESTAMP_IN_MBUF == 1
-											  *RTE_MBUF_DYNFIELD(mbuff, timestamp_dynfield_offset, u_int64_t*);
-											  #elif DPDK_TIMESTAMP_IN_MBUF == 2
-											  *(u_int64_t*)&mbuff->dynfield1[0];
-											  #else
-											  dpdk->timestamp_us;
-											  #endif
-								#if DPDK_DEBUG
-								if(_timestamp_us < last_timestamp_us) {
-									cout << "ERR timestamp " << (last_timestamp_us - _timestamp_us) << endl;
-									cout << _dd->block->count << " / " << pkts_i << " / " << nb_rx << endl;
+					dpdk->config.callback.packets_get_pointers(dpdk->config.callback.packet_user, pkts_i, nb_rx, dpdk->pkts_len, dpdk->config.snapshot,
+										   dpdk->pb_headers, dpdk->pb_packets, &batch_count, &filled);
+					if(likely(batch_count > 0)) {
+						uint32_t batch_end = pkts_i + batch_count;
+						if(use_slave && batch_count >= 64 && !dpdk->worker_slave_sync->hasSlaveExited()) {
+							// When slave is asleep in futex, give master a slightly larger share
+							// (~62%) to absorb futex wakeup latency and avoid spinning in masterWaitDone().
+							uint32_t master_share = dpdk->worker_slave_sync->isSlaveSleeping() ?
+										((batch_count * 10u) >> 4) :
+										(batch_count >> 1);
+							uint32_t mid = pkts_i + master_share;
+							dpdk->worker_slave_sync->dispatch(mid, batch_end);
+							dpdk->processPacketRange(pkts_i, mid, &checkProtocolData);
+							if(unlikely(!dpdk->worker_slave_sync->masterWaitDone())) {
+								if(batch_end > mid) {
+									rte_pktmbuf_free_bulk(&dpdk->pkts_burst[mid], batch_end - mid);
 								}
-								#endif
-								header.ts.tv_sec = _timestamp_us / 1000000;
-								header.ts.tv_usec = _timestamp_us % 1000000;
-								header.caplen = caplen;
-								header.len = dpdk->pkts_len[i];
-								#if DPDK_DEBUG
-								/*if(last_pb_headers &&
-								   ((u_char*)dpdk->pb_headers[i] - last_pb_headers != last_caplen + 58 ||
-								   (u_char*)dpdk->pb_packets[i] - (u_char*)dpdk->pb_headers[i] != 58)) {
-									cout << "ERR offset" << endl;
-									//abort();
-								}*/
-								//bool ok = 
-								#endif
-								dpdk->config.callback.packet_completion_plus(dpdk->config.callback.packet_user, &header, (u_char*)dpdk->pb_packets[i], (u_char*)dpdk->pb_headers[i],
-													     &checkProtocolData);
-								#if DPDK_DEBUG
-								if(per_1_packet) {
-									//if(ok) {
-										_dd->block->inc_h(caplen);
-									//}
+								if(nb_rx > batch_end) {
+									rte_pktmbuf_free_bulk(&dpdk->pkts_burst[batch_end], nb_rx - batch_end);
 								}
-								last_pb_headers = (u_char*)dpdk->pb_headers[i];
-								last_caplen = caplen;
-								last_timestamp_us = _timestamp_us;
-								//dpdk->config.callback.check_block(dpdk->config.callback.packet_user, i - pkts_i, batch_count);
-								#endif
+								break;
 							}
+						} else {
+							dpdk->processPacketRange(pkts_i, batch_end, &checkProtocolData);
 						}
-					#if DPDK_DEBUG
-					} else {
-						filled = true;
 					}
-					if(enable_slave) {
-					#endif
-						while(dpdk->worker_slave_state != 2) {
-							if(dpdk->terminating) {
-								dpdk->worker_free();
-								return(0);
-							}
-							if(dpdk->config.worker_usleep_type == _dpdk_usleep_type_rte) {
-								rte_delay_us_block(dpdk->config.worker_usleep_if_no_packet);
-							} else if(dpdk->config.worker_usleep_type == _dpdk_usleep_type_rte_pause) {
-								rte_pause();
-							} else {
-								USLEEP(dpdk->config.worker_usleep_if_no_packet);
-							}
-						}
-					#if DPDK_DEBUG
-					}
-					#endif
 					if(filled) {
 						if(opt_dpdk_copy_packetbuffer) {
 							dpdk->config.callback.packets_push(dpdk->config.callback.packet_user);
 						} else {
 							dpdk->config.callback.packet_allocation(dpdk->config.callback.packet_user, 0, true, true);
 						}
-						#if DPDK_DEBUG
-						//static int _cf = 0;
-						//cout << "push block " << (++_cf) << endl;
-						last_pb_headers = NULL;
-						#endif
 					}
-					pkts_i += dpdk->batch_count;
+					pkts_i += batch_count;
+					if(unlikely(dpdk->terminating)) {
+						if(nb_rx > pkts_i) {
+							rte_pktmbuf_free_bulk(&dpdk->pkts_burst[pkts_i], nb_rx - pkts_i);
+						}
+						break;
+					}
 				}
 			} else {
-				for(uint16_t i = 0; i < nb_rx; i++) {
-					rte_mbuf *mbuff = dpdk->pkts_burst[i];
-					dpdk_process_packet_2(dpdk, mbuff, 
-							      #if DPDK_TIMESTAMP_IN_MBUF == 1
-							      *RTE_MBUF_DYNFIELD(mbuff, timestamp_dynfield_offset, u_int64_t*)
-							      #elif DPDK_TIMESTAMP_IN_MBUF == 2
-							      *(u_int64_t*)&mbuff->dynfield1[0]
-							      #else
-							      dpdk->timestamp_us
-							      #endif
-							      #if WORKER2_THREAD_SUPPORT
-							      ,dpdk->config.type_worker2_thread != _dpdk_tw2t_rte
-							      #endif
-							      );
-				}
+				dpdk->processMbufsInPacketbuffer(nb_rx, &checkProtocolData);
 			}
 			#if WORKER2_THREAD_SUPPORT
 			if(dpdk->config.type_worker2_thread == _dpdk_tw2t_rte) {
 				u_int16_t nb_rx_enqueue = rte_ring_enqueue_burst(dpdk->worker_to_worker2_ring, (void *const *)pkts_burst, nb_rx, NULL);
 				if(nb_rx_enqueue < nb_rx) {
-					for(u_int16_t i = nb_rx_enqueue; i < nb_rx; i++) {
-						rte_pktmbuf_free(dpdk->pkts_burst[i]);
-					}
+					rte_pktmbuf_free_bulk(dpdk->pkts_burst + nb_rx_enqueue, nb_rx - nb_rx_enqueue);
 					dpdk->ring2_full_drop += nb_rx - nb_rx_enqueue;
 				}
 			}
 			#endif
-		} else if(dpdk->config.worker_usleep_if_no_packet) {
-			if(dpdk->config.worker_usleep_type == _dpdk_usleep_type_rte) {
-				rte_delay_us_block(dpdk->config.worker_usleep_if_no_packet);
-			} else if(dpdk->config.worker_usleep_type == _dpdk_usleep_type_rte_pause) {
-				rte_pause();
-			} else {
-				USLEEP(dpdk->config.worker_usleep_if_no_packet);
-			}
+		} else {
+			idle_wait.wait();
 		}
 	}
-	dpdk->worker_free();
 	threadMonitor.unregisterThread(dpdk->rte_worker_thread_pid);
 	return 0;
 }
@@ -1645,49 +2049,19 @@ static int rte_worker_slave_thread(void *arg) {
 	sDpdk *dpdk = (sDpdk*)arg;
 	sRteThreadRunningGuard rte_thread_running_guard(dpdk);
 	dpdk->rte_worker_slave_thread_pid = get_unix_tid();
+	setpriority(PRIO_PROCESS, dpdk->rte_worker_slave_thread_pid, -19);
 	syslog(LOG_INFO, "DPDK - WORKER SLAVE (rte) THREAD %i\n", dpdk->rte_worker_slave_thread_pid);
 	threadMonitor.registerThread(dpdk->rte_worker_slave_thread_pid, "DPDK - WORKER SLAVE (rte)");
-	pcap_pkthdr header;
-	unsigned caplen;
 	PcapQueue_readFromInterface_base::sCheckProtocolData checkProtocolData;
+	cDpdkWorkerSlaveSync *sync = dpdk->worker_slave_sync;
 	while(!dpdk->terminating) {
-		while(dpdk->worker_slave_state != 1) {
-			if(dpdk->terminating) {
-				return 0;
-			}
-			if(dpdk->config.worker_usleep_type == _dpdk_usleep_type_rte) {
-				rte_delay_us_block(dpdk->config.worker_usleep_if_no_packet);
-			} else if(dpdk->config.worker_usleep_type == _dpdk_usleep_type_rte_pause) {
-				rte_pause();
-			} else {
-				USLEEP(dpdk->config.worker_usleep_if_no_packet);
-			}
+		if(!sync->slaveWaitWork(dpdk->terminating, dpdk->config.worker_usleep_type, dpdk->config.worker_usleep_if_no_packet)) {
+			break;
 		}
-		for(unsigned i = dpdk->batch_start; i < dpdk->batch_start + dpdk->batch_count; i++) {
-			if((i % 2)) {
-				rte_mbuf *mbuff = dpdk->pkts_burst[i];
-				rte_prefetch0(rte_pktmbuf_mtod(mbuff, void *));
-				caplen = get_caplen(dpdk->pkts_len[i], dpdk);
-				dpdk_copy_data((u_char*)dpdk->pb_packets[i], caplen, mbuff);
-				rte_pktmbuf_free(mbuff);
-				u_int64_t _timestamp_us = 
-							  #if DPDK_TIMESTAMP_IN_MBUF == 1
-							  *RTE_MBUF_DYNFIELD(dpdk->pkts_burst[i], timestamp_dynfield_offset, u_int64_t*);
-							  #elif DPDK_TIMESTAMP_IN_MBUF == 2
-							  *(u_int64_t*)&mbuff->dynfield1[0];
-							  #else
-							  dpdk->timestamp_us;
-							  #endif
-				header.ts.tv_sec = _timestamp_us / 1000000;
-				header.ts.tv_usec = _timestamp_us % 1000000;
-				header.caplen = caplen;
-				header.len = dpdk->pkts_len[i];
-				dpdk->config.callback.packet_completion_plus(dpdk->config.callback.packet_user, &header, (u_char*)dpdk->pb_packets[i], (u_char*)dpdk->pb_headers[i],
-									     &checkProtocolData);
-			}
-		}
-		__SYNC_SET_TO(dpdk->worker_slave_state, 2);
+		dpdk->processPacketRange(sync->getSlaveStart(), sync->getSlaveEnd(), &checkProtocolData);
+		sync->slaveSignalDone();
 	}
+	sync->slaveSignalExit();
 	threadMonitor.unregisterThread(dpdk->rte_worker_slave_thread_pid);
 	return 0;
 }
@@ -1723,14 +2097,14 @@ static int rte_worker2_thread(void *arg) {
 #endif
 
 
-static inline void dpdk_process_packet(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us) {
+static inline void dpdk_process_packet(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec) {
 	#if DEBUG_CYCLES
 	dpdk->cycles[3].setBegin();
 	dpdk->cycles[4].setBegin();
 	#endif
 	pcap_pkthdr pcap_header;
-	pcap_header.ts.tv_sec = timestamp_us / 1000000;
-	pcap_header.ts.tv_usec = timestamp_us % 1000000;
+	pcap_header.ts.tv_sec = tv_sec;
+	pcap_header.ts.tv_usec = tv_usec;
 	uint32_t pkt_len = get_len(mbuff);
 	uint32_t caplen = get_caplen(pkt_len, dpdk);
 	pcap_header.caplen = caplen;
@@ -1760,7 +2134,7 @@ static inline void dpdk_process_packet(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t t
 }
 
 
-static inline void dpdk_process_packet_2__std(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us
+static inline void dpdk_process_packet_2__std(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec
 					      #if WORKER2_THREAD_SUPPORT
 					      ,bool free_mbuff
 					      #endif
@@ -1777,8 +2151,8 @@ static inline void dpdk_process_packet_2__std(sDpdk *dpdk, rte_mbuf *mbuff, u_in
 	dpdk->cycles[5].setBegin();
 	#endif
 	sDpdkHeaderPacket *hp = dpdk->config.callback.header_packet;
-	hp->header.ts.tv_sec = timestamp_us / 1000000;
-	hp->header.ts.tv_usec = timestamp_us % 1000000;
+	hp->header.ts.tv_sec = tv_sec;
+	hp->header.ts.tv_usec = tv_usec;
 	hp->header.caplen = caplen;
 	hp->header.len = pkt_len;
 	// volatile prefetch
@@ -1797,7 +2171,7 @@ static inline void dpdk_process_packet_2__std(sDpdk *dpdk, rte_mbuf *mbuff, u_in
 }
 
 
-static inline void dpdk_process_packet_2__std_2(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us
+static inline void dpdk_process_packet_2__std_2(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec
 						#if WORKER2_THREAD_SUPPORT
 						,bool free_mbuff
 						#endif
@@ -1806,8 +2180,8 @@ static inline void dpdk_process_packet_2__std_2(sDpdk *dpdk, rte_mbuf *mbuff, u_
 	uint32_t caplen = get_caplen(pkt_len, dpdk);
 	dpdk->config.callback.packet_allocation(dpdk->config.callback.packet_user, caplen, false, NEED_INIT_PB_BLOCK);
 	sDpdkHeaderPacket *hp = dpdk->config.callback.header_packet;
-	hp->header.ts.tv_sec = timestamp_us / 1000000;
-	hp->header.ts.tv_usec = timestamp_us % 1000000;
+	hp->header.ts.tv_sec = tv_sec;
+	hp->header.ts.tv_usec = tv_usec;
 	hp->header.caplen = caplen;
 	hp->header.len = pkt_len;
 	// volatile prefetch
@@ -1823,14 +2197,14 @@ static inline void dpdk_process_packet_2__std_2(sDpdk *dpdk, rte_mbuf *mbuff, u_
 }
 
 
-static inline void dpdk_process_packet_2__mbufs_in_packetbuffer(sDpdk *dpdk, rte_mbuf *mbuff, u_int64_t timestamp_us
+static inline void dpdk_process_packet_2__mbufs_in_packetbuffer(sDpdk *dpdk, rte_mbuf *mbuff, u_int32_t tv_sec, u_int32_t tv_usec
 								#if WORKER2_THREAD_SUPPORT
 								,bool free_mbuff
 								#endif
 								) {
 	pcap_pkthdr pcap_header;
-	pcap_header.ts.tv_sec = timestamp_us / 1000000;
-	pcap_header.ts.tv_usec = timestamp_us % 1000000;
+	pcap_header.ts.tv_sec = tv_sec;
+	pcap_header.ts.tv_usec = tv_usec;
 	uint32_t pkt_len = get_len(mbuff);
 	uint32_t caplen = get_caplen(pkt_len, dpdk);
 	pcap_header.caplen = caplen;
@@ -1850,49 +2224,137 @@ static inline void dpdk_copy_data(unsigned char *data, uint32_t maxlen, struct r
 
 static inline uint32_t dpdk_gather_data(unsigned char *data, uint32_t maxlen, struct rte_mbuf *mbuf) {
 	uint32_t total_len = 0;
-	while(mbuf && (total_len + mbuf->data_len) < maxlen) {
-		rte_memcpy(data + total_len, rte_pktmbuf_mtod(mbuf,void *), mbuf->data_len);
-		total_len += mbuf->data_len;
+	while(mbuf && total_len < maxlen) {
+		uint32_t copy_len = mbuf->data_len;
+		if(total_len + copy_len > maxlen) {
+			copy_len = maxlen - total_len;
+		}
+		if(copy_len > 0) {
+			rte_memcpy(data + total_len, rte_pktmbuf_mtod(mbuf, void *), copy_len);
+			total_len += copy_len;
+		}
 		mbuf = mbuf->next;
 	}
-	return total_len;
+	return(total_len);
 }
 
 
 static inline u_int32_t get_len(rte_mbuf *mbuf) {
-	if(mbuf->nb_segs == 1) {
-		return(rte_pktmbuf_pkt_len(mbuf));
-	} else {
-		u_int32_t len = 0;
-		while(mbuf) {
-			len += rte_pktmbuf_pkt_len(mbuf);
-			mbuf = mbuf->next;
-		}
-		return(len);
-	}
+	return(rte_pktmbuf_pkt_len(mbuf));
 }
 
 static inline u_int32_t get_caplen(u_int32_t len, sDpdk *dpdk) {
 	return(MIN(len, (uint32_t)dpdk->config.snapshot));
 }
 
-
-static inline u_int64_t get_timestamp_us(sDpdk *dpdk) {
-	u_int64_t rslt_timestamp_us;
-	rte_spinlock_lock(&dpdk->ts_helper_lock);
-	dpdk_ts_helper ts_helper = dpdk->ts_helper;
-	uint64_t cycles = rte_get_timer_cycles() - ts_helper.start_cycles;
-	uint64_t shift_s = cycles / ts_helper.hz;
-	if(shift_s >= (unsigned)opt_dpdk_timer_reset_interval) {
-		dpdk_init_timer(dpdk, false);
-		rslt_timestamp_us = dpdk->ts_helper.start_time;
-		rte_spinlock_unlock(&dpdk->ts_helper_lock);
-	} else {
-		rte_spinlock_unlock(&dpdk->ts_helper_lock);
-		rslt_timestamp_us = ts_helper.start_time +
-				    shift_s * 1000000ull + 
-				    (cycles % ts_helper.hz) * 1000000ull / ts_helper.hz;
+void sDpdk::processPacketRange(uint32_t range_start, uint32_t range_end, void *check_protocol_data) {
+	static const uint32_t TILE_SIZE = 64u;
+	uint32_t snaplen = (uint32_t)config.snapshot;
+	for(uint32_t tile_start = range_start; tile_start < range_end; tile_start += TILE_SIZE) {
+		uint32_t tile_end = tile_start + TILE_SIZE;
+		if(tile_end > range_end) {
+			tile_end = range_end;
+		}
+		for(uint32_t i = tile_start; i < tile_end; i++) {
+			if(i + 4 < tile_end) {
+				rte_prefetch0(pkts_burst[i + 4]);
+			}
+			if(i + 2 < tile_end) {
+				rte_prefetch0(rte_pktmbuf_mtod(pkts_burst[i + 2], void*));
+				rte_prefetch0(pb_packets[i + 2]);
+			}
+			rte_mbuf *mbuff = pkts_burst[i];
+			uint32_t caplen = MIN(pkts_len[i], snaplen);
+			dpdk_copy_data((u_char*)pb_packets[i], caplen, mbuff);
+		}
+		if(likely(config.callback.packets_complete_range != NULL)) {
+			config.callback.packets_complete_range(config.callback.packet_user,
+							       tile_start, tile_end,
+							       pkts_len, snaplen,
+							       pb_headers, pb_packets,
+							       pkts_ts_runs, pkts_ts_runs_count,
+							       check_protocol_data);
+		} else {
+			uint16_t ts_run_idx = 0;
+			while(ts_run_idx + 1 < pkts_ts_runs_count && pkts_ts_runs[ts_run_idx].end_idx <= tile_start) {
+				++ts_run_idx;
+			}
+			pcap_pkthdr header;
+			for(uint32_t i = tile_start; i < tile_end; i++) {
+				while(unlikely(i >= pkts_ts_runs[ts_run_idx].end_idx)) {
+					++ts_run_idx;
+				}
+				const sDpdkBurstTimestampRun &ts_run = pkts_ts_runs[ts_run_idx];
+				header.ts.tv_sec = ts_run.tv_sec;
+				header.ts.tv_usec = ts_run.tv_usec;
+				header.len = pkts_len[i];
+				header.caplen = MIN(pkts_len[i], snaplen);
+				config.callback.packet_completion_plus(config.callback.packet_user, &header,
+								       (u_char*)pb_packets[i], (u_char*)pb_headers[i],
+								       check_protocol_data);
+			}
+		}
+		rte_pktmbuf_free_bulk(&pkts_burst[tile_start], tile_end - tile_start);
 	}
+}
+
+void sDpdk::processMbufsInPacketbuffer(uint16_t nb_rx, void *check_protocol_data) {
+	if(likely(config.callback.packets_process__mbufs_in_packetbuffer != NULL)) {
+		for(uint16_t i = 0; i < nb_rx; i++) {
+			if(i + 4 < nb_rx) {
+				rte_prefetch0(pkts_burst[i + 4]);
+			}
+			rte_mbuf *mbuff = pkts_burst[i];
+			pkts_len[i] = rte_pktmbuf_data_len(mbuff);
+			pb_packets[i] = rte_pktmbuf_mtod(mbuff, void*);
+		}
+		config.callback.packets_process__mbufs_in_packetbuffer(
+			config.callback.packet_user,
+			(void *const *)pkts_burst,
+			(u_char *const *)pb_packets,
+			pkts_len,
+			nb_rx,
+			(u_int32_t)config.snapshot,
+			pkts_ts_runs,
+			pkts_ts_runs_count,
+			check_protocol_data);
+		return;
+	}
+	uint16_t ts_run_idx = 0;
+	for(uint16_t i = 0; i < nb_rx; i++) {
+		while(unlikely(i >= pkts_ts_runs[ts_run_idx].end_idx)) {
+			++ts_run_idx;
+		}
+		const sDpdkBurstTimestampRun &ts_run = pkts_ts_runs[ts_run_idx];
+		dpdk_process_packet_2__mbufs_in_packetbuffer(this, pkts_burst[i], ts_run.tv_sec, ts_run.tv_usec
+							     #if WORKER2_THREAD_SUPPORT
+							     ,config.type_worker2_thread != _dpdk_tw2t_rte
+							     #endif
+							     );
+	}
+}
+
+
+u_int64_t cDpdkTimer::refreshLocked() {
+	u_int64_t rslt_timestamp_us;
+	rte_spinlock_lock(&lock);
+	uint64_t now_cycles = rte_get_timer_cycles();
+	uint64_t delta_cycles = now_cycles >= start_cycles ? (now_cycles - start_cycles) : 0;
+	if(delta_cycles >= reset_cycles) {
+		init(false);
+		rslt_timestamp_us = start_time_us;
+	} else {
+		#if defined(__SIZEOF_INT128__)
+		rslt_timestamp_us = start_time_us +
+				    (uint64_t)(((__uint128_t)delta_cycles * us_per_cycle_mul) >> us_per_cycle_shift);
+		#else
+		uint64_t shift_s = delta_cycles / hz;
+		rslt_timestamp_us = start_time_us +
+				    shift_s * 1000000ull +
+				    (delta_cycles % hz) * 1000000ull / hz;
+		#endif
+	}
+	rte_spinlock_unlock(&lock);
 	return(rslt_timestamp_us);
 }
 
@@ -2118,14 +2580,33 @@ static void dpdk_eval_res(int res_no, const char *cust_error,
 }
 
 
-static int dpdk_init_timer(sDpdk *dpdk, bool use_lock) {
+int cDpdkTimer::init(bool use_lock) {
 	int rslt = 0;
-	if(use_lock) rte_spinlock_lock(&dpdk->ts_helper_lock);
-	dpdk->ts_helper.start_time = getTimeUS();
-	dpdk->ts_helper.start_cycles = rte_get_timer_cycles();
-	dpdk->ts_helper.hz = rte_get_timer_hz();
-	if(dpdk->ts_helper.hz == 0) {
+	if(use_lock) rte_spinlock_lock(&lock);
+	uint64_t new_start_time_us = getTimeUS();
+	uint64_t new_start_cycles = rte_get_timer_cycles();
+	uint64_t new_hz = rte_get_timer_hz();
+	if(new_hz == 0) {
 		rslt = -1;
+	} else {
+		uint32_t us_shift = 40;
+		uint64_t us_mul = 0;
+		#if defined(__SIZEOF_INT128__)
+		us_mul = (uint64_t)((((__uint128_t)1000000ULL << us_shift) + (new_hz / 2)) / new_hz);
+		#endif
+		uint64_t new_reset_cycles = opt_dpdk_timer_reset_interval > 0 ?
+					    (uint64_t)opt_dpdk_timer_reset_interval * new_hz :
+					    UINT64_MAX;
+		uint32_t cur_seq = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+		VM_ATOMIC_STORE_RELEASE(seq, cur_seq + 1);
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		__atomic_store_n(&start_time_us, new_start_time_us, __ATOMIC_RELAXED);
+		__atomic_store_n(&start_cycles, new_start_cycles, __ATOMIC_RELAXED);
+		__atomic_store_n(&hz, new_hz, __ATOMIC_RELAXED);
+		__atomic_store_n(&reset_cycles, new_reset_cycles, __ATOMIC_RELAXED);
+		__atomic_store_n(&us_per_cycle_mul, us_mul, __ATOMIC_RELAXED);
+		__atomic_store_n(&us_per_cycle_shift, us_shift, __ATOMIC_RELAXED);
+		VM_ATOMIC_STORE_RELEASE(seq, cur_seq + 2);
 	}
 	if(sverb.dpdk_timer) {
 		syslog(LOG_NOTICE, 
@@ -2133,11 +2614,11 @@ static int dpdk_init_timer(sDpdk *dpdk, bool use_lock) {
 		       "start_time: %" int_64_format_prefix "lu, "
 		       "start_cycles: %" int_64_format_prefix "lu, "
 		       "hz: %" int_64_format_prefix "lu",
-		       dpdk->ts_helper.start_time,
-		       dpdk->ts_helper.start_cycles,
-		       dpdk->ts_helper.hz);
+		       start_time_us,
+		       start_cycles,
+		       hz);
 	}
-	if(use_lock) rte_spinlock_unlock(&dpdk->ts_helper_lock);
+	if(use_lock) rte_spinlock_unlock(&lock);
 	return(rslt);
 }
 
@@ -2247,7 +2728,13 @@ void cDpdkTools::setLCoresMap() {
 	     read_lcores.size())) {
 		return;
 	}
-	int count_cores = sysconf(_SC_NPROCESSORS_ONLN);
+	int count_cores = sysconf(_SC_NPROCESSORS_CONF);
+	if(count_cores <= 0) {
+		count_cores = sysconf(_SC_NPROCESSORS_ONLN);
+	}
+	if(count_cores <= 0 || count_cores > CPU_SETSIZE) {
+		count_cores = CPU_SETSIZE;
+	}
 	map<int, list<int> > cores_used;
 	int lcore_id = 0;
 	for(int i = 0; i < 3; i++) {
@@ -2262,10 +2749,33 @@ void cDpdkTools::setLCoresMap() {
 	}
 	int main_thread_core = -1;
 	if(opt_dpdk_main_thread_lcore < 0) {
+		cCpuCoreInfo coreInfo;
+		map<int, bool> cores_used_ht;
+		if(coreInfo.ok_loaded()) {
+			for(map<int, list<int> >::iterator iter = cores_used.begin(); iter != cores_used.end(); iter++) {
+				vector<int> ht_cpus;
+				if(coreInfo.getHT_cpus(iter->first, &ht_cpus)) {
+					for(unsigned j = 0; j < ht_cpus.size(); j++) {
+						cores_used_ht[ht_cpus[j]] = true;
+					}
+				}
+			}
+		}
 		for(int i = 0; i < count_cores; i++) {
-			if(cores_used.find(i) == cores_used.end()) {
+			if((!coreInfo.ok_loaded() || coreInfo.get(i) != NULL) &&
+			   cores_used.find(i) == cores_used.end() &&
+			   cores_used_ht.find(i) == cores_used_ht.end()) {
 				main_thread_core = i;
 				break;
+			}
+		}
+		if(main_thread_core < 0) {
+			for(int i = 0; i < count_cores; i++) {
+				if((!coreInfo.ok_loaded() || coreInfo.get(i) != NULL) &&
+				   cores_used.find(i) == cores_used.end()) {
+					main_thread_core = i;
+					break;
+				}
 			}
 		}
 	} else {
@@ -2382,11 +2892,40 @@ string cDpdkTools::getAllCores(bool without_main, bool detect_ht) {
 			}
 		}
 	}
+	if(!opt_dpdk_cpu_cores.empty() && opt_dpdk_cpu_cores_map.empty()) {
+		vector<int> cfg_cores;
+		get_list_cores(opt_dpdk_cpu_cores, cfg_cores);
+		int main_lcore = getMainThreadLcore();
+		if(main_lcore < 0 && !cfg_cores.empty()) {
+			// When --main-lcore is omitted, DPDK EAL uses the lowest enabled lcore ID as main lcore.
+			main_lcore = cfg_cores[0];
+		}
+		for(unsigned i = 0; i < cfg_cores.size(); i++) {
+			if(without_main && main_lcore >= 0 && cfg_cores[i] == main_lcore) {
+				continue;
+			}
+			all[cfg_cores[i]] = true;
+		}
+	} else if(!opt_dpdk_cpu_cores_map.empty() && !lcores_map.empty()) {
+		int main_lcore = getMainThreadLcore();
+		if(main_lcore < 0) {
+			main_lcore = lcores_map.begin()->first;
+		}
+		for(map<int, list<int> >::iterator iter = lcores_map.begin(); iter != lcores_map.end(); iter++) {
+			if(without_main && main_lcore >= 0 && iter->first == main_lcore) {
+				continue;
+			}
+			for(list<int>::iterator iter2 = iter->second.begin(); iter2 != iter->second.end(); iter2++) {
+				all[*iter2] = true;
+			}
+		}
+	}
 	if(detect_ht) {
 		cCpuCoreInfo cpu_core_info;
 		if(cpu_core_info.ok_loaded()) {
 			map<int, bool> all_with_ht;
 			for(map<int, bool>::iterator iter = all.begin(); iter != all.end(); iter++) {
+				all_with_ht[iter->first] = true;
 				vector<int> ht_cpus;
 				if(cpu_core_info.getHT_cpus(iter->first, &ht_cpus)) {
 					for(unsigned i = 0; i < ht_cpus.size(); i++) {
@@ -2434,6 +2973,35 @@ string cDpdkTools::getCoresForLcore(int lcore) {
 	}
 }
 
+uint16_t cDpdkTools::calcRxFreeThresh(uint16_t nb_rx_desc, uint16_t burst_size, uint16_t default_rx_free_thresh) {
+	if(nb_rx_desc < 256) {
+		return(default_rx_free_thresh);
+	}
+	// Cap rx_free_thresh to <= 64 (and <= nb_rx_desc / 8) so >98% of RX descriptors remain
+	// posted to the NIC hardware ring for burst absorption (preventing rx_missed_errors)
+	// while keeping refill bursts well inside the per-lcore mempool cache (MEMPOOL_CACHE_SIZE = 512).
+	uint16_t max_thresh = nb_rx_desc / 8;
+	if(max_thresh > 64) {
+		max_thresh = 64;
+	}
+	uint16_t target = burst_size;
+	if(target < 32) {
+		target = 32;
+	}
+	if(target > max_thresh) {
+		target = max_thresh;
+	}
+	// Largest power-of-2 <= target that evenly divides nb_rx_desc (preserves PMD bulk-alloc / Vector RX).
+	uint16_t thresh = 32;
+	while((uint32_t)thresh * 2u <= target && (nb_rx_desc % (thresh * 2u)) == 0) {
+		thresh *= 2u;
+	}
+	if((nb_rx_desc % thresh) != 0) {
+		return(default_rx_free_thresh);
+	}
+	return(thresh);
+}
+
 int cDpdkTools::getFreeLcore(map<int, bool> &main_map, int numa_node) {
 	bool check_numa_node = numa_node >= 0 && opt_dpdk_cpu_cores_map.empty();
 	int main_lcore_id = rte_get_main_lcore();
@@ -2477,6 +3045,13 @@ u_char *dpdk_mbuf_to_packet(void *mbuf) {
 
 void dpdk_mbuf_free(void *mbuf) {
 	rte_pktmbuf_free((rte_mbuf*)mbuf);
+}
+
+
+void dpdk_mbuf_free_bulk(void **mbufs, unsigned int count) {
+	if(likely(count > 0)) {
+		rte_pktmbuf_free_bulk((rte_mbuf**)mbufs, count);
+	}
 }
 
 
@@ -2682,6 +3257,9 @@ u_char *dpdk_mbuf_to_packet(void *mbuf) {
 void dpdk_mbuf_free(void *mbuf) {
 }
 
+void dpdk_mbuf_free_bulk(void **mbufs, unsigned int count) {
+}
+
 void dpdk_memcpy(void *dst, void *src, size_t size) {
 	memcpy(dst, src, size);
 }
@@ -2757,25 +3335,20 @@ bool cGlobalDpdkTools::setHugePages() {
 	return(rslt);
 }
 
-bool cGlobalDpdkTools::setThreadsAffinity(string *read, string *worker, string *worker2) {
-	map<unsigned, unsigned> ci;
-	getCountInterfacesByNumaNodes(&ci);
-	if(!ci.size()) {
-		return(true);
-	}
+bool cGlobalDpdkTools::allocateThreadsAffinity(cCpuCoreInfo *coreInfo, const map<unsigned, unsigned> &ci,
+					       string *read, string *worker, string *worker2) {
 	extern int opt_dpdk_read_thread;
 	extern int opt_dpdk_worker_thread;
 	extern int opt_dpdk_worker2_thread;
 	list<unsigned> read_affinity;
 	list<unsigned> worker_affinity;
 	list<unsigned> worker2_affinity;
-	cCpuCoreInfo coreInfo;
 	bool rslt = true;
-	for(map<unsigned, unsigned>::iterator iter = ci.begin(); iter != ci.end() && rslt; iter++) {
+	for(map<unsigned, unsigned>::const_iterator iter = ci.begin(); iter != ci.end() && rslt; iter++) {
 		if(opt_dpdk_read_thread == _dpdk_trt_rte) {
 			for(unsigned i = 0; i < iter->second && rslt; i++) {
-				for(unsigned j = 0; j < count_rte_read_threads(); j++) {
-					int cpu = coreInfo.getFreeCpu(iter->first, true);
+				for(unsigned j = 0; j < count_rte_read_threads() && rslt; j++) {
+					int cpu = coreInfo->getFreeCpu(iter->first, true);
 					if(cpu >= 0) {
 						read_affinity.push_back(cpu);
 					} else {
@@ -2784,10 +3357,10 @@ bool cGlobalDpdkTools::setThreadsAffinity(string *read, string *worker, string *
 				}
 			}
 		}
-		if(opt_dpdk_worker_thread == _dpdk_trt_rte) {
+		if(opt_dpdk_worker_thread == _dpdk_twt_rte) {
 			for(unsigned i = 0; i < iter->second && rslt; i++) {
 				for(unsigned j = 0; j < (ENABLE_WORKER_SLAVE ? 2 : 1) && rslt; j++) {
-					int cpu = coreInfo.getFreeCpu(iter->first, true);
+					int cpu = coreInfo->getFreeCpu(iter->first, true);
 					if(cpu >= 0) {
 						worker_affinity.push_back(cpu);
 					} else {
@@ -2796,9 +3369,9 @@ bool cGlobalDpdkTools::setThreadsAffinity(string *read, string *worker, string *
 				}
 			}
 		}
-		if(opt_dpdk_worker2_thread == _dpdk_trt_rte) {
+		if(opt_dpdk_worker2_thread == _dpdk_tw2t_rte) {
 			for(unsigned i = 0; i < iter->second && rslt; i++) {
-				int cpu = coreInfo.getFreeCpu(iter->first, true);
+				int cpu = coreInfo->getFreeCpu(iter->first, true);
 				if(cpu >= 0) {
 					worker2_affinity.push_back(cpu);
 				} else {
@@ -2811,6 +3384,48 @@ bool cGlobalDpdkTools::setThreadsAffinity(string *read, string *worker, string *
 		*read = implode(&read_affinity, ",");
 		*worker = implode(&worker_affinity, ",");
 		*worker2 = implode(&worker2_affinity, ",");
+	}
+	return(rslt);
+}
+
+bool cGlobalDpdkTools::setThreadsAffinity(string *read, string *worker, string *worker2) {
+	map<unsigned, unsigned> ci;
+	getCountInterfacesByNumaNodes(&ci);
+	if(!ci.size()) {
+		return(true);
+	}
+	extern string opt_cpu_cores;
+	extern bool opt_thread_affinity_ht;
+	cCpuCoreInfo coreInfo;
+	bool rslt = false;
+	if(!opt_cpu_cores.empty()) {
+		// Prefer allocating DPDK cores outside the user's explicit thread_affinity set
+		// (and their HT siblings when thread_affinity_ht is enabled) to avoid overlap.
+		vector<int> user_cores;
+		get_list_cores(opt_cpu_cores, user_cores);
+		for(unsigned i = 0; i < user_cores.size(); i++) {
+			coreInfo.setUseCpu(user_cores[i]);
+			if(opt_thread_affinity_ht) {
+				vector<int> ht_cpus;
+				if(coreInfo.getHT_cpus(user_cores[i], &ht_cpus)) {
+					for(unsigned j = 0; j < ht_cpus.size(); j++) {
+						coreInfo.setUseCpu(ht_cpus[j]);
+					}
+				}
+			}
+		}
+		rslt = allocateThreadsAffinity(&coreInfo, ci, read, worker, worker2);
+		if(!rslt) {
+			coreInfo.clearUsed();
+		}
+	}
+	if(!rslt) {
+		rslt = allocateThreadsAffinity(&coreInfo, ci, read, worker, worker2);
+	}
+	if(rslt && (!read->empty() || !worker->empty() || !worker2->empty())) {
+		syslog(LOG_INFO, "DPDK - auto-assigned CPU cores: read=%s worker=%s%s%s",
+		       read->c_str(), worker->c_str(),
+		       worker2->empty() ? "" : " worker2=", worker2->c_str());
 	}
 	return(rslt);
 }
@@ -2858,9 +3473,12 @@ unsigned cGlobalDpdkTools::get_planned_memory_consumption_mb(string *log) {
 		*log += "tx buffer: " + intToString(memory_consumption_tx_buffer / 1024 / 1024) + "MB; ";
 	}
 	// ring buffer for worker thread
+	extern int opt_dpdk_read_thread;
 	extern int opt_dpdk_worker_thread;
 	if(opt_dpdk_worker_thread == 2) {
-		u_int64_t memory_consumption_ring_buffer_worker_thread = RING_SIZE * 8;
+		uint16_t nb_rx_queues = opt_dpdk_read_thread == _dpdk_trt_rte ? count_rte_read_threads() : 1;
+		unsigned int per_queue_ring_size = sDpdkRxToWorkerQueue::calcPerQueueRingSize(RING_SIZE, nb_rx_queues);
+		u_int64_t memory_consumption_ring_buffer_worker_thread = (u_int64_t)nb_rx_queues * per_queue_ring_size * 8;
 		memory_consumption_sum += memory_consumption_ring_buffer_worker_thread;
 		if(log) {
 			*log += "ring buffer for worker thread: " + intToString(memory_consumption_ring_buffer_worker_thread / 1024 / 1024) + "MB; ";

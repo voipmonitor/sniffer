@@ -340,14 +340,17 @@ u_int16_t register_pcap_handle(pcap_t *handle) {
 }*/
 
 void pcap_block_store::init(bool prefetch) {
+	this->pcap_process_bypass = false;
 	if(!this->dpdk) {
 		this->block = new FILE_LINE(0) u_char[opt_pcap_queue_block_max_size];
 		this->block_alloc_size = opt_pcap_queue_block_max_size;
 		if(prefetch) {
+			// Touch one byte per OS page (4096 B) to pre-fault newly allocated backing pages
+			// without polluting L1/L2 caches with 128-byte stride writes.
 			size_t offset = 0;
 			while(offset < opt_pcap_queue_block_max_size) {
 				this->block[offset] = 0;
-				offset += 128;
+				offset += 4096;
 			}
 		}
 		this->offsets_size = _opt_pcap_queue_block_offset_init_size;
@@ -361,20 +364,66 @@ void pcap_block_store::init(bool prefetch) {
 		#endif
 		#endif
 		timestampMS = getTimeMS_rdtsc();
+	} else {
+		if(!this->dpdk_data) {
+			this->dpdk_data_size = 10000;
+			this->dpdk_data = new FILE_LINE(0) s_dpdk_data[this->dpdk_data_size];
+			if(prefetch) {
+				size_t total_bytes = sizeof(s_dpdk_data) * this->dpdk_data_size;
+				u_char *p = (u_char*)this->dpdk_data;
+				for(size_t offset = 0; offset < total_bytes; offset += 4096) {
+					p[offset] = 0;
+				}
+			}
+		}
+		this->dpdk_mbufs_freed = true;
+		timestampMS = getTimeMS_rdtsc();
 	}
 }
 
-void pcap_block_store::clear(bool prefetch) {
-	count = 0;
-	size = 0;
-	size_packets = 0;
-	if(!this->dpdk && prefetch) {
-		size_t offset = 0;
-		while(offset < opt_pcap_queue_block_max_size) {
-			this->block[offset] = 0;
-			offset += 128;
+void pcap_block_store::free_dpdk_mbufs() {
+	if(!this->dpdk || this->dpdk_mbufs_freed || !this->dpdk_data || !this->count) {
+		this->dpdk_mbufs_freed = true;
+		return;
+	}
+	static const unsigned int BULK_SIZE = 128u;
+	void *bulk[BULK_SIZE];
+	unsigned int bulk_count = 0;
+	for(unsigned i = 0; i < this->count; i++) {
+		void *mbuf = this->dpdk_data[i].mbuf;
+		if(if_likely(mbuf != NULL)) {
+			this->dpdk_data[i].mbuf = NULL;
+			bulk[bulk_count++] = mbuf;
+			if(if_unlikely(bulk_count == BULK_SIZE)) {
+				dpdk_mbuf_free_bulk(bulk, bulk_count);
+				bulk_count = 0;
+			}
 		}
 	}
+	if(bulk_count) {
+		dpdk_mbuf_free_bulk(bulk, bulk_count);
+	}
+	this->dpdk_mbufs_freed = true;
+}
+
+void pcap_block_store::clear(bool /*prefetch*/) {
+	if(this->dpdk && !this->dpdk_mbufs_freed) {
+		this->free_dpdk_mbufs();
+	}
+	if(this->is_voip) {
+		delete [] this->is_voip;
+		this->is_voip = NULL;
+	}
+	count = 0;
+	size = 0;
+	size_compress = 0;
+	size_packets = 0;
+	full = false;
+	pcap_process_bypass = false;
+	block_counter = 0;
+	idFileStore = 0;
+	filePosition = 0;
+	pushToTrashMS = 0;
 	timestampMS = getTimeMS_rdtsc();
 }
 
@@ -585,6 +634,7 @@ void pcap_block_store::add_dpdk(pcap_pkthdr_plus2 *header, void *mbuf) {
 	this->dpdk_data[this->count].header = *header;
 	this->dpdk_data[this->count].packet = dpdk_mbuf_to_packet(mbuf);
 	this->dpdk_data[this->count].mbuf = mbuf;
+	this->dpdk_mbufs_freed = false;
 	u_int32_t caplen = header->get_caplen();
  	this->size += caplen;
 	this->size_packets += caplen;
@@ -642,12 +692,9 @@ void pcap_block_store::destroy(bool init) {
 		this->is_voip = NULL;
 	}
 	if(this->dpdk_data) {
-		for(unsigned i = 0; i < this->count; i++) {
-			if(this->dpdk_data[i].mbuf) {
-				dpdk_mbuf_free(this->dpdk_data[i].mbuf);
-			}
-		}
+		this->free_dpdk_mbufs();
 		delete [] this->dpdk_data;
+		this->dpdk_data = NULL;
 		this->dpdk_data_size = 0;
 	}
 	this->size = 0;
@@ -656,6 +703,7 @@ void pcap_block_store::destroy(bool init) {
 	this->count = 0;
 	this->offsets_size = 0;
 	this->full = false;
+	this->pcap_process_bypass = false;
 	this->dlink = global_pcap_dlink;
 	this->sensor_id = opt_id_sensor;
 	this->sensor_ip = 0;
@@ -3918,11 +3966,13 @@ inline int PcapQueue_readFromInterface_base::pcap_dispatch(pcap_t *pcapHandle) {
 
 inline int PcapQueue_readFromInterface_base::pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 							 pcap_block_store *block_store, int block_store_index,
-							 int ppf, pcap_dumper_t *pcapDumpHandle) {
+							 int ppf, pcap_dumper_t *pcapDumpHandle,
+							 const char *interfaceName) {
 	return(::pcapProcess(header_packet, pushToStack_queue_index,
 			     block_store, block_store_index,
 			     ppf,
-			     &ppd, pcapLinklayerHeaderType, pcapDumpHandle, getInterfaceAlias().c_str()));
+			     &ppd, pcapLinklayerHeaderType, pcapDumpHandle,
+			     interfaceName ? interfaceName : getInterfaceAlias().c_str()));
 }
 
 string PcapQueue_readFromInterface_base::pcapStatString_interface(int /*statPeriod*/) {
@@ -4278,11 +4328,22 @@ PcapQueue_readFromInterfaceThread::PcapQueue_readFromInterfaceThread(sInterface 
 }
 
 PcapQueue_readFromInterfaceThread::~PcapQueue_readFromInterfaceThread() {
+	bool dpdk_threads_stopped = true;
+	if(this->dpdkHandle &&
+	   (dpdk_rte_threads_running(this->dpdkHandle) ||
+	    (this->dpdkWorkerThread && this->dpdkWorkerThread->threadInitOk && !this->dpdkWorkerThread->isTerminated()))) {
+		dpdk_threads_stopped = dpdk_terminate_rte_threads();
+	}
 	if(this->dpdkWorkerThread) {
-		while(this->dpdkWorkerThread->threadInitOk && !this->dpdkWorkerThread->isTerminated()) {
-			USLEEP(100000);
+		if(dpdk_threads_stopped) {
+			while(this->dpdkWorkerThread->threadInitOk && !this->dpdkWorkerThread->isTerminated()) {
+				USLEEP(100000);
+			}
 		}
-		delete this->dpdkWorkerThread;
+		if(!this->dpdkWorkerThread->threadInitOk || this->dpdkWorkerThread->isTerminated()) {
+			delete this->dpdkWorkerThread;
+			this->dpdkWorkerThread = NULL;
+		}
 	}
 	if(this->detachThread) {
 		while(this->detachThread->threadInitOk && !this->detachThread->isTerminated()) {
@@ -4332,18 +4393,20 @@ PcapQueue_readFromInterfaceThread::~PcapQueue_readFromInterfaceThread() {
 		}
 		delete [] this->qring;
 	}
-	if(this->qring_blocks) {
-		delete [] this->qring_blocks;
-	}
-	if(this->qring_blocks_used) {
-		delete [] this->qring_blocks_used;
-	}
-	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-	if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
-		sem_post(&this->sem_qring_free_count);
-		sem_post(&this->sem_qring_filled_count);
-		sem_destroy(&this->sem_qring_free_count);
-		sem_destroy(&this->sem_qring_filled_count);
+	if(dpdk_threads_stopped) {
+		if(this->qring_blocks) {
+			delete [] this->qring_blocks;
+		}
+		if(this->qring_blocks_used) {
+			delete [] this->qring_blocks_used;
+		}
+		extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
+		if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
+			sem_post(&this->sem_qring_free_count);
+			sem_post(&this->sem_qring_filled_count);
+			sem_destroy(&this->sem_qring_free_count);
+			sem_destroy(&this->sem_qring_filled_count);
+		}
 	}
 	if(this->headerPacketStackSnaplen) {
 		delete this->headerPacketStackSnaplen;
@@ -4355,6 +4418,9 @@ PcapQueue_readFromInterfaceThread::~PcapQueue_readFromInterfaceThread() {
 		for(int i = 0; i < 2; i++) {
 			delete [] this->detachBuffer[i];
 		}
+	}
+	if(dpdk_threads_stopped && (!this->dpdkHandle || !dpdk_rte_threads_running(this->dpdkHandle))) {
+		dispatch_data.destroyDpdkRings();
 	}
 	/*
 	if(this->headerPacketStack) {
@@ -4480,7 +4546,7 @@ inline void PcapQueue_readFromInterfaceThread::push_block(pcap_block_store *bloc
 	    pcapQueueQ->checkIfDiskBufferIsFull(true)) {
 		unsigned int usleepCounter = 0;
 		do {
-			if(is_terminating()) {
+			if(is_terminating() || this->threadDoTerminate) {
 				__SYNC_UNLOCK_ARM_ONLY(qring_sync);
 				return;
 			}
@@ -4499,14 +4565,14 @@ inline void PcapQueue_readFromInterfaceThread::push_block(pcap_block_store *bloc
 			sem_wait(&this->sem_qring_free_count);
 		}
 		__SYNC_LOCK_ARM_ONLY(qring_sync);
-		if(is_terminating()) {
+		if(is_terminating() || this->threadDoTerminate) {
 			__SYNC_UNLOCK_ARM_ONLY(qring_sync);
 			return;
 		}
 	} else {
 		unsigned int usleepCounter = 0;
 		while(qring_blocks_used[_writeIndex]) {
-			if(is_terminating()) {
+			if(is_terminating() || this->threadDoTerminate) {
 				__SYNC_UNLOCK_ARM_ONLY(qring_sync);
 				return;
 			}
@@ -4790,15 +4856,44 @@ void *PcapQueue_readFromInterfaceThread::threadFunction(void */*arg*/, unsigned 
 							opt_dpdk_worker_usleep_type == 2 ? _dpdk_usleep_type_rte_pause : 
 							_dpdk_usleep_type_std;
 			dispatch_data.me = this;
+			if(opt_use_dpdk) {
+				dispatch_data.initDpdkRings();
+				if(dpdkConfig.type_read_thread != _dpdk_trt_std) {
+					if(opt_dpdk_copy_packetbuffer) {
+						for(unsigned int i = 0; i < pcap_dispatch_data::COPY_BLOCKS_COUNT; i++) {
+							dispatch_data.copy_block[i] = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
+							dispatch_data.copy_block_full[i] = 0;
+							dispatch_data.copy_block[i]->init(true);
+							#if DPDK_DEBUG
+							dispatch_data.copy_block_block_orig[i] = dispatch_data.copy_block[i]->block;
+							#endif
+						}
+						dispatch_data.copy_block_write_index = 0;
+						dispatch_data.copy_block_read_index = 0;
+						dispatch_data.block = dispatch_data.copy_block[0];
+					} else if(opt_dpdk_prealloc_packetbuffer) {
+						for(unsigned int b = 0; b < cDpdkBlockRing::TARGET_PREALLOC; b++) {
+							pcap_block_store *blk = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
+							blk->init(true);
+							if(!dispatch_data.free_blocks_ring->push(blk)) {
+								delete blk;
+								break;
+							}
+						}
+					}
+				}
+			}
 			dpdkConfig.callback.packet_user = &dispatch_data;
 			dpdkConfig.callback.header_packet = &dispatch_data.headerPacket;
 			dpdkConfig.callback.packet_allocation = _dpdk_packet_allocation;
 			dpdkConfig.callback.packet_completion = _dpdk_packet_completion;
 			dpdkConfig.callback.packet_completion_plus = _dpdk_packet_completion_plus;
+			dpdkConfig.callback.packets_complete_range = _dpdk_packets_complete_range;
 			dpdkConfig.callback.packet_process = _dpdk_packet_process;
 			dpdkConfig.callback.packets_get_pointers = _dpdk_packets_get_pointers;
 			dpdkConfig.callback.packets_push = _dpdk_packets_push;
 			dpdkConfig.callback.packet_process__mbufs_in_packetbuffer = _dpdk_packet_process__mbufs_in_packetbuffer;
+			dpdkConfig.callback.packets_process__mbufs_in_packetbuffer = _dpdk_packets_process__mbufs_in_packetbuffer;
 			dpdkConfig.callback.check_block = _dpdk_check_block;
 			if(opt_dup_check_type != _dedup_na) {
 				this->md1Thread = new FILE_LINE(15041) PcapQueue_readFromInterfaceThread(this->interface, md1, this, this, this->parent);
@@ -4810,10 +4905,17 @@ void *PcapQueue_readFromInterfaceThread::threadFunction(void */*arg*/, unsigned 
 		}
 		string error;
 		if(this->startCapture(&error, &dpdkConfig)) {
-			if(this->dpdkHandle && dpdk_config(this->dpdkHandle)->type_worker_thread == _dpdk_twt_std) {
-				this->dpdkWorkerThread = new FILE_LINE(0) PcapQueue_readFromInterfaceThread(this->interface, dpdk_worker, this, this, this->parent);
+			if(this->dpdkHandle) {
+				if(dpdk_config(this->dpdkHandle)->type_worker_thread == _dpdk_twt_std) {
+					this->dpdkWorkerThread = new FILE_LINE(0) PcapQueue_readFromInterfaceThread(this->interface, dpdk_worker, this, this, this->parent);
+				}
+			} else if(opt_use_dpdk) {
+				dispatch_data.drainDpdkBlocks();
 			}
 		} else {
+			if(opt_use_dpdk) {
+				dispatch_data.drainDpdkBlocks();
+			}
 			this->threadTerminated = true;
 			this->threadInitFailed = true;
 			this->threadDoTerminate = true;
@@ -4857,6 +4959,14 @@ void *PcapQueue_readFromInterfaceThread::threadFunction(void */*arg*/, unsigned 
 		this->threadInitOk = 1;
 		while(this->threadInitOk != 2) {
 			if(is_terminating()) {
+				if(this->dpdkHandle) {
+					if(dpdk_terminate_rte_threads()) {
+						dispatch_data.drainDpdkBlocks();
+					}
+				} else if(opt_use_dpdk) {
+					dispatch_data.drainDpdkBlocks();
+				}
+				this->threadTerminated = true;
 				return(NULL);
 			}
 			USLEEP(1000);
@@ -5400,6 +5510,107 @@ void PcapQueue_readFromInterfaceThread::pcap_dispatch_handler(pcap_dispatch_data
 }
 */
 
+void PcapQueue_readFromInterfaceThread::pcap_dispatch_data::initDpdkRings() {
+	if(!free_blocks_ring) {
+		free_blocks_ring = new FILE_LINE(0) cDpdkBlockRing();
+	}
+	if(!full_blocks_ring) {
+		full_blocks_ring = new FILE_LINE(0) cDpdkBlockRing();
+	}
+	if(!__atomic_load_n(&blocks_thread_wake, __ATOMIC_ACQUIRE)) {
+		cAdaptiveWake *wake = new FILE_LINE(0) cAdaptiveWake();
+		VM_ATOMIC_STORE_RELEASE(blocks_thread_wake, wake);
+	}
+}
+
+void PcapQueue_readFromInterfaceThread::pcap_dispatch_data::drainDpdkBlocks() {
+	bool had_copy_blocks = false;
+	for(unsigned int i = 0; i < COPY_BLOCKS_COUNT; i++) {
+		if(copy_block[i]) {
+			if(block == copy_block[i]) {
+				block = NULL;
+			}
+			delete copy_block[i];
+			copy_block[i] = NULL;
+			had_copy_blocks = true;
+		}
+		copy_block_full[i] = 0;
+	}
+	if(!had_copy_blocks && block) {
+		delete block;
+		block = NULL;
+	}
+	if(free_blocks_ring) {
+		free_blocks_ring->drainAndDelete();
+	}
+	if(full_blocks_ring) {
+		full_blocks_ring->drainAndDelete();
+	}
+}
+
+void PcapQueue_readFromInterfaceThread::pcap_dispatch_data::destroyDpdkRings() {
+	drainDpdkBlocks();
+	if(free_blocks_ring) {
+		delete free_blocks_ring;
+		free_blocks_ring = NULL;
+	}
+	if(full_blocks_ring) {
+		delete full_blocks_ring;
+		full_blocks_ring = NULL;
+	}
+	cAdaptiveWake *wake = __atomic_load_n(&blocks_thread_wake, __ATOMIC_ACQUIRE);
+	if(wake) {
+		VM_ATOMIC_STORE_RELEASE(blocks_thread_wake, (cAdaptiveWake*)NULL);
+		delete wake;
+	}
+}
+
+pcap_block_store *PcapQueue_readFromInterfaceThread::pcap_dispatch_data::popPreallocBlockSlow() {
+	notifyBlocksThread();
+	u_int64_t wait_start = 0;
+	if(sverb.dpdk) {
+		wait_start = getTimeMS_rdtsc();
+		cout << "wait for next free block" << flush;
+	}
+	pcap_block_store *blk = NULL;
+	unsigned int spins = 0;
+	while((blk = free_blocks_ring->pop()) == NULL) {
+		if((spins++ & 63u) == 0) {
+			notifyBlocksThread();
+		}
+		__ASM_PAUSE;
+	}
+	if(sverb.dpdk) {
+		u_int64_t wait_stop = getTimeMS_rdtsc();
+		if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
+		cout << endl;
+	}
+	notifyBlocksThread();
+	return(blk);
+}
+
+void PcapQueue_readFromInterfaceThread::pcap_dispatch_data::pushDeferFullBlockSlow(pcap_block_store *blk) {
+	notifyBlocksThread();
+	u_int64_t wait_start = 0;
+	if(sverb.dpdk) {
+		wait_start = getTimeMS_rdtsc();
+		cout << "wait for free last block" << flush;
+	}
+	unsigned int spins = 0;
+	while(!full_blocks_ring->push(blk)) {
+		if((spins++ & 63u) == 0) {
+			notifyBlocksThread();
+		}
+		__ASM_PAUSE;
+	}
+	if(sverb.dpdk) {
+		u_int64_t wait_stop = getTimeMS_rdtsc();
+		if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
+		cout << endl;
+	}
+	notifyBlocksThread();
+}
+
 u_char* PcapQueue_readFromInterfaceThread::dpdk_packet_allocation(pcap_dispatch_data *dd, u_int32_t caplen, bool force, bool pb_init) {
 	while(force ||
 	      !dd->block ||
@@ -5425,10 +5636,11 @@ u_char* PcapQueue_readFromInterfaceThread::dpdk_packet_allocation(pcap_dispatch_
 				}
 			} else {
 				#if DPDK_DEBUG
+				unsigned int _dbg_idx = dd->copy_block_write_index;
 				cout << " * dpdk_packet_allocation -> push "
-				     << " size: " << dd->copy_block[dd->copy_block_active_index]->size
-				     << " count: " << dd->copy_block[dd->copy_block_active_index]->count
-				     << " set_active: " << (dd->block == dd->copy_block[dd->copy_block_active_index] ? "OK" : "FAILED")
+				     << " size: " << dd->copy_block[_dbg_idx]->size
+				     << " count: " << dd->copy_block[_dbg_idx]->count
+				     << " set_active: " << (dd->block == dd->copy_block[_dbg_idx] ? "OK" : "FAILED")
 				     << " check: " << (dpdk_check_block(dd, 0, 0, true) ? "OK" : "FAILED")
 				     << endl;
 				unsigned _clc = 0;
@@ -5443,68 +5655,18 @@ u_char* PcapQueue_readFromInterfaceThread::dpdk_packet_allocation(pcap_dispatch_
 					cout << endl;
 				}
 				#endif
-				dd->copy_block_full[dd->copy_block_active_index] = 1;
-				int copy_block_no_active_index = (dd->copy_block_active_index + 1) % 2;
-				if(dd->copy_block_full[copy_block_no_active_index]) {
-					u_int64_t wait_start = 0;
-					if(sverb.dpdk) {
-						wait_start = getTimeMS_rdtsc();
-						cout << "wait for send no-active block - tid: "
-						     << get_unix_tid() << ", " << __FILE__ << ":" << __LINE__ << flush;
-					}
-					while(dd->copy_block_full[copy_block_no_active_index]) {
-						__ASM_PAUSE;
-					}
-					if(sverb.dpdk) {
-						u_int64_t wait_stop = getTimeMS_rdtsc();
-						if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-						cout << endl;
-					}
-				}
-				dd->block = dd->copy_block[copy_block_no_active_index];
-				dd->copy_block_active_index = copy_block_no_active_index;
+				dd->pushCopyBlock(__FILE__, __LINE__);
 			}
 		} else {
 			if(dd->block) {
 				if(opt_dpdk_defer_send_packetbuffer) {
-					if(dd->last_full_block) {
-						u_int64_t wait_start = 0;
-						if(sverb.dpdk) {
-							wait_start = getTimeMS_rdtsc();
-							cout << "wait for free last block" << flush;
-						}
-						while(dd->last_full_block) {
-							__ASM_PAUSE;
-						}
-						if(sverb.dpdk) {
-							u_int64_t wait_stop = getTimeMS_rdtsc();
-							if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-							cout << endl;
-						}
-					}
-					dd->last_full_block = dd->block;
+					dd->pushDeferFullBlock(dd->block);
 				} else {
 					this->push_block(dd->block);
 				}
 			}
 			if(opt_dpdk_prealloc_packetbuffer) {
-				if(!dd->next_free_block) {
-					u_int64_t wait_start = 0;
-					if(sverb.dpdk) {
-						wait_start = getTimeMS_rdtsc();
-						cout << "wait for next free block" << flush;
-					}
-					while(!dd->next_free_block) {
-						__ASM_PAUSE;
-					}
-					if(sverb.dpdk) {
-						u_int64_t wait_stop = getTimeMS_rdtsc();
-						if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-						cout << endl;
-					}
-				}
-				dd->block = (pcap_block_store*)dd->next_free_block;
-				dd->next_free_block = NULL;
+				dd->block = dd->popPreallocBlock();
 			} else {
 				dd->block = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2);
 				if(pb_init) {
@@ -5522,9 +5684,11 @@ u_char* PcapQueue_readFromInterfaceThread::dpdk_packet_allocation(pcap_dispatch_
 
 bool PcapQueue_readFromInterfaceThread::_packet_completion(pcap_pkthdr *pcap_header, u_char *packet, pcap_pkthdr_plus2 *pcap_header_plus2,
 							   sCheckProtocolData *checkProtocolData) {
+	extern bool opt_is_client_packetbuffer_sender;
 	if(opt_pcap_queue_use_blocks_read_check || filter_ip) {
 		if(!check_protocol(pcap_header, packet, checkProtocolData) ||
-		   !check_filter_ip(pcap_header, packet, checkProtocolData)) {
+		   ((filter_ip || opt_is_client_packetbuffer_sender) &&
+		    !check_filter_ip(pcap_header, packet, checkProtocolData))) {
 			return(false);
 		}
 	}
@@ -5543,6 +5707,175 @@ bool PcapQueue_readFromInterfaceThread::_packet_completion(pcap_pkthdr *pcap_hea
 	pcap_header_plus2->convertFromStdHeader((pcap_pkthdr*)pcap_header);
 	pcap_header_plus2->dlink = DLT_EN10MB;
 	return(true);
+}
+
+void PcapQueue_readFromInterfaceThread::sDpdkFastIpv4Config::init(int dlink, bool has_filter_ip) {
+	extern bool opt_is_client_packetbuffer_sender;
+	extern unsigned opt_udp_port_l2tp;
+	extern unsigned opt_udp_port_tzsp;
+	extern unsigned opt_udp_port_vxlan;
+	extern unsigned opt_udp_port_hperm;
+	extern bool opt_audiocodes;
+	extern unsigned opt_udp_port_audiocodes;
+	extern unsigned opt_tcp_port_audiocodes;
+	#if EXPERIMENTAL_SEPARATE_PROCESSSING && EXPERIMENTAL_SEPARATE_PROCESSSING_NEXT_01
+	const bool do_separate = (separate_processing() != 0);
+	#else
+	const bool do_separate = false;
+	#endif
+	can_fast_ipv4 = opt_pcap_queue_use_blocks_read_check &&
+			(dlink == DLT_EN10MB) &&
+			!has_filter_ip &&
+			!do_separate &&
+			!opt_is_client_packetbuffer_sender;
+	udp_port_l2tp_be = opt_udp_port_l2tp ? htons((u_int16_t)opt_udp_port_l2tp) : 0;
+	udp_port_tzsp_be = opt_udp_port_tzsp ? htons((u_int16_t)opt_udp_port_tzsp) : 0;
+	udp_port_vxlan_be = opt_udp_port_vxlan ? htons((u_int16_t)opt_udp_port_vxlan) : 0;
+	udp_port_hperm_be = opt_udp_port_hperm ? htons((u_int16_t)opt_udp_port_hperm) : 0;
+	udp_port_ac_be = (opt_audiocodes && opt_udp_port_audiocodes) ? htons((u_int16_t)opt_udp_port_audiocodes) : 0;
+	tcp_port_ac_be = (opt_audiocodes && opt_tcp_port_audiocodes) ? htons((u_int16_t)opt_tcp_port_audiocodes) : 0;
+}
+
+inline bool PcapQueue_readFromInterfaceThread::sDpdkFastIpv4Config::completeFastIpv4(
+		u_char *packet, u_int32_t pkt_len, u_int32_t caplen,
+		u_int32_t tv_sec, u_int32_t tv_usec,
+		pcap_pkthdr_plus2 *hdr, bool &bypass_ok) const {
+	if(if_likely(can_fast_ipv4 &&
+		     caplen >= sizeof(ether_header) + sizeof(iphdr2) &&
+		     ((ether_header*)packet)->ether_type == htons(ETHERTYPE_IP))) {
+		iphdr2 *ip = (iphdr2*)(packet + sizeof(ether_header));
+		if(if_likely(ip->version == 4 &&
+			     (u_int32_t)ip->get_tot_len() + sizeof(ether_header) <= pkt_len)) {
+			#if PCAP_QUEUE_PCAP_HEADER_FORCE_STD
+			hdr->header.ts.tv_sec = tv_sec;
+			hdr->header.ts.tv_usec = tv_usec;
+			hdr->header.caplen = caplen;
+			hdr->header.len = pkt_len;
+			#else
+			hdr->std = 0;
+			hdr->header_fix_size.ts_tv_sec = tv_sec;
+			hdr->header_fix_size.ts_tv_usec = tv_usec;
+			hdr->header_fix_size.caplen = caplen;
+			hdr->header_fix_size.len = pkt_len;
+			#endif
+			hdr->header_ip_encaps_offset = sizeof(ether_header);
+			hdr->header_ip_offset = sizeof(ether_header);
+			hdr->dlink = DLT_EN10MB;
+			hdr->pid.vlan = VLAN_NOSET;
+			hdr->pid.flags = 0;
+			hdr->detect_headers = 0x01;
+			hdr->eth_protocol = ETHERTYPE_IP;
+			hdr->dc.clear();
+			#if DEDUPLICATE_COLLISION_TEST
+			hdr->dc_ct_md5.clear();
+			#endif
+			hdr->ignore = 0;
+			if(if_likely(bypass_ok)) {
+				if(if_unlikely(ip->_frag_off & htons(IP_MF | IP_OFFMASK))) {
+					bypass_ok = false;
+				} else if(if_likely(ip->_protocol == IPPROTO_UDP)) {
+					if(if_likely(ip->_ihl == 5 && caplen >= sizeof(ether_header) + sizeof(iphdr2) + 4)) {
+						const udphdr2 *udp = (const udphdr2*)(packet + sizeof(ether_header) + sizeof(iphdr2));
+						u_int16_t sport_be = udp->_source;
+						u_int16_t dport_be = udp->_dest;
+						if(if_unlikely((dport_be != 0 &&
+								(dport_be == udp_port_vxlan_be ||
+								 dport_be == udp_port_hperm_be ||
+								 dport_be == udp_port_tzsp_be ||
+								 dport_be == udp_port_ac_be ||
+								 (dport_be == udp_port_l2tp_be && sport_be == udp_port_l2tp_be))) ||
+							       (sport_be != 0 &&
+								(sport_be == udp_port_tzsp_be ||
+								 sport_be == udp_port_ac_be)))) {
+							bypass_ok = false;
+						}
+					} else {
+						bypass_ok = false;
+					}
+				} else if(ip->_protocol == IPPROTO_TCP) {
+					if(if_unlikely(tcp_port_ac_be != 0)) {
+						if(ip->_ihl == 5 && caplen >= sizeof(ether_header) + sizeof(iphdr2) + 4) {
+							const tcphdr2 *tcp = (const tcphdr2*)(packet + sizeof(ether_header) + sizeof(iphdr2));
+							if(tcp->_source == tcp_port_ac_be || tcp->_dest == tcp_port_ac_be) {
+								bypass_ok = false;
+							}
+						} else {
+							bypass_ok = false;
+						}
+					}
+				} else {
+					bypass_ok = false;
+				}
+			}
+			return(true);
+		}
+	}
+	return(false);
+}
+
+bool PcapQueue_readFromInterfaceThread::isPcapProcessBypassEligible() const {
+	#if TRACE_INVITE_BYE || TRACE_MASTER_SECRET || DEBUG_PACKET_DELAY_TEST
+	return(false);
+	#else
+	extern bool opt_esp_decrypt;
+	extern bool opt_is_client_packetbuffer_sender;
+	return(opt_pcap_queue_use_blocks_read_check &&
+	       pcapLinklayerHeaderType == DLT_EN10MB &&
+	       opt_udpfrag &&
+	       !opt_esp_decrypt &&
+	       !opt_pcapdump &&
+	       opt_dup_check_type == _dedup_na &&
+	       !filter_ip &&
+	       !opt_is_client_packetbuffer_sender
+	       #if TRACE_CALL
+	       && !sverb.trace_call
+	       #endif
+	       );
+	#endif
+}
+
+void PcapQueue_readFromInterfaceThread::dpdk_packets_complete_range(
+		pcap_dispatch_data *dd, u_int32_t start, u_int32_t end,
+		const u_int32_t *pkts_len, u_int32_t snaplen,
+		void *const *headers, void *const *packets,
+		const sDpdkBurstTimestampRun *ts_runs, u_int16_t ts_runs_count,
+		sCheckProtocolData *checkProtocolData) {
+	sDpdkFastIpv4Config fast_ipv4;
+	fast_ipv4.init(pcapLinklayerHeaderType, filter_ip);
+	bool bypass_ok = fast_ipv4.can_fast_ipv4;
+
+	uint16_t ts_run_idx = 0;
+	while(ts_run_idx + 1 < ts_runs_count && ts_runs[ts_run_idx].end_idx <= start) {
+		++ts_run_idx;
+	}
+	for(u_int32_t i = start; i < end; i++) {
+		while(if_unlikely(i >= ts_runs[ts_run_idx].end_idx)) {
+			++ts_run_idx;
+		}
+		const sDpdkBurstTimestampRun &ts_run = ts_runs[ts_run_idx];
+		u_int32_t pkt_len = pkts_len[i];
+		u_int32_t caplen = pkt_len < snaplen ? pkt_len : snaplen;
+		u_char *packet = (u_char*)packets[i];
+		pcap_pkthdr_plus2 *hdr = (pcap_pkthdr_plus2*)headers[i];
+
+		if(if_likely(fast_ipv4.completeFastIpv4(packet, pkt_len, caplen, ts_run.tv_sec, ts_run.tv_usec, hdr, bypass_ok))) {
+			continue;
+		}
+		bypass_ok = false;
+		pcap_pkthdr std_hdr;
+		std_hdr.ts.tv_sec = ts_run.tv_sec;
+		std_hdr.ts.tv_usec = ts_run.tv_usec;
+		std_hdr.caplen = caplen;
+		std_hdr.len = pkt_len;
+		if(!_packet_completion(&std_hdr, packet, hdr, checkProtocolData)) {
+			hdr->clear_ext();
+			hdr->ignore = true;
+		}
+	}
+	if(if_unlikely(!bypass_ok && dd && dd->block &&
+		       __atomic_load_n(&dd->block->pcap_process_bypass, __ATOMIC_RELAXED))) {
+		__atomic_store_n(&dd->block->pcap_process_bypass, false, __ATOMIC_RELAXED);
+	}
 }
 
 void PcapQueue_readFromInterfaceThread::dpdk_packet_process(pcap_dispatch_data *dd, u_int32_t caplen) {
@@ -5572,10 +5905,11 @@ void PcapQueue_readFromInterfaceThread::dpdk_packet_process(pcap_dispatch_data *
 				}
 			} else {
 				#if DPDK_DEBUG
+				unsigned int _dbg_idx = dd->copy_block_write_index;
 				cout << " * dpdk_packet_process -> push "
-				     << " size: " << dd->copy_block[dd->copy_block_active_index]->size
-				     << " count: " << dd->copy_block[dd->copy_block_active_index]->count
-				     << " set_active: " << (dd->block == dd->copy_block[dd->copy_block_active_index] ? "OK" : "FAILED")
+				     << " size: " << dd->copy_block[_dbg_idx]->size
+				     << " count: " << dd->copy_block[_dbg_idx]->count
+				     << " set_active: " << (dd->block == dd->copy_block[_dbg_idx] ? "OK" : "FAILED")
 				     << " check: " << (dpdk_check_block(dd, 0, 0, true) ? "OK" : "FAILED")
 				     << endl;
 				unsigned _clc = 0;
@@ -5590,69 +5924,19 @@ void PcapQueue_readFromInterfaceThread::dpdk_packet_process(pcap_dispatch_data *
 					cout << endl;
 				}
 				#endif
-				dd->copy_block_full[dd->copy_block_active_index] = 1;
-				int copy_block_no_active_index = (dd->copy_block_active_index + 1) % 2;
-				if(dd->copy_block_full[copy_block_no_active_index]) {
-					u_int64_t wait_start = 0;
-					if(sverb.dpdk) {
-						wait_start = getTimeMS_rdtsc();
-						cout << "wait for send no-active block - tid: "
-						     << get_unix_tid() << ", " << __FILE__ << ":" << __LINE__ << flush;
-					}
-					while(dd->copy_block_full[copy_block_no_active_index]) {
-						__ASM_PAUSE;
-					}
-					if(sverb.dpdk) {
-						u_int64_t wait_stop = getTimeMS_rdtsc();
-						if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-						cout << endl;
-					}
-				}
-				dd->block = dd->copy_block[copy_block_no_active_index];
-				dd->copy_block_active_index = copy_block_no_active_index;
+				dd->pushCopyBlock(__FILE__, __LINE__);
 			}
 		} else {
 			if(dd->block) {
 				if(opt_dpdk_defer_send_packetbuffer) {
-					if(dd->last_full_block) {
-						u_int64_t wait_start = 0;
-						if(sverb.dpdk) {
-							wait_start = getTimeMS_rdtsc();
-							cout << "wait for free last block" << flush;
-						}
-						while(dd->last_full_block) {
-							__ASM_PAUSE;
-						}
-						if(sverb.dpdk) {
-							u_int64_t wait_stop = getTimeMS_rdtsc();
-							if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-							cout << endl;
-						}
-					}
-					dd->last_full_block = dd->block;
+					dd->pushDeferFullBlock(dd->block);
 				} else {
 					// delete dd->block;
 					this->push_block(dd->block);
 				}
 			}
 			if(opt_dpdk_prealloc_packetbuffer) {
-				if(!dd->next_free_block) {
-					u_int64_t wait_start = 0;
-					if(sverb.dpdk) {
-						wait_start = getTimeMS_rdtsc();
-						cout << "wait for next free block" << flush;
-					}
-					while(!dd->next_free_block) {
-						__ASM_PAUSE;
-					}
-					if(sverb.dpdk) {
-						u_int64_t wait_stop = getTimeMS_rdtsc();
-						if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-						cout << endl;
-					}
-				}
-				dd->block = (pcap_block_store*)dd->next_free_block;
-				dd->next_free_block = NULL;
+				dd->block = dd->popPreallocBlock();
 			} else {
 				dd->block = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2);
 			}
@@ -5663,7 +5947,7 @@ void PcapQueue_readFromInterfaceThread::dpdk_packet_process(pcap_dispatch_data *
 
 void PcapQueue_readFromInterfaceThread::dpdk_packets_get_pointers(pcap_dispatch_data *dd, u_int32_t start, u_int32_t max, u_int32_t *pkts_len, u_int32_t snaplen,
 								  void **headers, void **packets, u_int32_t *count, bool *filled) {
-	if(!dd->block) {
+	if(if_unlikely(!dd->block)) {
 		u_int64_t wait_start = 0;
 		if(sverb.dpdk) {
 			wait_start = getTimeMS_rdtsc();
@@ -5678,46 +5962,200 @@ void PcapQueue_readFromInterfaceThread::dpdk_packets_get_pointers(pcap_dispatch_
 			cout << endl;
 		}
 	}
-	*count = 0;
+	pcap_block_store *blk = dd->block;
+	if(if_unlikely(!blk->block || !blk->offsets_size)) {
+		pcap_pkthdr_plus2 *tmp_h;
+		u_char *tmp_p;
+		blk->get_add_hp_pointers(&tmp_h, &tmp_p, 0);
+	}
+	if(if_unlikely(blk->count == 0)) {
+		blk->pcap_process_bypass = isPcapProcessBypassEligible();
+	}
+	#if not DPDK_DEBUG_DISABLE_FORCE_FLUSH
+	if(if_unlikely(blk->count && force_push)) {
+		*count = 0;
+		*filled = true;
+		force_push = false;
+		return;
+	}
+	#endif
+	const u_int32_t size_header_a = PACKETBUFFER_ALIGN_PCAP_PKTHDR_PLUS2_SIZE;
+	const size_t max_block_size = opt_pcap_queue_block_max_size;
+	u_char *base = blk->block;
+	uint32_t *offsets = blk->offsets;
+	size_t offsets_size = blk->offsets_size;
+	size_t cur_size = blk->size;
+	size_t cur_count = blk->count;
+	size_t batch_bytes = 0;
+	u_int32_t assigned = 0;
 	for(unsigned i = start; i < max; i++) {
-		#if not DPDK_DEBUG_DISABLE_FORCE_FLUSH
-		if(dd->block->count && force_push) {
+		u_int32_t pkt_len = pkts_len[i];
+		u_int32_t caplen = pkt_len < snaplen ? pkt_len : snaplen;
+		u_int32_t entry_size = size_header_a + PACKETBUFFER_ALIGN_PCAP_SIZE(caplen);
+		if(if_unlikely(cur_size + entry_size > max_block_size)) {
+			blk->full = true;
 			*filled = true;
+			force_push = false;
 			break;
 		}
-		#endif
-		u_int32_t caplen = MIN(pkts_len[i], snaplen);
-		if(dd->block->get_add_hp_pointers((pcap_pkthdr_plus2**)&headers[i], (u_char**)&packets[i], caplen)) {
-			dd->block->inc_h(caplen);
-			++*count;
+		if(if_unlikely(cur_count == offsets_size)) {
+			blk->size = cur_size;
+			blk->size_packets += batch_bytes;
+			blk->count = cur_count;
+			headers[i] = (void*)(base + cur_size);
+			packets[i] = (void*)(base + cur_size + size_header_a);
+			blk->inc_h(caplen);
+			sumPacketsSize[0] += batch_bytes + caplen;
+			batch_bytes = 0;
+			offsets = blk->offsets;
+			offsets_size = blk->offsets_size;
+			cur_size = blk->size;
+			cur_count = blk->count;
+			++assigned;
+			continue;
+		}
+		offsets[cur_count] = (uint32_t)cur_size;
+		headers[i] = (void*)(base + cur_size);
+		packets[i] = (void*)(base + cur_size + size_header_a);
+		cur_size += entry_size;
+		batch_bytes += caplen;
+		++cur_count;
+		++assigned;
+	}
+	blk->size = cur_size;
+	blk->size_packets += batch_bytes;
+	blk->count = cur_count;
+	sumPacketsSize[0] += batch_bytes;
+	*count = assigned;
+}
+
+pcap_block_store *PcapQueue_readFromInterfaceThread::acquireDpdkMbufBlock(pcap_dispatch_data *dd) {
+	pcap_block_store *blk = NULL;
+	if(opt_dpdk_prealloc_packetbuffer) {
+		blk = dd->popPreallocBlock();
+	}
+	if(!blk) {
+		blk = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, true);
+		blk->init(true);
+	} else if(if_unlikely(!blk->dpdk_data || !blk->dpdk_data_size)) {
+		blk->init(true);
+	}
+	return(blk);
+}
+
+void PcapQueue_readFromInterfaceThread::dpdk_packets_process__mbufs_in_packetbuffer(
+		pcap_dispatch_data *dd, void *const *mbufs,
+		u_char *const *packets, const u_int32_t *pkts_len,
+		u_int32_t count, u_int32_t snaplen,
+		const sDpdkBurstTimestampRun *ts_runs, u_int16_t ts_runs_count,
+		sCheckProtocolData *checkProtocolData) {
+	if(if_unlikely(count == 0)) {
+		return;
+	}
+	#if not DPDK_DEBUG_DISABLE_FORCE_FLUSH
+	if(if_unlikely(dd->block && dd->block->count && force_push)) {
+		if(opt_dpdk_defer_send_packetbuffer) {
+			dd->pushDeferFullBlock(dd->block);
 		} else {
-			*filled = true;
-			break;
+			this->push_block(dd->block);
+		}
+		dd->block = NULL;
+		force_push = false;
+	}
+	#endif
+	pcap_block_store *blk = dd->block;
+	if(if_unlikely(!blk)) {
+		blk = acquireDpdkMbufBlock(dd);
+		dd->block = blk;
+	}
+	if(if_unlikely(blk->count == 0)) {
+		blk->pcap_process_bypass = isPcapProcessBypassEligible();
+		blk->dpdk_mbufs_freed = false;
+	}
+	sDpdkFastIpv4Config fast_ipv4;
+	fast_ipv4.init(pcapLinklayerHeaderType, filter_ip);
+	bool bypass_ok = blk->pcap_process_bypass && fast_ipv4.can_fast_ipv4;
+
+	size_t cur_count = blk->count;
+	size_t dpdk_data_size = blk->dpdk_data_size;
+	pcap_block_store::s_dpdk_data *dpdk_data = blk->dpdk_data;
+	size_t batch_bytes = 0;
+	u_int16_t ts_run_idx = 0;
+	for(u_int32_t i = 0; i < count; i++) {
+		if(i + 4 < count) {
+			__builtin_prefetch(packets[i + 4], 0, 1);
+		}
+		if(cur_count + 2 < dpdk_data_size) {
+			__builtin_prefetch(&dpdk_data[cur_count + 2], 1, 1);
+		}
+		while(if_unlikely(ts_run_idx + 1 < ts_runs_count && i >= ts_runs[ts_run_idx].end_idx)) {
+			++ts_run_idx;
+		}
+		const sDpdkBurstTimestampRun &ts_run = ts_runs[ts_run_idx];
+		u_int32_t pkt_len = pkts_len[i];
+		u_int32_t caplen = pkt_len < snaplen ? pkt_len : snaplen;
+		u_char *packet = packets[i];
+		pcap_block_store::s_dpdk_data &slot = dpdk_data[cur_count];
+		slot.packet = packet;
+		slot.mbuf = mbufs[i];
+		if(if_unlikely(!fast_ipv4.completeFastIpv4(packet, pkt_len, caplen, ts_run.tv_sec, ts_run.tv_usec, &slot.header, bypass_ok))) {
+			bypass_ok = false;
+			pcap_pkthdr std_hdr;
+			std_hdr.ts.tv_sec = ts_run.tv_sec;
+			std_hdr.ts.tv_usec = ts_run.tv_usec;
+			std_hdr.caplen = caplen;
+			std_hdr.len = pkt_len;
+			if(!_packet_completion(&std_hdr, packet, &slot.header, checkProtocolData)) {
+				slot.header.clear_ext();
+				slot.header.ignore = true;
+			}
+		}
+		batch_bytes += caplen;
+		++cur_count;
+		if(if_unlikely(cur_count == dpdk_data_size)) {
+			blk->count = cur_count;
+			blk->size += batch_bytes;
+			blk->size_packets += batch_bytes;
+			blk->full = true;
+			blk->pcap_process_bypass = bypass_ok;
+			sumPacketsSize[0] += batch_bytes;
+			batch_bytes = 0;
+			if(opt_dpdk_defer_send_packetbuffer) {
+				dd->pushDeferFullBlock(blk);
+			} else {
+				this->push_block(blk);
+			}
+			dd->block = NULL;
+			force_push = false;
+			if(i + 1 < count) {
+				blk = acquireDpdkMbufBlock(dd);
+				dd->block = blk;
+				blk->pcap_process_bypass = isPcapProcessBypassEligible();
+				blk->dpdk_mbufs_freed = false;
+				cur_count = 0;
+				dpdk_data_size = blk->dpdk_data_size;
+				dpdk_data = blk->dpdk_data;
+				bypass_ok = blk->pcap_process_bypass && fast_ipv4.can_fast_ipv4;
+			} else {
+				blk = NULL;
+			}
 		}
 	}
-	force_push = false;
+	if(blk != NULL) {
+		blk->count = cur_count;
+		blk->size += batch_bytes;
+		blk->size_packets += batch_bytes;
+		sumPacketsSize[0] += batch_bytes;
+		if(if_unlikely(!bypass_ok && blk->pcap_process_bypass)) {
+			blk->pcap_process_bypass = false;
+		}
+	}
 }
 
 void PcapQueue_readFromInterfaceThread::dpdk_packet_process__mbufs_in_packetbuffer(pcap_dispatch_data *dd, pcap_pkthdr *pcap_header, void *mbuf) {
 	if(!dd->block) {
 		if(opt_dpdk_prealloc_packetbuffer) {
-			if(!dd->next_free_block) {
-				u_int64_t wait_start = 0;
-				if(sverb.dpdk) {
-					wait_start = getTimeMS_rdtsc();
-					cout << "wait for next free block" << flush;
-				}
-				while(!dd->next_free_block) {
-					__ASM_PAUSE;
-				}
-				if(sverb.dpdk) {
-					u_int64_t wait_stop = getTimeMS_rdtsc();
-					if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-					cout << endl;
-				}
-			}
-			dd->block = (pcap_block_store*)dd->next_free_block;
-			dd->next_free_block = NULL;
+			dd->block = dd->popPreallocBlock();
 		} else {
 			dd->block = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, true);
 		}
@@ -5734,22 +6172,7 @@ void PcapQueue_readFromInterfaceThread::dpdk_packet_process__mbufs_in_packetbuff
 	dd->block->add_dpdk(dd->pcap_header_plus2, mbuf);
 	if(dd->block->is_dpkd_data_full()) {
 		if(opt_dpdk_defer_send_packetbuffer) {
-			if(dd->last_full_block) {
-				u_int64_t wait_start = 0;
-				if(sverb.dpdk) {
-					wait_start = getTimeMS_rdtsc();
-					cout << "wait for free last block" << flush;
-				}
-				while(dd->last_full_block) {
-					__ASM_PAUSE;
-				}
-				if(sverb.dpdk) {
-					u_int64_t wait_stop = getTimeMS_rdtsc();
-					if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-					cout << endl;
-				}
-			}
-			dd->last_full_block = dd->block;
+			dd->pushDeferFullBlock(dd->block);
 		} else {
 			this->push_block(dd->block);
 		}
@@ -5806,29 +6229,44 @@ bool PcapQueue_readFromInterfaceThread::dpdk_check_block(pcap_dispatch_data *dd,
 }
 
 bool PcapQueue_readFromInterfaceThread::dpdk_terminate_rte_threads() {
+	this->threadDoTerminate = true;
 	dpdk_terminating(dpdkHandle);
+	if(this->dpdkWorkerThread) {
+		this->dpdkWorkerThread->terminate();
+	}
+	dispatch_data.notifyBlocksThread();
+	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
 	u_int64_t wait_start = getTimeMS_rdtsc();
-	while(dpdk_rte_threads_running(dpdkHandle)) {
+	while(dpdk_rte_threads_running(dpdkHandle) ||
+	      (this->dpdkWorkerThread && this->dpdkWorkerThread->threadInitOk && !this->dpdkWorkerThread->isTerminated())) {
 		if(getTimeMS_rdtsc() > wait_start + 2000) {
 			syslog(LOG_ERR, "packetbuffer terminating: DPDK rte threads not terminated (%s)", getInterfaceAlias().c_str());
 			return(false);
 		}
+		if(opt_pcap_queue_readfrominterface_qring_sem_sync &&
+		   !opt_dpdk_copy_packetbuffer && !opt_dpdk_defer_send_packetbuffer) {
+			int sval = 0;
+			if(sem_getvalue(&this->sem_qring_free_count, &sval) == 0 && sval <= 0) {
+				sem_post(&this->sem_qring_free_count);
+			}
+		}
 		if(opt_dpdk_copy_packetbuffer) {
-			for(int i = 0; i < 2; i++) {
-				if(dispatch_data.copy_block[i] && dispatch_data.copy_block_full[i]) {
+			for(unsigned int i = 0; i < pcap_dispatch_data::COPY_BLOCKS_COUNT; i++) {
+				if(dispatch_data.copy_block[i] && __atomic_load_n(&dispatch_data.copy_block_full[i], __ATOMIC_ACQUIRE)) {
 					dispatch_data.copy_block[i]->clear(false);
-					dispatch_data.copy_block_full[i] = 0;
+					VM_ATOMIC_STORE_RELEASE(dispatch_data.copy_block_full[i], 0);
 				}
 			}
 		} else {
-			if(opt_dpdk_prealloc_packetbuffer && !dispatch_data.next_free_block) {
+			if(opt_dpdk_prealloc_packetbuffer && dispatch_data.free_blocks_ring && dispatch_data.free_blocks_ring->isEmpty()) {
 				pcap_block_store *next_free_block = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
 				next_free_block->init(true);
-				dispatch_data.next_free_block = next_free_block;
+				if(!dispatch_data.free_blocks_ring->push(next_free_block)) {
+					delete next_free_block;
+				}
 			}
-			if(opt_dpdk_defer_send_packetbuffer && dispatch_data.last_full_block) {
-				delete dispatch_data.last_full_block;
-				dispatch_data.last_full_block = NULL;
+			if(opt_dpdk_defer_send_packetbuffer && dispatch_data.full_blocks_ring) {
+				dispatch_data.full_blocks_ring->drainAndDelete();
 			}
 		}
 		USLEEP(10);
@@ -5846,19 +6284,30 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 		if(dpdkHandle) {
 			if(dpdk_config(dpdkHandle)->type_read_thread != _dpdk_trt_std) {
 				if(opt_dpdk_copy_packetbuffer) {
-					for(int i = 0; i < 2; i++) {
-						dispatch_data.copy_block[i] = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
-						dispatch_data.copy_block_full[i] = false;
-						dispatch_data.copy_block[i]->init(true);
-						#if DPDK_DEBUG
-						dispatch_data.copy_block_block_orig[i] = dispatch_data.copy_block[i]->block;
-						#endif
+					for(unsigned int i = 0; i < pcap_dispatch_data::COPY_BLOCKS_COUNT; i++) {
+						if(!dispatch_data.copy_block[i]) {
+							dispatch_data.copy_block[i] = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
+							dispatch_data.copy_block_full[i] = 0;
+							dispatch_data.copy_block[i]->init(true);
+							#if DPDK_DEBUG
+							dispatch_data.copy_block_block_orig[i] = dispatch_data.copy_block[i]->block;
+							#endif
+						}
 					}
-				} else if(opt_dpdk_prealloc_packetbuffer) {
-					pcap_block_store *next_free_block = NULL;
-					next_free_block = (pcap_block_store*) new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
-					next_free_block->init(true);
-					dispatch_data.next_free_block = next_free_block;
+					if(!dispatch_data.block) {
+						dispatch_data.copy_block_write_index = 0;
+						dispatch_data.copy_block_read_index = 0;
+						dispatch_data.block = dispatch_data.copy_block[0];
+					}
+				} else if(opt_dpdk_prealloc_packetbuffer && dispatch_data.free_blocks_ring) {
+					while(dispatch_data.free_blocks_ring->size() < cDpdkBlockRing::TARGET_PREALLOC) {
+						pcap_block_store *next_free_block = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
+						next_free_block->init(true);
+						if(!dispatch_data.free_blocks_ring->push(next_free_block)) {
+							delete next_free_block;
+							break;
+						}
+					}
 				}
 			}
 			dpdk_set_initialized(dpdkHandle);
@@ -5873,20 +6322,17 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 						}
 					}
 				}
-				if(dpdk_terminate_rte_threads() && dispatch_data.block) {
-					delete dispatch_data.block;
+				if(dpdk_terminate_rte_threads()) {
+					dispatch_data.drainDpdkBlocks();
 				}
 			} else {
 				if(opt_dpdk_copy_packetbuffer) {
-					dispatch_data.copy_block_active_index = 0;
-					int copy_block_no_active_index;
-					dispatch_data.block = dispatch_data.copy_block[dispatch_data.copy_block_active_index];
 					while(!(is_terminating() || this->threadDoTerminate)) {
-						copy_block_no_active_index = (dispatch_data.copy_block_active_index + 1) % 2;
-						if(dispatch_data.copy_block_full[copy_block_no_active_index]) {
+						unsigned int read_idx = dispatch_data.copy_block_read_index;
+						if(__atomic_load_n(&dispatch_data.copy_block_full[read_idx], __ATOMIC_ACQUIRE)) {
 							if(sverb.sniffer_threads_ext > 1 && thread_data) {
-								thread_data->inc_packets_in(dispatch_data.copy_block[copy_block_no_active_index]->size_packets,
-											    dispatch_data.copy_block[copy_block_no_active_index]->count);
+								thread_data->inc_packets_in(dispatch_data.copy_block[read_idx]->size_packets,
+											    dispatch_data.copy_block[read_idx]->count);
 							}
 							#if DEBUG_threadFunction_blocks_LAG
 							u_int64_t x[10];
@@ -5916,7 +6362,7 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 							#if DEBUG_threadFunction_blocks_LAG
 							x[2] = getTimeUS();
 							#endif
-							block->copy(dispatch_data.copy_block[copy_block_no_active_index]);
+							block->copy(dispatch_data.copy_block[read_idx]);
 							if(sverb.sniffer_threads_ext > 1 && thread_data) {
 								thread_data->inc_packets_out(block->size_packets, block->count);
 							}
@@ -5927,8 +6373,9 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 							#if DEBUG_threadFunction_blocks_LAG
 							x[4] = getTimeUS();
 							#endif
-							dispatch_data.copy_block[copy_block_no_active_index]->clear(false);
-							dispatch_data.copy_block_full[copy_block_no_active_index] = 0;
+							dispatch_data.copy_block[read_idx]->clear(false);
+							VM_ATOMIC_STORE_RELEASE(dispatch_data.copy_block_full[read_idx], 0);
+							dispatch_data.copy_block_read_index = (read_idx + 1u) % pcap_dispatch_data::COPY_BLOCKS_COUNT;
 							#if DEBUG_threadFunction_blocks_LAG
 							if(x[4] - x[0] > 5000) {
 								 char b[10000];
@@ -5943,46 +6390,68 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 								 cout << b << endl;
 							}
 							#endif
+						} else if(dispatch_data.blocks_thread_wake) {
+							uint32_t tok = dispatch_data.blocks_thread_wake->prepare_sleep();
+							if(!__atomic_load_n(&dispatch_data.copy_block_full[read_idx], __ATOMIC_ACQUIRE) &&
+							   !(is_terminating() || this->threadDoTerminate)) {
+								dispatch_data.blocks_thread_wake->sleep_if_marked(tok, 10000U);
+							} else {
+								dispatch_data.blocks_thread_wake->cancel_sleep();
+							}
+						} else {
+							USLEEP(1);
 						}
-						USLEEP(1);
 					}
 					if(dpdk_terminate_rte_threads()) {
-						for(int i = 0; i < 2; i++) {
-							delete dispatch_data.copy_block[i];
-						}
+						dispatch_data.drainDpdkBlocks();
 					}
 				} else {
 					while(!(is_terminating() || this->threadDoTerminate)) {
-						if(opt_dpdk_prealloc_packetbuffer && !dispatch_data.next_free_block) {
-							pcap_block_store *next_free_block = NULL;
-							if(opt_dpdk_rotate_packetbuffer) {
-								next_free_block = parent->getInstancePcapFifo()->getBlockStoreFromPool();
-								if(next_free_block) {
-									next_free_block->clear(true);
+						bool did_work = false;
+						if(opt_dpdk_defer_send_packetbuffer && dispatch_data.full_blocks_ring) {
+							pcap_block_store *full_block;
+							while((full_block = dispatch_data.full_blocks_ring->pop()) != NULL) {
+								this->push_block(full_block);
+								did_work = true;
+							}
+						}
+						if(opt_dpdk_prealloc_packetbuffer && dispatch_data.free_blocks_ring) {
+							while(dispatch_data.free_blocks_ring->size() < cDpdkBlockRing::TARGET_PREALLOC) {
+								pcap_block_store *next_free_block = NULL;
+								if(opt_dpdk_rotate_packetbuffer) {
+									next_free_block = parent->getInstancePcapFifo()->getBlockStoreFromPool();
+									if(next_free_block) {
+										next_free_block->clear(false);
+									}
 								}
+								if(!next_free_block) {
+									next_free_block = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
+									next_free_block->init(true);
+								}
+								if(!dispatch_data.free_blocks_ring->push(next_free_block)) {
+									delete next_free_block;
+									break;
+								}
+								did_work = true;
 							}
-							if(!next_free_block) {
-								next_free_block = (pcap_block_store*) new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2, opt_dpdk_mbufs_in_packetbuffer);
-								next_free_block->init(true);
+						}
+						if(!did_work) {
+							if(dispatch_data.blocks_thread_wake) {
+								uint32_t tok = dispatch_data.blocks_thread_wake->prepare_sleep();
+								bool need_work = (opt_dpdk_defer_send_packetbuffer && dispatch_data.full_blocks_ring && !dispatch_data.full_blocks_ring->isEmpty()) ||
+										 (opt_dpdk_prealloc_packetbuffer && dispatch_data.free_blocks_ring && dispatch_data.free_blocks_ring->size() < cDpdkBlockRing::TARGET_PREALLOC);
+								if(!need_work && !(is_terminating() || this->threadDoTerminate)) {
+									dispatch_data.blocks_thread_wake->sleep_if_marked(tok, 10000U);
+								} else {
+									dispatch_data.blocks_thread_wake->cancel_sleep();
+								}
+							} else {
+								USLEEP(50);
 							}
-							dispatch_data.next_free_block = next_free_block;
 						}
-						if(opt_dpdk_defer_send_packetbuffer && dispatch_data.last_full_block) {
-							this->push_block((pcap_block_store*)dispatch_data.last_full_block);
-							dispatch_data.last_full_block = NULL;
-						}
-						USLEEP(opt_dpdk_prealloc_packetbuffer || opt_dpdk_defer_send_packetbuffer ? 1 : 50);
 					}
 					if(dpdk_terminate_rte_threads()) {
-						if(dispatch_data.block) {
-							delete dispatch_data.block;
-						}
-						if(dispatch_data.next_free_block) {
-							delete dispatch_data.next_free_block;
-						}
-						if(dispatch_data.last_full_block) {
-							delete dispatch_data.last_full_block;
-						}
+						dispatch_data.drainDpdkBlocks();
 					}
 				}
 			}
@@ -6000,6 +6469,7 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 			}
 			if(dispatch_data.block) {
 				delete dispatch_data.block;
+				dispatch_data.block = NULL;
 			}
 			this->threadTerminated = true;
 			return;
@@ -6018,6 +6488,7 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 		}
 		if(dispatch_data.block) {
 			delete dispatch_data.block;
+			dispatch_data.block = NULL;
 		}
 		this->threadTerminated = true;
 		return;
@@ -6327,6 +6798,21 @@ void PcapQueue_readFromInterfaceThread::processBlock(pcap_block_store *block) {
 	default:
 		break;
 	}
+	#if !TRACE_INVITE_BYE && !TRACE_MASTER_SECRET && !DEBUG_PACKET_DELAY_TEST
+	extern bool opt_esp_decrypt;
+	if(if_likely(this->typeThread == pcap_process &&
+		     block->pcap_process_bypass &&
+		     !(ppf & (ppf_returnZeroInCheckData | ppf_dump)) &&
+		     !opt_esp_decrypt
+		     #if TRACE_CALL
+		     && !sverb.trace_call
+		     #endif
+		     )) {
+		return;
+	}
+	#endif
+	string interfaceAlias = this->getInterfaceAlias();
+	const char *interfaceAliasCStr = interfaceAlias.c_str();
 	for(unsigned i = 0; i < block->count; i++) {
 		if(block->is_ignore(i)) {
 			continue;
@@ -6367,19 +6853,19 @@ void PcapQueue_readFromInterfaceThread::processBlock(pcap_block_store *block) {
 		switch(this->typeThread) {
 		case md1:
 			if(!(counter % 2)) {
-				this->pcapProcess(NULL, 0, block, i, ppf, _pcapDumpHandle);
+				this->pcapProcess(NULL, 0, block, i, ppf, _pcapDumpHandle, interfaceAliasCStr);
 			}
 			break;
 		case md2:
 			if(((pcap_pkthdr_plus2*)block->get_header(i))->dc.is_empty()) {
-				this->pcapProcess(NULL, 0, block, i, ppf, _pcapDumpHandle);
+				this->pcapProcess(NULL, 0, block, i, ppf, _pcapDumpHandle, interfaceAliasCStr);
 			}
 			break;
 		case dedup:
-			this->pcapProcess(NULL, 0, block, i, ppf, _pcapDumpHandle);
+			this->pcapProcess(NULL, 0, block, i, ppf, _pcapDumpHandle, interfaceAliasCStr);
 			break;
 		case pcap_process:
-			this->pcapProcess(NULL, 0, block, i, ppf, _pcapDumpHandle);
+			this->pcapProcess(NULL, 0, block, i, ppf, _pcapDumpHandle, interfaceAliasCStr);
 			break;
 		default:
 			break;
@@ -6442,6 +6928,7 @@ void PcapQueue_readFromInterfaceThread::terminate() {
 		this->serviceThread->terminate();
 	}
 	this->threadDoTerminate = true;
+	dispatch_data.notifyBlocksThread();
 	this->pcapBreakloopIface();
 }
 
@@ -7785,8 +8272,9 @@ pcap_block_store *PcapQueue_readFromFifo::getBlockStoreFromPool() {
 	pcap_block_store *block = NULL;
 	lock_blockStorePool();
 	if(blockStorePool.size()) {
-		block = blockStorePool.front();
-		blockStorePool.pop_front();
+		// LIFO reuse hands out the most recently freed (cache-warmest) block.
+		block = blockStorePool.back();
+		blockStorePool.pop_back();
 		buffersControl.sub__pb_pool_size(block->getUseAllSize());
 	}
 	unlock_blockStorePool();
@@ -8778,12 +9266,17 @@ void *PcapQueue_readFromFifo::destroyBlocksThreadFunction(void */*arg*/, unsigne
 			buffersControl.sub__pb_trash_size(block->getUseAllSize());
 			if(opt_use_dpdk && opt_dpdk_rotate_packetbuffer &&
 			   (opt_dpdk_copy_packetbuffer || opt_dpdk_prealloc_packetbuffer) &&
-			   block->block_alloc_size == opt_pcap_queue_block_max_size &&
+			   block->hm == pcap_block_store::plus2 &&
+			   block->dpdk == (bool)opt_dpdk_mbufs_in_packetbuffer &&
+			   (block->dpdk ? (block->dpdk_data != NULL) : (block->block_alloc_size == opt_pcap_queue_block_max_size)) &&
 			   buffersControl.check__pb__add_pool(block->getUseAllSize())) {
-				 buffersControl.add__pb_pool_size(block->getUseAllSize());
-				 lock_blockStorePool();
-				 blockStorePool.push_back(block);
-				 unlock_blockStorePool();
+				if(block->dpdk) {
+					block->free_dpdk_mbufs();
+				}
+				buffersControl.add__pb_pool_size(block->getUseAllSize());
+				lock_blockStorePool();
+				blockStorePool.push_back(block);
+				unlock_blockStorePool();
 			} else {
 				delete block;
 			}
@@ -9911,10 +10404,16 @@ void PcapQueue_readFromFifo::cleanupBlockStoreTrash(bool all) {
 		}
 		if(del) {
 			buffersControl.sub__pb_trash_size(block->getUseAllSize());
-			if(opt_use_dpdk && opt_dpdk_rotate_packetbuffer &&
+			if(!all && block->enableDestroy() &&
+			   opt_use_dpdk && opt_dpdk_rotate_packetbuffer &&
 			   (opt_dpdk_copy_packetbuffer || opt_dpdk_prealloc_packetbuffer) &&
-			   block->block_alloc_size == opt_pcap_queue_block_max_size &&
+			   block->hm == pcap_block_store::plus2 &&
+			   block->dpdk == (bool)opt_dpdk_mbufs_in_packetbuffer &&
+			   (block->dpdk ? (block->dpdk_data != NULL) : (block->block_alloc_size == opt_pcap_queue_block_max_size)) &&
 			   buffersControl.check__pb__add_pool(block->getUseAllSize())) {
+				if(block->dpdk) {
+					block->free_dpdk_mbufs();
+				}
 				buffersControl.add__pb_pool_size(block->getUseAllSize());
 				lock_blockStorePool();
 				blockStorePool.push_back(block);

@@ -827,7 +827,10 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 		}
 	}
 	
-	if(!((ppf & ppf_defragInPQout) && is_ip_frag == 1)) {
+	const bool need_l4_parse = (header_packet != NULL) ||
+				   (ppf & (ppf_calcMD5 | ppf_dedup | ppf_returnZeroInCheckData)) ||
+				   opt_esp_decrypt;
+	if(need_l4_parse && !((ppf & ppf_defragInPQout) && is_ip_frag == 1)) {
 		u_int32_t caplen;
 		if(header_packet) {
 			caplen = HPH(*header_packet)->caplen;

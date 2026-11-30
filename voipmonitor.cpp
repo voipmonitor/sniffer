@@ -1194,10 +1194,10 @@ int opt_dpdk_mempool_cache_size = 512;
 int opt_dpdk_zc = 0;
 int opt_dpdk_mbufs_in_packetbuffer = 0;
 int opt_dpdk_prealloc_packetbuffer = 1;
-int opt_dpdk_defer_send_packetbuffer = 0;
+int opt_dpdk_defer_send_packetbuffer = 1;
 int opt_dpdk_rotate_packetbuffer = 1;
 int opt_dpdk_rotate_packetbuffer_pool_max_perc = 25;
-int opt_dpdk_copy_packetbuffer = 1;
+int opt_dpdk_copy_packetbuffer = 0;
 int opt_dpdk_batch_read = 0;
 string opt_dpdk_cpu_cores;
 string opt_dpdk_cpu_cores_map;
@@ -4582,19 +4582,16 @@ int main(int argc, char *argv[]) {
 		atexit(exit_handler_fork_mode);
 	}
 	
-	if(!opt_cpu_cores.empty()) {
-		vector<int> cpu_cores;
-		get_list_cores(opt_cpu_cores, cpu_cores);
-		pthread_t main_thread = pthread_self();
-		pthread_set_affinity(main_thread, &cpu_cores, NULL);
-	}
-	
 	if(opt_use_dpdk) {
+		dpdk_check_params();
 		cGlobalDpdkTools::clearThreadsAffinity();
-		if(opt_dpdk_read_thread_lcore.empty() && opt_dpdk_worker_thread_lcore.empty() && opt_dpdk_worker2_thread_lcore.empty()) {
+		if(opt_dpdk_read_thread_lcore.empty() && opt_dpdk_worker_thread_lcore.empty() && opt_dpdk_worker2_thread_lcore.empty() &&
+		   opt_dpdk_cpu_cores.empty() && opt_dpdk_cpu_cores_map.empty()) {
 			cGlobalDpdkTools::setThreadsAffinity();
 		}
 	}
+	
+	pthread_set_default_thread_affinity(pthread_self());
 	
 	if(!opt_coredump_filter.empty()) {
 		SimpleBuffer content;
@@ -5217,10 +5214,6 @@ int main_init_read() {
 	
 	if(opt_use_dpdk) {
 		cGlobalDpdkTools::setHugePages();
-		cGlobalDpdkTools::clearThreadsAffinity();
-		if(opt_dpdk_read_thread_lcore.empty() && opt_dpdk_worker_thread_lcore.empty() && opt_dpdk_worker2_thread_lcore.empty()) {
-			cGlobalDpdkTools::setThreadsAffinity();
-		}
 		init_dpdk();
 	}
 
@@ -9829,6 +9822,14 @@ void set_context_config() {
 		}
 		if(opt_dpdk_mbufs_in_packetbuffer && opt_dpdk_copy_packetbuffer) {
 			opt_dpdk_copy_packetbuffer = 0;
+		}
+		if(opt_dpdk_read_thread != 2) {
+			// In std read thread mode (any value other than 2/_dpdk_trt_rte) there is no
+			// dedicated blocks-pump thread to refill free_blocks_ring, drain full_blocks_ring,
+			// or flush copy_block[].
+			opt_dpdk_copy_packetbuffer = 0;
+			opt_dpdk_prealloc_packetbuffer = 0;
+			opt_dpdk_defer_send_packetbuffer = 0;
 		}
 	}
 	

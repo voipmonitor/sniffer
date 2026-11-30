@@ -402,6 +402,7 @@ void vm_thread_destruct_item(cVmThreadDestructItem *item);
 
 bool pthread_set_affinity(pthread_t thread, string cores_set, string cores_unset);
 bool pthread_set_affinity(pthread_t thread, vector<int> *cores_set, vector<int> *cores_unset);
+bool pthread_set_default_thread_affinity(pthread_t thread);
 bool pthread_set_priority(pthread_t thread, int tid, int sched_type, int priority = -1);
 bool pthread_set_priority(int sched_type, int priority = -1);
 bool pthread_set_priority(const char *sched_type_priority);
@@ -440,6 +441,12 @@ public:
 	void clearUsed();
 	int getCountNode();
 private:
+	static bool loadFromSysfs(map<int, sCpuCoreInfo> *out);
+	static bool readSysfsInt(const char *path, int *value_out);
+	static bool parseMinCpuIdFromList(const char *list_str, int *min_cpu_out);
+	static volatile int cache_sync;
+	static bool cache_loaded;
+	static map<int, sCpuCoreInfo> cached_map;
 	map<int, sCpuCoreInfo> map_cpu_core_info;
 	map<int, bool> used;
 };

@@ -234,6 +234,7 @@ struct pcap_block_store_copydata {
 	size_t size_packets;
 	size_t count;
 	bool full;
+	bool pcap_process_bypass;
 	uint16_t dlink;
 	int16_t sensor_id;
 	vmIP sensor_ip;
@@ -305,6 +306,7 @@ struct pcap_block_store : public pcap_block_store_copydata {
 	pcap_block_store(header_mode hm = plus, bool dpdk = false) {
 		this->hm = hm;
 		this->dpdk = dpdk;
+		this->dpdk_mbufs_freed = true;
 		this->offsets = NULL;
 		this->dpdk_data_size = 0;
 		this->dpdk_data = NULL;
@@ -386,7 +388,7 @@ struct pcap_block_store : public pcap_block_store_copydata {
 	}
 	inline bool is_ignore(size_t indexItem) {
 		return(dpdk ?
-			this->dpdk_data[this->count - 1].header.ignore :
+			this->dpdk_data[indexItem].header.ignore :
 			hm == plus2 && ((pcap_pkthdr_plus2*)(this->block + this->offsets[indexItem]))->ignore);
 	}
 	void dpdk_free(size_t indexItem) {
@@ -395,6 +397,7 @@ struct pcap_block_store : public pcap_block_store_copydata {
 			this->dpdk_data[indexItem].mbuf = NULL;
 		}
 	}
+	void free_dpdk_mbufs();
 	void destroy(bool init = false);
 	void double_destroy_log();
 	void destroyRestoreBuffer();
@@ -457,7 +460,7 @@ struct pcap_block_store : public pcap_block_store_copydata {
 	bool check_headers(string **error) {
 		for(size_t i = 0; i < this->count; i++) {
 			pcap_pkthdr_plus *header = dpdk ? 
-						    &this->dpdk_data[this->count - 1].header :
+						    &this->dpdk_data[i].header :
 						    (pcap_pkthdr_plus*)(this->block + this->offsets[i]);
 			if(
 			   #if PCAP_QUEUE_PCAP_HEADER_FORCE_STD
@@ -583,6 +586,7 @@ struct pcap_block_store : public pcap_block_store_copydata {
 	u_char *block;
 	size_t block_alloc_size;
 	bool dpdk;
+	bool dpdk_mbufs_freed;
 	unsigned dpdk_data_size;
 	s_dpdk_data *dpdk_data;
 	u_char *restoreBuffer;

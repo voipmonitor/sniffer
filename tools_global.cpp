@@ -13,6 +13,7 @@
 #include <unicode/ustring.h>
 #include <execinfo.h>
 #include <dlfcn.h>
+#include <dirent.h>
 
 #include "tools_global.h"
 
@@ -56,24 +57,7 @@ void *vm_pthread_create_start_routine(void *arg) {
 		pthread_setname_np(thread, thread_name);
 	}
 	#endif
-	extern string opt_cpu_cores;
-	extern bool opt_use_dpdk;
-	if(!opt_cpu_cores.empty()) {
-		vector<int> cpu_cores;
-		get_list_cores(opt_cpu_cores, cpu_cores);
-		pthread_set_affinity(thread, &cpu_cores, NULL);
-	} else if(opt_use_dpdk) {
-		extern string get_dpdk_cpu_cores(bool without_main, bool detect_ht);
-		extern bool opt_thread_affinity_ht;
-		string dpdk_cpu_cores_str = get_dpdk_cpu_cores(true, opt_thread_affinity_ht);
-		if(!dpdk_cpu_cores_str.empty()) {
-			vector<int> cpu_cores;
-			get_list_cores("all", cpu_cores);
-			vector<int> dpdk_cpu_cores;
-			get_list_cores(dpdk_cpu_cores_str, dpdk_cpu_cores);
-			pthread_set_affinity(thread, &cpu_cores, &dpdk_cpu_cores);
-		}
-	}
+	pthread_set_default_thread_affinity(thread);
 	if(sverb.thread_create) {
 		syslog(LOG_NOTICE, "start thread '%s' %i", 
 		       thread_data.description.c_str(), tid);
@@ -161,7 +145,42 @@ bool pthread_set_affinity(pthread_t thread, vector<int> *cores_set, vector<int> 
 			CPU_SET(iter->first, &cpuset);
 		}
 	}
+	if(CPU_COUNT(&cpuset) == 0) {
+		return(false);
+	}
 	return(pthread_setaffinity_np(thread, sizeof(cpu_set_t), &cpuset) == 0);
+}
+
+bool pthread_set_default_thread_affinity(pthread_t thread) {
+	#ifdef CLOUD_ROUTER_CLIENT
+	extern string opt_cpu_cores;
+	extern bool opt_use_dpdk;
+	if(opt_cpu_cores.empty() && !opt_use_dpdk) {
+		return(true);
+	}
+	vector<int> cpu_cores;
+	get_list_cores(!opt_cpu_cores.empty() ? opt_cpu_cores : "all", cpu_cores);
+	if(cpu_cores.empty()) {
+		return(false);
+	}
+	if(opt_use_dpdk) {
+		extern string get_dpdk_cpu_cores(bool without_main, bool detect_ht);
+		extern bool opt_thread_affinity_ht;
+		string dpdk_cpu_cores_str = get_dpdk_cpu_cores(true, opt_thread_affinity_ht);
+		if(!dpdk_cpu_cores_str.empty()) {
+			vector<int> dpdk_cpu_cores;
+			get_list_cores(dpdk_cpu_cores_str, dpdk_cpu_cores);
+			if(!dpdk_cpu_cores.empty() &&
+			   pthread_set_affinity(thread, &cpu_cores, &dpdk_cpu_cores)) {
+				return(true);
+			}
+		}
+	}
+	if(!opt_cpu_cores.empty()) {
+		return(pthread_set_affinity(thread, &cpu_cores, NULL));
+	}
+	#endif
+	return(true);
 }
 
 bool pthread_set_priority(pthread_t thread, int tid, int sched_type, int priority) {
@@ -285,7 +304,13 @@ int get_sched_type_from_str(const char *sched_type) {
 }
 
 void get_list_cores(string input, vector<int> &list) {
-	int count_cores = sysconf(_SC_NPROCESSORS_ONLN);
+	int count_cores = sysconf(_SC_NPROCESSORS_CONF);
+	if(count_cores <= 0) {
+		count_cores = sysconf(_SC_NPROCESSORS_ONLN);
+	}
+	if(count_cores <= 0 || count_cores > CPU_SETSIZE) {
+		count_cores = CPU_SETSIZE;
+	}
 	if(input == "all") {
 		for(int i = 0; i < count_cores; i++) {
 			list.push_back(i);
@@ -295,7 +320,7 @@ void get_list_cores(string input, vector<int> &list) {
 	while(input.length() && (input[0] == '(' || input[0] == ' ')) {
 		input = input.substr(1);
 	}
-	while(input.length() && (input[input.length() - 1] == '(' || input[input.length() - 1] == ' ')) {
+	while(input.length() && (input[input.length() - 1] == ')' || input[input.length() - 1] == ' ')) {
 		input = input.substr(0, input.length() - 1);
 	}
 	map<int, bool> list_map;
@@ -337,60 +362,203 @@ void get_list_cores(string input, list<int> &list) {
 }
 
 
+volatile int cCpuCoreInfo::cache_sync = 0;
+bool cCpuCoreInfo::cache_loaded = false;
+map<int, cCpuCoreInfo::sCpuCoreInfo> cCpuCoreInfo::cached_map;
+
 cCpuCoreInfo::cCpuCoreInfo() {
 	load();
 }
 
-void cCpuCoreInfo::load() {
-	map_cpu_core_info.clear();
-	FILE *cmd_pipe;
-	cmd_pipe = popen("lscpu -p", "r"); // TODO: create an alternative using vm_pexec
-	if(cmd_pipe) {
-		vector<string> columns;
-		char bufRslt[512];
-		while(fgets(bufRslt, sizeof(bufRslt), cmd_pipe)) {
-			int length = strlen(bufRslt);
-			while(length > 0 && bufRslt[length - 1] == '\n') {
-				bufRslt[length - 1] = 0;
-				--length;
-			}
-			if(bufRslt[0] == '#') {
-				if(!strncasecmp(bufRslt, "# CPU", 5)) {
-					columns = split(bufRslt + 2, ',');
-				}
-			} else if(isdigit(bufRslt[0])) {
-				vector<string> row;
-				row = split(bufRslt, ',');
-				sCpuCoreInfo ci;
-				bool setCpu = false;
-				for(unsigned i = 0; i < min(columns.size(), row.size()); i++) {
-					int columnValue = atoi(row[i].c_str());
-					if(!strcasecmp(columns[i].c_str(), "cpu")) {
-						ci.CPU = columnValue;
-						setCpu = true;
-					} else if(!strcasecmp(columns[i].c_str(), "core")) {
-						ci.Core = columnValue;
-					} else if(!strcasecmp(columns[i].c_str(), "socket")) {
-						ci.Socket = columnValue;
-					} else if(!strcasecmp(columns[i].c_str(), "node")) {
-						ci.Node = columnValue;
-					} else if(!strcasecmp(columns[i].c_str(), "l1d")) {
-						ci.L1d = columnValue;
-					} else if(!strcasecmp(columns[i].c_str(), "l1i")) {
-						ci.L1i = columnValue;
-					} else if(!strcasecmp(columns[i].c_str(), "l2")) {
-						ci.L2 = columnValue;
-					} else if(!strcasecmp(columns[i].c_str(), "l3")) {
-						ci.L3 = columnValue;
-					}
-				}
-				if(setCpu) {
-					map_cpu_core_info[ci.CPU] = ci;
-				}
+bool cCpuCoreInfo::readSysfsInt(const char *path, int *value_out) {
+	FILE *f = fopen(path, "r");
+	if(!f) {
+		return(false);
+	}
+	int val = 0;
+	bool ok = (fscanf(f, "%d", &val) == 1);
+	fclose(f);
+	if(ok && value_out) {
+		*value_out = val;
+	}
+	return(ok);
+}
+
+bool cCpuCoreInfo::parseMinCpuIdFromList(const char *list_str, int *min_cpu_out) {
+	if(!list_str) {
+		return(false);
+	}
+	bool found = false;
+	int min_cpu = 0;
+	const char *p = list_str;
+	while(*p) {
+		while(*p && !isdigit((unsigned char)*p)) {
+			++p;
+		}
+		if(!*p) {
+			break;
+		}
+		char *end = NULL;
+		errno = 0;
+		long val = strtol(p, &end, 10);
+		if(end == p) {
+			break;
+		}
+		if(errno != ERANGE && val >= 0 && val <= INT_MAX) {
+			if(!found || (int)val < min_cpu) {
+				min_cpu = (int)val;
+				found = true;
 			}
 		}
-		pclose(cmd_pipe);
+		p = end;
 	}
+	if(found && min_cpu_out) {
+		*min_cpu_out = min_cpu;
+	}
+	return(found);
+}
+
+bool cCpuCoreInfo::loadFromSysfs(map<int, sCpuCoreInfo> *out) {
+	out->clear();
+	DIR *dir = opendir("/sys/devices/system/cpu");
+	if(!dir) {
+		return(false);
+	}
+	struct dirent *ent;
+	while((ent = readdir(dir)) != NULL) {
+		if(strncmp(ent->d_name, "cpu", 3) != 0 || !isdigit((unsigned char)ent->d_name[3])) {
+			continue;
+		}
+		bool all_digits = true;
+		for(const char *p = ent->d_name + 3; *p; ++p) {
+			if(!isdigit((unsigned char)*p)) {
+				all_digits = false;
+				break;
+			}
+		}
+		if(!all_digits) {
+			continue;
+		}
+		int cpu_id = atoi(ent->d_name + 3);
+		char path[128];
+		int online = 1;
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/online", cpu_id);
+		if(readSysfsInt(path, &online) && online == 0) {
+			continue;
+		}
+		sCpuCoreInfo ci;
+		ci.CPU = cpu_id;
+		int pkg_id = 0;
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu_id);
+		if(readSysfsInt(path, &pkg_id) && pkg_id >= 0) {
+			ci.Socket = pkg_id;
+		}
+		// Derive unique physical core ID from thread_siblings_list (lowest CPU ID in sibling group)
+		// so multi-die CPUs with overlapping core_id values remain distinct without running lscpu/fork().
+		bool core_set = false;
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu_id);
+		FILE *f_sib = fopen(path, "r");
+		if(f_sib) {
+			char sib_buf[256];
+			if(fgets(sib_buf, sizeof(sib_buf), f_sib)) {
+				int len = strlen(sib_buf);
+				while(len > 0 && (sib_buf[len - 1] == '\n' || sib_buf[len - 1] == '\r')) {
+					sib_buf[--len] = 0;
+				}
+				int min_sib_cpu = 0;
+				if(parseMinCpuIdFromList(sib_buf, &min_sib_cpu)) {
+					ci.Core = min_sib_cpu;
+					core_set = true;
+				}
+			}
+			fclose(f_sib);
+		}
+		if(!core_set) {
+			int core_id = cpu_id;
+			snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/core_id", cpu_id);
+			if(readSysfsInt(path, &core_id) && core_id >= 0) {
+				ci.Core = core_id;
+			} else {
+				ci.Core = cpu_id;
+			}
+		}
+		// Detect NUMA node via /sys/devices/system/cpu/cpuN/node<K> symlink.
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d", cpu_id);
+		DIR *cpu_dir = opendir(path);
+		if(cpu_dir) {
+			struct dirent *cent;
+			while((cent = readdir(cpu_dir)) != NULL) {
+				if(strncmp(cent->d_name, "node", 4) == 0 && isdigit((unsigned char)cent->d_name[4])) {
+					ci.Node = atoi(cent->d_name + 4);
+					break;
+				}
+			}
+			closedir(cpu_dir);
+		}
+		(*out)[ci.CPU] = ci;
+	}
+	closedir(dir);
+	return(!out->empty());
+}
+
+void cCpuCoreInfo::load() {
+	map_cpu_core_info.clear();
+	__SYNC_LOCK(cache_sync);
+	if(!cache_loaded) {
+		if(!loadFromSysfs(&cached_map)) {
+			FILE *cmd_pipe = popen("lscpu -p", "r");
+			if(cmd_pipe) {
+				vector<string> columns;
+				char bufRslt[512];
+				while(fgets(bufRslt, sizeof(bufRslt), cmd_pipe)) {
+					int length = strlen(bufRslt);
+					while(length > 0 && bufRslt[length - 1] == '\n') {
+						bufRslt[length - 1] = 0;
+						--length;
+					}
+					if(bufRslt[0] == '#') {
+						if(!strncasecmp(bufRslt, "# CPU", 5)) {
+							columns = split(bufRslt + 2, ',');
+						}
+					} else if(isdigit((unsigned char)bufRslt[0])) {
+						vector<string> row = split(bufRslt, ',');
+						sCpuCoreInfo ci;
+						bool setCpu = false;
+						for(unsigned i = 0; i < min(columns.size(), row.size()); i++) {
+							int columnValue = atoi(row[i].c_str());
+							if(!strcasecmp(columns[i].c_str(), "cpu")) {
+								ci.CPU = columnValue;
+								setCpu = true;
+							} else if(!strcasecmp(columns[i].c_str(), "core")) {
+								ci.Core = columnValue;
+							} else if(!strcasecmp(columns[i].c_str(), "socket")) {
+								ci.Socket = columnValue;
+							} else if(!strcasecmp(columns[i].c_str(), "node")) {
+								ci.Node = columnValue;
+							} else if(!strcasecmp(columns[i].c_str(), "l1d")) {
+								ci.L1d = columnValue;
+							} else if(!strcasecmp(columns[i].c_str(), "l1i")) {
+								ci.L1i = columnValue;
+							} else if(!strcasecmp(columns[i].c_str(), "l2")) {
+								ci.L2 = columnValue;
+							} else if(!strcasecmp(columns[i].c_str(), "l3")) {
+								ci.L3 = columnValue;
+							}
+						}
+						if(setCpu) {
+							cached_map[ci.CPU] = ci;
+						}
+					}
+				}
+				pclose(cmd_pipe);
+			}
+		}
+		if(!cached_map.empty()) {
+			cache_loaded = true;
+		}
+	}
+	map_cpu_core_info = cached_map;
+	__SYNC_UNLOCK(cache_sync);
 }
 
 bool cCpuCoreInfo::ok_loaded() {
@@ -467,46 +635,54 @@ int cCpuCoreInfo::getCountNode() {
 
 int setAffinityForOtherProcesses(vector<int> *excluded_cpus, bool only_check, bool log, const char *log_prefix, bool isolcpus_advice) {
 	int main_pid = getpid();
+	int count_cores = sysconf(_SC_NPROCESSORS_CONF);
+	if(count_cores <= 0 || count_cores > CPU_SETSIZE) {
+		count_cores = CPU_SETSIZE;
+	}
 	vector<int> other_processes;
-	FILE *cmd_pipe = popen("ps -ax -o pid,tid,cmd", "r"); // TODO: create an alternative using vm_pexec
-	if(cmd_pipe) {
-		char buffRslt[512];
-		while(fgets(buffRslt, 512, cmd_pipe)) {
-			int buffRsltLength = strlen(buffRslt);
-			while(buffRsltLength > 0 && buffRslt[buffRsltLength - 1] == '\n') {
-				buffRslt[buffRsltLength - 1] = 0;
-				--buffRsltLength;
+	// Scan /proc directly instead of popen("ps ...") to avoid fork() TLB shootdowns
+	// in large-RSS DPDK processes.
+	DIR *proc_dir = opendir("/proc");
+	if(proc_dir) {
+		struct dirent *ent;
+		while((ent = readdir(proc_dir)) != NULL) {
+			if(!isdigit((unsigned char)ent->d_name[0])) {
+				continue;
 			}
-			if(buffRsltLength > 0) {
-				int beginDigitOffsets[2] = { -1, -1 };
-				for(int i = 0, j = 0; i < buffRsltLength; i++) {
-					if(isdigit(buffRslt[i])) {
-						beginDigitOffsets[j++] = i;
-						if(j == 2) {
-							break;
-						}
-						while(i < buffRsltLength - 1 && isdigit(buffRslt[i + 1])) {
-							++i;
+			int pid = atoi(ent->d_name);
+			if(pid <= 1 || pid == main_pid) {
+				continue;
+			}
+			// Kernel threads have empty /proc/<pid>/cmdline (same filter as cmd[0] != '[' in ps).
+			char path[128];
+			snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+			FILE *f_cmd = fopen(path, "rb");
+			if(!f_cmd) {
+				continue;
+			}
+			int ch = fgetc(f_cmd);
+			fclose(f_cmd);
+			if(ch == EOF) {
+				continue;
+			}
+			snprintf(path, sizeof(path), "/proc/%d/task", pid);
+			DIR *task_dir = opendir(path);
+			if(task_dir) {
+				struct dirent *tent;
+				while((tent = readdir(task_dir)) != NULL) {
+					if(isdigit((unsigned char)tent->d_name[0])) {
+						int tid = atoi(tent->d_name);
+						if(tid > 0) {
+							other_processes.push_back(tid);
 						}
 					}
 				}
-				if(beginDigitOffsets[1] > 0) {
-					int beginCmdOffset = beginDigitOffsets[1];
-					while(beginCmdOffset < buffRsltLength && isdigit(buffRslt[beginCmdOffset])) {
-						++beginCmdOffset;
-					}
-					while(beginCmdOffset < buffRsltLength && (buffRslt[beginCmdOffset] == ' ' || buffRslt[beginCmdOffset] == '\t')) {
-						++beginCmdOffset;
-					}
-					int pid = atoi(buffRslt + beginDigitOffsets[0]);
-					if(pid > 1 && pid != main_pid && buffRslt[beginCmdOffset] != '[') {
-						int tid = atoi(buffRslt + beginDigitOffsets[1]);
-						other_processes.push_back(tid);
-					}
-				}
+				closedir(task_dir);
+			} else {
+				other_processes.push_back(pid);
 			}
 		}
-		pclose(cmd_pipe);
+		closedir(proc_dir);
 	} else {
 		return(-1);
 	}
@@ -518,18 +694,18 @@ int setAffinityForOtherProcesses(vector<int> *excluded_cpus, bool only_check, bo
 			CPU_ZERO(&cpuset);
 			if(!sched_getaffinity(other_processes[i], sizeof(cpu_set_t), &cpuset)) {
 				map<int, bool> affinity;
-				for(int i = 0; i < CPU_COUNT(&cpuset); i++) {
-					if(CPU_ISSET(i, &cpuset)) {
-						affinity[i] = true;
+				for(int c = 0; c < count_cores; c++) {
+					if(CPU_ISSET(c, &cpuset)) {
+						affinity[c] = true;
 					}
 				}
 				if(affinity.size() > 1) {
 					bool conflict = false;
-					for(unsigned i = 0; i < excluded_cpus->size(); i++) {
-						if(affinity[(*excluded_cpus)[i]]) {
+					for(unsigned j = 0; j < excluded_cpus->size(); j++) {
+						if(affinity[(*excluded_cpus)[j]]) {
 							conflict = true;
 							if(!only_check) {
-								affinity[(*excluded_cpus)[i]] = false;
+								affinity[(*excluded_cpus)[j]] = false;
 							}
 						}
 					}
@@ -542,7 +718,8 @@ int setAffinityForOtherProcesses(vector<int> *excluded_cpus, bool only_check, bo
 									CPU_SET(iter->first, &cpuset);
 								}
 							}
-							if(!sched_setaffinity(other_processes[i], sizeof(cpu_set_t), &cpuset)) {
+							if(CPU_COUNT(&cpuset) > 0 &&
+							   !sched_setaffinity(other_processes[i], sizeof(cpu_set_t), &cpuset)) {
 								++conflict_processes_ok_set_count;
 							}
 						}

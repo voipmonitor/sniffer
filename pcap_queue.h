@@ -24,6 +24,7 @@
 #include "header_packet.h"
 #include "dpdk.h"
 #include "disk_io_monitor.h"
+#include "sync_modern.h"
 
 #define READ_THREADS_MAX 20
 #define DLT_TYPES_MAX 10
@@ -1341,7 +1342,8 @@ protected:
 	inline int pcap_dispatch(pcap_t *pcapHandle);
 	inline int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 			       pcap_block_store *block_store, int block_store_index,
-			       int ppf, pcap_dumper_t *pcapDumpHandle = NULL);
+			       int ppf, pcap_dumper_t *pcapDumpHandle = NULL,
+			       const char *interfaceName = NULL);
 	virtual string pcapStatString_interface(int statPeriod);
 	virtual string pcapDropCountStat_interface();
 	virtual ulong getCountPacketDrop();
@@ -1505,6 +1507,72 @@ private:
 };
 */
 
+// Cache-line-isolated SPSC ring of preallocated / deferred pcap_block_store pointers
+// between the DPDK worker thread and the t0i_read block-management thread.
+class cDpdkBlockRing {
+public:
+	static const unsigned int CAPACITY = 16u;
+	static const unsigned int MASK = CAPACITY - 1u;
+	static const unsigned int TARGET_PREALLOC = 8u;
+
+	cDpdkBlockRing() : write_pos(0), read_pos(0) {
+		memset(slots, 0, sizeof(slots));
+	}
+
+	inline unsigned int size() const {
+		return((unsigned int)(__atomic_load_n(&write_pos, __ATOMIC_ACQUIRE) -
+				      __atomic_load_n(&read_pos, __ATOMIC_ACQUIRE)));
+	}
+
+	inline bool isEmpty() const {
+		return(__atomic_load_n(&read_pos, __ATOMIC_RELAXED) ==
+		       __atomic_load_n(&write_pos, __ATOMIC_ACQUIRE));
+	}
+
+	inline bool isFull() const {
+		return((unsigned int)(__atomic_load_n(&write_pos, __ATOMIC_RELAXED) -
+				      __atomic_load_n(&read_pos, __ATOMIC_ACQUIRE)) >= CAPACITY);
+	}
+
+	inline bool push(pcap_block_store *block) {
+		unsigned int w = write_pos;
+		unsigned int r = __atomic_load_n(&read_pos, __ATOMIC_ACQUIRE);
+		if(if_unlikely((unsigned int)(w - r) >= CAPACITY)) {
+			return(false);
+		}
+		slots[w & MASK] = block;
+		VM_ATOMIC_STORE_RELEASE(write_pos, w + 1);
+		return(true);
+	}
+
+	inline pcap_block_store *pop() {
+		unsigned int r = read_pos;
+		unsigned int w = __atomic_load_n(&write_pos, __ATOMIC_ACQUIRE);
+		if(if_unlikely(r == w)) {
+			return(NULL);
+		}
+		pcap_block_store *block = slots[r & MASK];
+		VM_ATOMIC_STORE_RELEASE(read_pos, r + 1);
+		return(block);
+	}
+
+	void drainAndDelete() {
+		pcap_block_store *block;
+		while((block = pop()) != NULL) {
+			delete block;
+		}
+	}
+
+private:
+	char _pad_prod[VM_CACHELINE_SIZE];
+	volatile unsigned int write_pos;
+	char _pad_cons[VM_CACHELINE_SIZE];
+	volatile unsigned int read_pos;
+	char _pad_slots[VM_CACHELINE_SIZE];
+	pcap_block_store *slots[CAPACITY];
+	char _pad_end[VM_CACHELINE_SIZE];
+};
+
 class PcapQueue_readFromInterfaceThread : protected PcapQueue_readFromInterface_base {
 public:
 	enum eTypeInterfaceThread {
@@ -1546,16 +1614,73 @@ public:
 		pcap_dispatch_data() {
 			memset(this, 0, sizeof(*this));
 		}
+		inline void notifyBlocksThread() {
+			cAdaptiveWake *wake = __atomic_load_n(&blocks_thread_wake, __ATOMIC_ACQUIRE);
+			if(wake) {
+				wake->notify();
+			}
+		}
+		inline pcap_block_store *popPreallocBlock() {
+			pcap_block_store *blk = free_blocks_ring->pop();
+			if(if_likely(blk != NULL)) {
+				notifyBlocksThread();
+				return(blk);
+			}
+			return(popPreallocBlockSlow());
+		}
+		inline void pushDeferFullBlock(pcap_block_store *blk) {
+			if(if_likely(full_blocks_ring->push(blk))) {
+				notifyBlocksThread();
+				return;
+			}
+			pushDeferFullBlockSlow(blk);
+		}
+		static const unsigned int COPY_BLOCKS_COUNT = 4u;
+		inline void pushCopyBlock(const char *file, int line) {
+			unsigned int cur_idx = copy_block_write_index;
+			VM_ATOMIC_STORE_RELEASE(copy_block_full[cur_idx], 1);
+			notifyBlocksThread();
+			unsigned int next_idx = (cur_idx + 1u) % COPY_BLOCKS_COUNT;
+			if(if_unlikely(__atomic_load_n(&copy_block_full[next_idx], __ATOMIC_ACQUIRE))) {
+				u_int64_t wait_start = 0;
+				if(sverb.dpdk) {
+					wait_start = getTimeMS_rdtsc();
+					cout << "wait for send no-active block - tid: "
+					     << get_unix_tid() << ", " << file << ":" << line << flush;
+				}
+				unsigned int spins = 0;
+				while(__atomic_load_n(&copy_block_full[next_idx], __ATOMIC_ACQUIRE)) {
+					if((spins++ & 63u) == 0) {
+						notifyBlocksThread();
+					}
+					__ASM_PAUSE;
+				}
+				if(sverb.dpdk) {
+					u_int64_t wait_stop = getTimeMS_rdtsc();
+					if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
+					cout << endl;
+				}
+			}
+			block = copy_block[next_idx];
+			copy_block_write_index = next_idx;
+		}
+		pcap_block_store *popPreallocBlockSlow() __attribute__((noinline, cold));
+		void pushDeferFullBlockSlow(pcap_block_store *blk) __attribute__((noinline, cold));
+		void initDpdkRings();
+		void drainDpdkBlocks();
+		void destroyDpdkRings();
 		PcapQueue_readFromInterfaceThread *me;
 		pcap_block_store *block;
-		volatile pcap_block_store *next_free_block; 
-		volatile pcap_block_store *last_full_block;
-		pcap_block_store *copy_block[2];
+		cDpdkBlockRing *free_blocks_ring;
+		cDpdkBlockRing *full_blocks_ring;
+		cAdaptiveWake *blocks_thread_wake;
+		pcap_block_store *copy_block[COPY_BLOCKS_COUNT];
 		#if DPDK_DEBUG
-		void *copy_block_block_orig[2];
+		void *copy_block_block_orig[COPY_BLOCKS_COUNT];
 		#endif
-		volatile int copy_block_full[2];
-		volatile int copy_block_active_index;
+		volatile int copy_block_full[COPY_BLOCKS_COUNT];
+		unsigned int copy_block_write_index;
+		unsigned int copy_block_read_index;
 		pcap_pkthdr_plus2 *pcap_header_plus2;
 		u_char *pcap_packet;
 		sCheckProtocolData checkProtocolData;
@@ -1670,6 +1795,36 @@ private:
 	}
 	bool _packet_completion(pcap_pkthdr *pcap_header, u_char *packet, pcap_pkthdr_plus2 *pcap_header_plus2,
 				sCheckProtocolData *checkProtocolData);
+	struct sDpdkFastIpv4Config {
+		bool can_fast_ipv4;
+		u_int16_t udp_port_l2tp_be;
+		u_int16_t udp_port_tzsp_be;
+		u_int16_t udp_port_vxlan_be;
+		u_int16_t udp_port_hperm_be;
+		u_int16_t udp_port_ac_be;
+		u_int16_t tcp_port_ac_be;
+		void init(int dlink, bool has_filter_ip);
+		inline bool completeFastIpv4(u_char *packet, u_int32_t pkt_len, u_int32_t caplen,
+					     u_int32_t tv_sec, u_int32_t tv_usec,
+					     pcap_pkthdr_plus2 *hdr, bool &bypass_ok) const;
+	};
+	bool isPcapProcessBypassEligible() const;
+	pcap_block_store *acquireDpdkMbufBlock(pcap_dispatch_data *dd);
+	inline static void _dpdk_packets_complete_range(void *user, u_int32_t start, u_int32_t end,
+							const u_int32_t *pkts_len, u_int32_t snaplen,
+							void *const *headers, void *const *packets,
+							const sDpdkBurstTimestampRun *ts_runs, u_int16_t ts_runs_count,
+							void *checkProtocolData) {
+		PcapQueue_readFromInterfaceThread::pcap_dispatch_data *dd = (PcapQueue_readFromInterfaceThread::pcap_dispatch_data*)user;
+		dd->me->dpdk_packets_complete_range(dd, start, end, pkts_len, snaplen, headers, packets,
+						    ts_runs, ts_runs_count,
+						    (PcapQueue_readFromInterface_base::sCheckProtocolData*)checkProtocolData);
+	}
+	void dpdk_packets_complete_range(pcap_dispatch_data *dd, u_int32_t start, u_int32_t end,
+					 const u_int32_t *pkts_len, u_int32_t snaplen,
+					 void *const *headers, void *const *packets,
+					 const sDpdkBurstTimestampRun *ts_runs, u_int16_t ts_runs_count,
+					 sCheckProtocolData *checkProtocolData);
 	inline static void _dpdk_packet_process(void *user, u_int32_t caplen) {
 		PcapQueue_readFromInterfaceThread::pcap_dispatch_data *dd = (PcapQueue_readFromInterfaceThread::pcap_dispatch_data*)user;
 		dd->me->dpdk_packet_process(dd, caplen);
@@ -1689,10 +1844,11 @@ private:
 	}
 	inline void dpdk_packets_push(pcap_dispatch_data *dd) {
 		#if DPDK_DEBUG
+		unsigned int _dbg_idx = dd->copy_block_write_index;
 		cout << " * dpdk_packets_push "
-		     << " size: " << dd->copy_block[dd->copy_block_active_index]->size
-		     << " count: " << dd->copy_block[dd->copy_block_active_index]->count
-		     << " set_active: " << (dd->block == dd->copy_block[dd->copy_block_active_index] ? "OK" : "FAILED")
+		     << " size: " << dd->copy_block[_dbg_idx]->size
+		     << " count: " << dd->copy_block[_dbg_idx]->count
+		     << " set_active: " << (dd->block == dd->copy_block[_dbg_idx] ? "OK" : "FAILED")
 		     << " check: " << (dpdk_check_block(dd, 0, 0, true) ? "OK" : "FAILED")
 		     << endl;
 		unsigned _clc = 0;
@@ -1707,32 +1863,28 @@ private:
 			cout << endl;
 		}
 		#endif
-		dd->copy_block_full[dd->copy_block_active_index] = 1;
-		int copy_block_no_active_index = (dd->copy_block_active_index + 1) % 2;
-		if(dd->copy_block_full[copy_block_no_active_index]) {
-			u_int64_t wait_start = 0;
-			if(sverb.dpdk) {
-				wait_start = getTimeMS_rdtsc();
-				cout << "wait for send no-active block - tid: "
-				     << get_unix_tid() << ", " << __FILE__ << ":" << __LINE__ << flush;
-			}
-			while(dd->copy_block_full[copy_block_no_active_index]) {
-				__ASM_PAUSE;
-			}
-			if(sverb.dpdk) {
-				u_int64_t wait_stop = getTimeMS_rdtsc();
-				if(wait_stop > wait_start) cout << " : " << (wait_stop - wait_start) << "ms";
-				cout << endl;
-			}
-		}
-		dd->block = dd->copy_block[copy_block_no_active_index];
-		dd->copy_block_active_index = copy_block_no_active_index;
+		dd->pushCopyBlock(__FILE__, __LINE__);
 	}
 	inline static void _dpdk_packet_process__mbufs_in_packetbuffer(void *user, pcap_pkthdr *pcap_header, void *mbuf) {
 		PcapQueue_readFromInterfaceThread::pcap_dispatch_data *dd = (PcapQueue_readFromInterfaceThread::pcap_dispatch_data*)user;
 		dd->me->dpdk_packet_process__mbufs_in_packetbuffer(dd, pcap_header, mbuf);
 	}
 	void dpdk_packet_process__mbufs_in_packetbuffer(pcap_dispatch_data *dd, pcap_pkthdr *pcap_header, void *mbuf);
+	inline static void _dpdk_packets_process__mbufs_in_packetbuffer(void *user, void *const *mbufs,
+									u_char *const *packets, const u_int32_t *pkts_len,
+									u_int32_t count, u_int32_t snaplen,
+									const sDpdkBurstTimestampRun *ts_runs, u_int16_t ts_runs_count,
+									void *checkProtocolData) {
+		PcapQueue_readFromInterfaceThread::pcap_dispatch_data *dd = (PcapQueue_readFromInterfaceThread::pcap_dispatch_data*)user;
+		dd->me->dpdk_packets_process__mbufs_in_packetbuffer(dd, mbufs, packets, pkts_len, count, snaplen,
+								    ts_runs, ts_runs_count,
+								    (PcapQueue_readFromInterface_base::sCheckProtocolData*)checkProtocolData);
+	}
+	void dpdk_packets_process__mbufs_in_packetbuffer(pcap_dispatch_data *dd, void *const *mbufs,
+							 u_char *const *packets, const u_int32_t *pkts_len,
+							 u_int32_t count, u_int32_t snaplen,
+							 const sDpdkBurstTimestampRun *ts_runs, u_int16_t ts_runs_count,
+							 sCheckProtocolData *checkProtocolData);
 	inline static void _dpdk_check_block(void *user, unsigned pos, unsigned count) {
 		PcapQueue_readFromInterfaceThread::pcap_dispatch_data *dd = (PcapQueue_readFromInterfaceThread::pcap_dispatch_data*)user;
 		dd->me->dpdk_check_block(dd, pos, count);
