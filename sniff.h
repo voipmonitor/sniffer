@@ -1485,6 +1485,7 @@ void save_packet(Call *call, packet_s_process *packetS, int type, u_int8_t force
 
 
 typedef struct {
+	Call *call;
 	CallBranch *c_branch;
 	packet_s_process_0 *packet;
 	int8_t iscaller;
@@ -1556,6 +1557,22 @@ public:
 	void flush_thread_buffer_locked(batch_packet_rtp_thread_buffer *thread_buffer) __attribute__((noinline));
 	bool acquire_qring_slot_slow() __attribute__((noinline));
 	static void drop_packet_on_terminate(packet_s_process_0 *packet) __attribute__((noinline, cold));
+	void processBatch(batch_packet_rtp *batch, struct sBatchBlockUnlock *batch_unlock);
+private:
+	struct sPrefetchSlot {
+		class RTP *target_stream;
+		class FileZipHandler *pcap_handler;
+		class FileZipHandler *graph_handler;
+		u_int16_t remove_generation;
+		bool save_graph;
+	};
+	inline void processPacketItem(rtp_packet_pcap_queue *item, class RTP *hint_rtp, struct sBatchBlockUnlock *batch_unlock, bool check_ifname);
+	inline void prefetchPacketCall(rtp_packet_pcap_queue *item, bool save_packet_allowed, bool pcap_split);
+	inline void prefetchPacketPayload(rtp_packet_pcap_queue *item, sPrefetchSlot *slot, bool allow_pcap_prefetch, bool pcap_split);
+	inline void prefetchStreamState(rtp_packet_pcap_queue *item, sPrefetchSlot *slot, bool read_rtp_enabled, bool pcap_split);
+	inline void prefetchStreamTargets(Call *call, sPrefetchSlot *slot, bool use_fix1, bool use_fix2, bool use_adapt);
+	inline void prefetchGraphWriteBuffer(Call *call, sPrefetchSlot *slot);
+public:
 	inline void push(CallBranch *c_branch, packet_s_process_0 *packet, int iscaller, bool find_by_dest, int is_rtcp, bool stream_in_multiple_calls, s_sdp_flags_base sdp_flags, int enable_save_packet, int threadIndex = 0) {
 		extern int opt_t2_boost;
 		if(threadIndex && opt_t2_boost) {
@@ -1585,6 +1602,7 @@ public:
 				thread_buffer->limit_time_us = use_push_batch_limit_ms ? time_us + opt_push_batch_limit_ms * 1000 : 0;
 			}
 			rtp_packet_pcap_queue *rtpp_pq = &thread_buffer->batch[thread_buffer->count];
+			rtpp_pq->call = c_branch->call;
 			rtpp_pq->c_branch = c_branch;
 			rtpp_pq->packet = packet;
 			rtpp_pq->iscaller = iscaller;
@@ -1628,6 +1646,7 @@ public:
 				qring_active_push_first_ms = getTimeMS_rdtsc();
 			}
 			rtp_packet_pcap_queue *rtpp_pq = &qring_active_push_item->batch[qring_push_index_count];
+			rtpp_pq->call = c_branch->call;
 			rtpp_pq->c_branch = c_branch;
 			rtpp_pq->packet = packet;
 			rtpp_pq->iscaller = iscaller;

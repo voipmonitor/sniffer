@@ -3495,6 +3495,224 @@ void unlock_add_remove_rtp_threads() {
 	__SYNC_UNLOCK(_sync_add_remove_rtp_threads);
 }
 
+inline void rtp_read_thread::processPacketItem(rtp_packet_pcap_queue *item, RTP *hint_rtp, sBatchBlockUnlock *batch_unlock, bool check_ifname) {
+	bool rslt_read_rtp = false;
+	CallBranch *c_branch = item->c_branch;
+	Call *call = item->call;
+	packet_s_process_0 *packet = item->packet;
+	if(if_likely(call->isAllocFlagOK() && !call->proc.stopProcessing)) {
+		if(if_likely(!sverb.disable_read_rtp)) {
+			if(if_unlikely(item->is_rtcp)) {
+				rslt_read_rtp = call->read_rtcp(c_branch, packet, item->iscaller, item->save_packet);
+			} else {
+				char *ifname = (if_unlikely(check_ifname) && packet->block_store && packet->block_store->ifname[0]) ?
+					       packet->block_store->ifname : NULL;
+				rslt_read_rtp = call->read_rtp(c_branch, packet, item->iscaller, item->find_by_dest, item->stream_in_multiple_calls, item->sdp_flags, item->save_packet,
+							       ifname, hint_rtp);
+			}
+		} else {
+			rslt_read_rtp = true;
+		}
+		call->shift_destroy_call_at(c_branch, packet->getTime_s());
+		if(if_likely(rslt_read_rtp)) {
+			if(if_unlikely(item->is_rtcp)) {
+				call->set_last_rtcp_packet_time_us(packet->getTimeUS());
+			} else {
+				call->set_last_rtp_packet_time_us(packet->getTimeUS());
+			}
+		}
+	} else {
+		rtp_read_thread_warn_bad_alloc_flag(call);
+	}
+	packet->blockstore_addflag(71 /*pb lock flag*/);
+	#if DEBUG_DTLS_QUEUE
+	if(packet->isDtlsHandshake()) {
+		static unsigned _c = 0;
+		cout << " * processing dtls " << (++_c) << " rc:" << ((int)packet->reuse_counter) << endl;
+	}
+	#endif
+	PACKET_S_PROCESS_PUSH_TO_STACK(&item->packet, 60 + this->threadNum, batch_unlock);
+	__SYNC_INC(call->queue.rtp_out);
+}
+
+inline void rtp_read_thread::prefetchPacketCall(rtp_packet_pcap_queue *item, bool save_packet_allowed, bool pcap_split) {
+	__builtin_prefetch(item->packet, 0, 3);
+	__builtin_prefetch((const char*)item->packet + 64, 0, 3);
+	__builtin_prefetch((const char*)item->packet + 128, 0, 3);
+	__builtin_prefetch(item->c_branch, 0, 3);
+	item->call->prefetchForReadRtp(save_packet_allowed && item->save_packet, pcap_split);
+}
+
+inline void rtp_read_thread::prefetchPacketPayload(rtp_packet_pcap_queue *item, sPrefetchSlot *slot, bool allow_pcap_prefetch, bool pcap_split) {
+	packet_s_process_0 *packet = item->packet;
+	__builtin_prefetch(packet->data_(), 0, 3);
+	__builtin_prefetch(packet->header_ip_(), 0, 3);
+	__builtin_prefetch(packet->header_pt, 0, 3);
+	FileZipHandler *pcap_handler = NULL;
+	if(if_unlikely(allow_pcap_prefetch && item->save_packet)) {
+		Call *call = item->call;
+		if(if_likely(call->isAllocFlagOK() && !call->proc.stopProcessing && !call->media.recordstopped)) {
+			PcapDumper *dumper = pcap_split ? call->getPcapRtp() : call->getPcap();
+			pcap_handler = dumper->getFileZipHandler();
+			if(pcap_handler) {
+				pcap_handler->prefetchHeader();
+			}
+		}
+	}
+	slot->pcap_handler = pcap_handler;
+	slot->target_stream = NULL;
+	slot->graph_handler = NULL;
+	slot->remove_generation = 0;
+	slot->save_graph = false;
+}
+
+inline void rtp_read_thread::prefetchStreamState(rtp_packet_pcap_queue *item, sPrefetchSlot *slot, bool read_rtp_enabled, bool pcap_split) {
+	Call *call = item->call;
+	if(if_unlikely(slot->pcap_handler != NULL)) {
+		PcapDumper *dumper = pcap_split ? call->getPcapRtp() : call->getPcap();
+		if(if_likely(dumper->getFileZipHandler() == slot->pcap_handler)) {
+			slot->pcap_handler->prefetchWriteBuffer();
+		}
+	}
+	#if not EXPERIMENTAL_LITE_RTP_MOD
+	if(if_likely(read_rtp_enabled && !item->is_rtcp &&
+		     call->isAllocFlagOK() && !call->proc.stopProcessing &&
+		     !call->rtp.remove_flag)) {
+		packet_s_process_0 *packet = item->packet;
+		char *pkt_data = packet->data_();
+		u_int32_t pkt_datalen = packet->datalen_();
+		if(if_likely(pkt_datalen >= sizeof(RTPFixedHeader) &&
+			     IS_RTP(pkt_data, pkt_datalen) && RTP::getVersion(pkt_data) == 2)) {
+			RTP *target_stream = call->findRtpStreamSlot(RTP::getSSRC(pkt_data), packet->source_(), packet->dest_());
+			if(if_likely(target_stream != NULL)) {
+				bool will_save_graph = ((call->flags & FLAG_SAVEGRAPH) && !sverb.disable_save_graph);
+				slot->target_stream = target_stream;
+				slot->remove_generation = call->rtp.remove_generation;
+				slot->save_graph = will_save_graph;
+				target_stream->prefetchHotState(will_save_graph);
+			}
+		}
+	}
+	#else
+	(void)read_rtp_enabled;
+	#endif
+}
+
+inline void rtp_read_thread::prefetchStreamTargets(Call *call, sPrefetchSlot *slot, bool use_fix1, bool use_fix2, bool use_adapt) {
+	#if not EXPERIMENTAL_LITE_RTP_MOD
+	RTP *target_stream = slot->target_stream;
+	if(if_likely(target_stream != NULL && call->rtp.remove_generation == slot->remove_generation)) {
+		if(if_unlikely(slot->save_graph)) {
+			FileZipHandler *graph_handler = target_stream->graph.getFileZipHandler();
+			slot->graph_handler = graph_handler;
+			if(graph_handler) {
+				graph_handler->prefetchHeader();
+			}
+		}
+		#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
+		if(if_unlikely(use_fix1 || use_fix2 || use_adapt)) {
+			target_stream->prefetchJitterbufferChannels(use_fix1, use_fix2, use_adapt);
+		}
+		#else
+		(void)use_fix1;
+		(void)use_fix2;
+		(void)use_adapt;
+		#endif
+	}
+	#else
+	(void)call;
+	(void)slot;
+	(void)use_fix1;
+	(void)use_fix2;
+	(void)use_adapt;
+	#endif
+}
+
+inline void rtp_read_thread::prefetchGraphWriteBuffer(Call *call, sPrefetchSlot *slot) {
+	#if not EXPERIMENTAL_LITE_RTP_MOD
+	if(if_unlikely(slot->graph_handler != NULL &&
+		       call->rtp.remove_generation == slot->remove_generation &&
+		       slot->target_stream->graph.getFileZipHandler() == slot->graph_handler)) {
+		slot->graph_handler->prefetchWriteBuffer();
+	}
+	#else
+	(void)call;
+	(void)slot;
+	#endif
+}
+
+void rtp_read_thread::processBatch(batch_packet_rtp *batch, sBatchBlockUnlock *batch_unlock) {
+	unsigned count = batch->count;
+	if(if_unlikely(count == 0 || is_readend())) {
+		return;
+	}
+	extern int opt_rtp_check_timestamp;
+	extern int opt_jitterbuffer_f1;
+	extern int opt_jitterbuffer_f2;
+	extern int opt_jitterbuffer_adapt;
+	const bool check_ifname = (sverb.read_rtp || opt_rtp_check_timestamp);
+	if(if_unlikely(count == 1)) {
+		processPacketItem(&batch->batch[0], NULL, batch_unlock, check_ifname);
+		return;
+	}
+	const bool save_packet_allowed = !sverb.disable_save_packet;
+	const bool allow_pcap_prefetch = save_packet_allowed && !opt_norecord_header && !opt_norecord_dtmf;
+	const bool read_rtp_enabled = !sverb.disable_read_rtp;
+	const bool pcap_split = enable_pcap_split;
+	const bool use_fix1 = (opt_jitterbuffer_f1 > 0);
+	const bool use_fix2 = (opt_jitterbuffer_f2 > 0);
+	const bool use_adapt = (opt_jitterbuffer_adapt > 0);
+
+	// Rolling 5-stage software pipeline across the batch:
+	//   step+0: packet CL 0..2, CallBranch, Call hot cache lines
+	//   step+1: RTP/IP payload, pcap_pkthdr, pcap FileZipHandler header
+	//   step+2: pcap write buffer, inline SSRC match -> RTP hot state
+	//   step+3: graph FileZipHandler header, active jitterbuffer channels
+	//   step+4: graph FileZipHandler write buffer
+	//   step+5: processPacketItem with all dependent cache lines in L1D
+	static const unsigned PIPELINE_DEPTH = 5;
+	static const unsigned PIPELINE_RING_SIZE = 8;
+	static const unsigned PIPELINE_RING_MASK = PIPELINE_RING_SIZE - 1;
+	sPrefetchSlot slots[PIPELINE_RING_SIZE];
+	rtp_packet_pcap_queue *items = batch->batch;
+	unsigned total_steps = count + PIPELINE_DEPTH;
+	for(unsigned step = 0; step < total_steps; step++) {
+		if(if_unlikely(is_readend())) {
+			break;
+		}
+		if(if_likely(step < count)) {
+			prefetchPacketCall(&items[step], save_packet_allowed, pcap_split);
+		}
+		if(if_likely(step >= 1 && step - 1 < count)) {
+			unsigned idx = step - 1;
+			prefetchPacketPayload(&items[idx], &slots[idx & PIPELINE_RING_MASK], allow_pcap_prefetch, pcap_split);
+		}
+		if(if_likely(step >= 2 && step - 2 < count)) {
+			unsigned idx = step - 2;
+			prefetchStreamState(&items[idx], &slots[idx & PIPELINE_RING_MASK], read_rtp_enabled, pcap_split);
+		}
+		if(if_likely(step >= 3 && step - 3 < count)) {
+			unsigned idx = step - 3;
+			prefetchStreamTargets(items[idx].call, &slots[idx & PIPELINE_RING_MASK], use_fix1, use_fix2, use_adapt);
+		}
+		if(if_likely(step >= 4 && step - 4 < count)) {
+			unsigned idx = step - 4;
+			prefetchGraphWriteBuffer(items[idx].call, &slots[idx & PIPELINE_RING_MASK]);
+		}
+		if(if_likely(step >= PIPELINE_DEPTH)) {
+			unsigned idx = step - PIPELINE_DEPTH;
+			sPrefetchSlot *slot = &slots[idx & PIPELINE_RING_MASK];
+			RTP *hint_rtp = slot->target_stream;
+			#if not EXPERIMENTAL_LITE_RTP_MOD
+			if(if_unlikely(hint_rtp && items[idx].call->rtp.remove_generation != slot->remove_generation)) {
+				hint_rtp = NULL;
+			}
+			#endif
+			processPacketItem(&items[idx], hint_rtp, batch_unlock, check_ifname);
+		}
+	}
+}
+
 void *rtp_read_thread_func(void *arg) {
 	extern string opt_sched_pol_rtp_read;
 	pthread_set_priority(opt_sched_pol_rtp_read);
@@ -3512,55 +3730,7 @@ void *rtp_read_thread_func(void *arg) {
 			if(if_likely(count > 0)) {
 				read_thread->last_use_time_s = getTimeMS_rdtsc() / 1000;
 			}
-			for(unsigned batch_index = 0; batch_index < count && !is_readend(); batch_index++) {
-				if(if_likely(batch_index + 4 < count)) {
-					rtp_packet_pcap_queue *pf = &batch->batch[batch_index + 4];
-					__builtin_prefetch(pf->packet, 0, 1);
-					__builtin_prefetch(pf->c_branch, 0, 1);
-				}
-				if(if_likely(batch_index + 2 < count)) {
-					CallBranch *pf_cb = batch->batch[batch_index + 2].c_branch;
-					if(if_likely(pf_cb)) {
-						__builtin_prefetch(pf_cb->call, 1, 1);
-					}
-				}
-				bool rslt_read_rtp = false;
-				rtp_packet_pcap_queue *rtpp_pq = &batch->batch[batch_index];
-				CallBranch *c_branch = rtpp_pq->c_branch;
-				Call *call = c_branch->call;
-				if(if_likely(call->isAllocFlagOK() && !call->proc.stopProcessing)) {
-					if(if_likely(!sverb.disable_read_rtp)) {
-						if(if_unlikely(rtpp_pq->is_rtcp)) {
-							rslt_read_rtp = call->read_rtcp(c_branch, rtpp_pq->packet, rtpp_pq->iscaller, rtpp_pq->save_packet);
-						} else {
-							rslt_read_rtp = call->read_rtp(c_branch, rtpp_pq->packet, rtpp_pq->iscaller, rtpp_pq->find_by_dest, rtpp_pq->stream_in_multiple_calls, rtpp_pq->sdp_flags, rtpp_pq->save_packet,
-										       rtpp_pq->packet->block_store && rtpp_pq->packet->block_store->ifname[0] ? rtpp_pq->packet->block_store->ifname : NULL);
-						}
-					} else {
-						rslt_read_rtp = true;
-					}
-					call->shift_destroy_call_at(c_branch, rtpp_pq->packet->getTime_s());
-					if(if_likely(rslt_read_rtp)) {
-						if(if_unlikely(rtpp_pq->is_rtcp)) {
-							call->set_last_rtcp_packet_time_us(rtpp_pq->packet->getTimeUS());
-						} else {
-							call->set_last_rtp_packet_time_us(rtpp_pq->packet->getTimeUS());
-						}
-					}
-				} else {
-					rtp_read_thread_warn_bad_alloc_flag(call);
-				}
-				rtpp_pq->packet->blockstore_addflag(71 /*pb lock flag*/);
-				//PACKET_S_PROCESS_DESTROY(&rtpp_pq->packet);
-				#if DEBUG_DTLS_QUEUE
-				if(rtpp_pq->packet->isDtlsHandshake()) {
-					static unsigned _c = 0;
-					cout << " * processing dtls " << (++_c) << " rc:" << ((int)rtpp_pq->packet->reuse_counter) << endl;
-				}
-				#endif
-				PACKET_S_PROCESS_PUSH_TO_STACK(&rtpp_pq->packet, 60 + read_thread->threadNum, &batch_unlock);
-				__SYNC_INC(call->queue.rtp_out);
-			}
+			read_thread->processBatch(batch, &batch_unlock);
 			batch_unlock.flush();
 			batch->count = 0;
 			__SYNC_NULL(batch->used);

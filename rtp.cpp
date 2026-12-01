@@ -242,20 +242,21 @@ int get_ticks_bycodec(int codec) {
 /* constructor */
 RTP::RTP(int sensor_id, vmIP sensor_ip) 
  : graph(this) {
-	id.init();
+	id.init(sensor_id, sensor_ip);
 	pkt.init();
 	jb.init();
+	jb.frametype = AST_FRAME_VOICE;
 	jb.lastframetype = AST_FRAME_VOICE;
 	media.init();
 	timing.init();
 	ttl.init();
 	forcemark.init();
 	link.init();
-	stats.init();
-	s.init();
-	delay_win.init();
 	srtp.init();
 	nintervals = 1;
+	s.init();
+	delay_win.init();
+	stats.init();
 
 	mos.init();
 	sdp.init();
@@ -266,42 +267,59 @@ RTP::RTP(int sensor_id, vmIP sensor_ip)
 	raw.init();
 	files.init();
 	energy.init();
-	diag.init(sensor_id, sensor_ip);
+	diag.init();
 
 	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
-	jb.channel_fix1 = new FILE_LINE(24002) ast_channel;
-	memset(jb.channel_fix1, 0, sizeof(ast_channel));
-	jb.channel_fix1->jitter_impl = 0; // fixed
-	jb.channel_fix1->jitter_max = opt_jitterbuffer_f1_jbsize > 0 ? opt_jitterbuffer_f1_jbsize : 50;
-	jb.channel_fix1->jitter_resync_threshold = opt_jitterbuffer_f1_resync_threshold > 0 ? opt_jitterbuffer_f1_resync_threshold : 100;
-	jb.channel_fix1->last_datalen = 0;
-	jb.channel_fix1->lastbuflen = 0;
-	jb.channel_fix1->resync = 1;
-	jb.channel_fix1->audiobuf = NULL;
-	jb.channel_fix1->rtp_stream = this;
+	if(opt_jitterbuffer_f1 > 0) {
+		jb.channel_fix1 = new FILE_LINE(24002) ast_channel;
+		memset(jb.channel_fix1, 0, sizeof(ast_channel));
+		jb.channel_fix1->jitter_impl = 0; // fixed
+		jb.channel_fix1->jitter_max = opt_jitterbuffer_f1_jbsize > 0 ? opt_jitterbuffer_f1_jbsize : 50;
+		jb.channel_fix1->jitter_resync_threshold = opt_jitterbuffer_f1_resync_threshold > 0 ? opt_jitterbuffer_f1_resync_threshold : 100;
+		jb.channel_fix1->last_datalen = 0;
+		jb.channel_fix1->lastbuflen = 0;
+		jb.channel_fix1->resync = 1;
+		jb.channel_fix1->audiobuf = NULL;
+		jb.channel_fix1->rtp_stream = this;
+	}
 
-	jb.channel_fix2 = new FILE_LINE(24003) ast_channel;
-	memset(jb.channel_fix2, 0, sizeof(ast_channel));
-	jb.channel_fix2->jitter_impl = 0; // fixed
-	jb.channel_fix2->jitter_max = opt_jitterbuffer_f2_jbsize > 0 ? opt_jitterbuffer_f2_jbsize : 200;
-	jb.channel_fix2->jitter_resync_threshold = opt_jitterbuffer_f2_resync_threshold > 0 ? opt_jitterbuffer_f2_resync_threshold : 200;
-	jb.channel_fix2->last_datalen = 0;
-	jb.channel_fix2->lastbuflen = 0;
-	jb.channel_fix2->resync = 1;
-	jb.channel_fix2->audiobuf = NULL;
-	jb.channel_fix2->rtp_stream = this;
+	if(opt_jitterbuffer_f2 > 0) {
+		jb.channel_fix2 = new FILE_LINE(24003) ast_channel;
+		memset(jb.channel_fix2, 0, sizeof(ast_channel));
+		jb.channel_fix2->jitter_impl = 0; // fixed
+		jb.channel_fix2->jitter_max = opt_jitterbuffer_f2_jbsize > 0 ? opt_jitterbuffer_f2_jbsize : 200;
+		jb.channel_fix2->jitter_resync_threshold = opt_jitterbuffer_f2_resync_threshold > 0 ? opt_jitterbuffer_f2_resync_threshold : 200;
+		jb.channel_fix2->last_datalen = 0;
+		jb.channel_fix2->lastbuflen = 0;
+		jb.channel_fix2->resync = 1;
+		jb.channel_fix2->audiobuf = NULL;
+		jb.channel_fix2->rtp_stream = this;
+	}
 
-	jb.channel_adapt = new FILE_LINE(24004) ast_channel;
-	memset(jb.channel_adapt, 0, sizeof(ast_channel));
-	jb.channel_adapt->jitter_impl = 1; // adaptive
-	jb.channel_adapt->jitter_max = opt_jitterbuffer_adapt_jbsize > 0 ? opt_jitterbuffer_adapt_jbsize : 500;
-	jb.channel_adapt->jitter_resync_threshold = opt_jitterbuffer_adapt_resync_threshold > 0 ? opt_jitterbuffer_adapt_resync_threshold : 500;
-	jb.channel_adapt->last_datalen = 0;
-	jb.channel_adapt->lastbuflen = 0;
-	jb.channel_adapt->resync = 1;
-	jb.channel_adapt->audiobuf = NULL;
-	jb.channel_adapt->rtp_stream = this;
+	if(opt_jitterbuffer_adapt > 0) {
+		jb.channel_adapt = new FILE_LINE(24004) ast_channel;
+		memset(jb.channel_adapt, 0, sizeof(ast_channel));
+		jb.channel_adapt->jitter_impl = 1; // adaptive
+		jb.channel_adapt->jitter_max = opt_jitterbuffer_adapt_jbsize > 0 ? opt_jitterbuffer_adapt_jbsize : 500;
+		jb.channel_adapt->jitter_resync_threshold = opt_jitterbuffer_adapt_resync_threshold > 0 ? opt_jitterbuffer_adapt_resync_threshold : 500;
+		jb.channel_adapt->last_datalen = 0;
+		jb.channel_adapt->lastbuflen = 0;
+		jb.channel_adapt->resync = 1;
+		jb.channel_adapt->audiobuf = NULL;
+		jb.channel_adapt->rtp_stream = this;
+	}
+	#endif
 
+	if(opt_save_energylevels && opt_save_energylevels_via_jb) {
+		energy.via_jb = true;
+	}
+}
+
+#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
+struct ast_channel *RTP::ensureRecordChannel() {
+	if(jb.channel_record) {
+		return(jb.channel_record);
+	}
 	jb.channel_record = new FILE_LINE(24005) ast_channel;
 	memset(jb.channel_record, 0, sizeof(ast_channel));
 	if(opt_saveaudio_adaptive_jitterbuffer) {
@@ -318,19 +336,43 @@ RTP::RTP(int sensor_id, vmIP sensor_ip)
 	jb.channel_record->audiobuf = NULL;
 	jb.channel_record->audio_decode = true;
 	jb.channel_record->rtp_stream = this;
-
-	jb.frame = new FILE_LINE(24006) ast_frame;
-	memset(jb.frame, 0, sizeof(ast_frame));
-	jb.frame->frametype = AST_FRAME_VOICE;
-	#endif
-
-	if(opt_save_energylevels && opt_save_energylevels_via_jb) {
-		#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
+	jb.channel_record->packetization = media.packetization;
+	if(energy.via_jb) {
 		jb.channel_record->enable_save_energylevels = 1;
-		#endif
-		energy.via_jb = true;
+	}
+	return(jb.channel_record);
+}
+
+void RTP::setChannelsPacketization(int packetization) {
+	if(jb.channel_fix1) {
+		jb.channel_fix1->packetization = packetization;
+	}
+	if(jb.channel_fix2) {
+		jb.channel_fix2->packetization = packetization;
+	}
+	if(jb.channel_adapt) {
+		jb.channel_adapt->packetization = packetization;
+	}
+	if(jb.channel_record) {
+		jb.channel_record->packetization = packetization;
 	}
 }
+
+void RTP::resetMosJitterbuffers() {
+	if(opt_jitterbuffer_adapt > 0 && jb.channel_adapt) {
+		ast_jb_empty_and_reset(jb.channel_adapt);
+		ast_jb_destroy(jb.channel_adapt);
+	}
+	if(opt_jitterbuffer_f1 > 0 && jb.channel_fix1) {
+		ast_jb_empty_and_reset(jb.channel_fix1);
+		ast_jb_destroy(jb.channel_fix1);
+	}
+	if(opt_jitterbuffer_f2 > 0 && jb.channel_fix2) {
+		ast_jb_empty_and_reset(jb.channel_fix2);
+		ast_jb_destroy(jb.channel_fix2);
+	}
+}
+#endif
 
 void 
 RTP::setSRtpDecrypt(RTPsecure *srtp_decrypt, int index_call_ip_port, bool local) {
@@ -593,7 +635,9 @@ RTP::~RTP() {
 
 	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
 	if(raw.gfile || raw.init_done) {
-		jitterbuffer_fixed_flush(jb.channel_record);
+		if(jb.channel_record) {
+			jitterbuffer_fixed_flush(jb.channel_record);
+		}
 		__SYNC_LOCK(raw.gfile_lock);
 		FILE *tmp_gfileRAW = raw.gfile;
 		raw.gfile = NULL;
@@ -605,15 +649,22 @@ RTP::~RTP() {
 	#endif
 
 	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
-	ast_jb_destroy(jb.channel_fix1);
-	ast_jb_destroy(jb.channel_fix2);
-	ast_jb_destroy(jb.channel_adapt);
-	ast_jb_destroy(jb.channel_record);
-	delete jb.channel_fix1;
-	delete jb.channel_fix2;
-	delete jb.channel_adapt;
-	delete jb.channel_record;
-	delete jb.frame;
+	if(jb.channel_fix1) {
+		ast_jb_destroy(jb.channel_fix1);
+		delete jb.channel_fix1;
+	}
+	if(jb.channel_fix2) {
+		ast_jb_destroy(jb.channel_fix2);
+		delete jb.channel_fix2;
+	}
+	if(jb.channel_adapt) {
+		ast_jb_destroy(jb.channel_adapt);
+		delete jb.channel_adapt;
+	}
+	if(jb.channel_record) {
+		ast_jb_destroy(jb.channel_record);
+		delete jb.channel_record;
+	}
 
 	if(raw.gfile_buffer) {
 		delete [] raw.gfile_buffer;
@@ -686,7 +737,9 @@ const int RTP::get_payload_len() {
 /* flush jitterbuffer */
 void RTP::jitterbuffer_fixed_flush(struct ast_channel */*jchannel*/) {
 	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
-	jb_fixed_flush_deliver(jb.channel_record);
+	if(jb.channel_record) {
+		jb_fixed_flush_deliver(jb.channel_record);
+	}
 	#endif
 }
 
@@ -759,23 +812,13 @@ static inline bool rtp_pause_seq_ts_match(int seqno, u_int16_t last_seq, long fr
 		(int)(frame_ts - prev_ts) < packetization * 2);
 }
 
-static inline bool rtp_channel_has_rtp_pause(struct ast_channel *ch, const struct timeval &header_ts, int packetization) {
-	if(!ch || !ch->jb_reseted || !ast_jb_test(ch)) {
-		return false;
-	}
-	struct timeval next_ts = ast_tv_add_ms_fast(ch->last_ts, packetization);
-	int msdiff = ast_tvdiff_ms(header_ts, next_ts);
-	return (msdiff <= packetization * 10000 &&
-		msdiff >= opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap);
-}
-
 /* add silence to RTP stream from last packet time to current time which is in header->ts */
 void
 RTP::jt_tail(struct pcap_pkthdr *header) {
 
 	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
  
-	if(!ast_jb_test(jb.channel_record)) {
+	if(!jb.channel_record || !ast_jb_test(jb.channel_record)) {
 		// there is no ongoing recording, return
 		return;
 	}
@@ -840,21 +883,26 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 		}
 	}
  
+	struct ast_frame frame;
+	memset(&frame, 0, sizeof(frame));
+	frame.frametype = (enum ast_frame_type)jb.frametype;
+	frame.lastframetype = (enum ast_frame_type)jb.lastframetype;
+
 	if((save_audio || energylevels) && owner && owner->media.silencerecording) {
 		// skip recording 
-		jb.frame->skip = 1;
+		frame.skip = 1;
 	} else {
-		jb.frame->skip = 0;
+		frame.skip = 0;
 	}
 	struct timeval tsdiff;
-	jb.frame->len = media.packetization;
+	frame.len = media.packetization;
 	u_int32_t _last_ts;
-	rtp_scale_codec_ts(media.codec, getTimestamp(), pkt.last_ts, &jb.frame->ts, &_last_ts);
-	jb.frame->marker = getMarker();
-	jb.frame->seqno = getSeqNum();
+	rtp_scale_codec_ts(media.codec, getTimestamp(), pkt.last_ts, &frame.ts, &_last_ts);
+	frame.marker = getMarker();
+	frame.seqno = getSeqNum();
 	channel->codec = media.codec;
-	jb.frame->ignore = pkt.ignore;
-	memcpy(&jb.frame->delivery, &pkt.header_ts, sizeof(struct timeval));
+	frame.ignore = pkt.ignore;
+	memcpy(&frame.delivery, &pkt.header_ts, sizeof(struct timeval));
 
 	/* protect for endless loops (it cannot happen in theory but to be sure */
 	if(!rtp_check_packetization_valid(media.packetization, jb.pinformed, owner, getSSRC())) {
@@ -903,8 +951,8 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 			}
 			
 		}
-		jb.frame->data = pkt.payload_data;
-		jb.frame->datalen = pkt.payload_len > 0 ? pkt.payload_len : 0; /* ensure that datalen is never negative */
+		frame.data = pkt.payload_data;
+		frame.datalen = pkt.payload_len > 0 ? pkt.payload_len : 0; /* ensure that datalen is never negative */
 
 		if(media.codec == PAYLOAD_G723) {
 			// voipmonitor does not handle SID packets well (silence packets) it causes out of sync
@@ -922,49 +970,52 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 
 		if(!(pkt.payload_len == 0 && sverb.process_rtp_header)) {
 			if(media.codec == PAYLOAD_G729 and (pkt.payload_len <= (media.packetization == 10 ? 9 : 12))) {
-				jb.frame->frametype = AST_FRAME_DTMF;
-				jb.frame->marker = 1;
+				frame.frametype = AST_FRAME_DTMF;
+				jb.frametype = AST_FRAME_DTMF;
+				frame.marker = 1;
 			}
 			if((media.codec == PAYLOAD_AMR or media.codec == PAYLOAD_AMRWB or media.codec == PAYLOAD_EVS) and pkt.payload_len <= 7) {
-				jb.frame->frametype = AST_FRAME_DTMF;
-				jb.frame->marker = 1;
+				frame.frametype = AST_FRAME_DTMF;
+				jb.frametype = AST_FRAME_DTMF;
+				frame.marker = 1;
 			}
 		}
 	}
 
 	if(media.lastcng or jb.lastframetype == AST_FRAME_DTMF) {
-		jb.frame->marker = 1;
+		frame.marker = 1;
 	}
 
 	if(save_audio || energylevels || mos_lqo) {
 		channel->rawstream = raw.gfile;
 		if(id.iscaller) {
 			owner->media.codec_caller = media.codec;
-			owner->audio.buffer_data[0].set(&channel->audiobuf, jb.frame->seqno, id.ssrc, &pkt.header_ts);
+			owner->audio.buffer_data[0].set(&channel->audiobuf, frame.seqno, id.ssrc, &pkt.header_ts);
 		} else {
 			owner->media.codec_called = media.codec;
-			owner->audio.buffer_data[1].set(&channel->audiobuf, jb.frame->seqno, id.ssrc, &pkt.header_ts);
+			owner->audio.buffer_data[1].set(&channel->audiobuf, frame.seqno, id.ssrc, &pkt.header_ts);
 		}
 		if(pkt.payload_len > 0) {
-			channel->last_datalen = jb.frame->datalen;
+			channel->last_datalen = frame.datalen;
 		}
 	} else {
-		jb.frame->datalen = 0;
-		jb.frame->data = NULL;
+		frame.datalen = 0;
+		frame.data = NULL;
 		channel->rawstream = NULL;
 	}
 
 	if(!save_audio && !energylevels && !mos_lqo &&
 	   !channel->audiobuf && !channel->enable_save_energylevels &&
-	   jb.frame->frametype == AST_FRAME_VOICE) {
+	   frame.frametype == AST_FRAME_VOICE) {
 		channel->rawstream = NULL;
-		if(__builtin_expect(opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap && !jb.frame->marker, 0) &&
-		   rtp_pause_seq_ts_match(jb.frame->seqno, pkt.last_seq, jb.frame->ts, _last_ts, media.packetization) &&
-		   rtp_channel_has_rtp_pause(channel, pkt.header_ts, media.packetization)) {
-			jb.frame->marker = 1;
+		int rtp_pause_threshold_ms = 0;
+		if(opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap > 0 && !frame.marker &&
+		   rtp_pause_seq_ts_match(frame.seqno, pkt.last_seq, frame.ts, _last_ts, media.packetization)) {
+			rtp_pause_threshold_ms = opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap;
 		}
-		ast_jb_sim_step(channel, &pkt.header_ts, jb.frame->ts, media.packetization, jb.frame->seqno,
-				jb.frame->marker, jb.frame->lastframetype == AST_FRAME_VOICE, jb.frame->ignore, media.codec);
+		ast_jb_sim_step(channel, &pkt.header_ts, frame.ts, media.packetization, frame.seqno,
+				frame.marker, frame.lastframetype == AST_FRAME_VOICE, frame.ignore, media.codec,
+				rtp_pause_threshold_ms);
 		return;
 	}
 
@@ -977,14 +1028,14 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 	
 	if(!channel->jb_reseted) {
 		// initializing jitterbuffer 
-		if(save_audio || energylevels) {
-			jb.channel_record->jitter_max = jb.frame->len * 3; 
+		if((save_audio || energylevels) && jb.channel_record) {
+			jb.channel_record->jitter_max = frame.len * 3;
 		}
 		
 		ast_jb_empty_and_reset(channel);
 		channel->jb_reseted = 1;
 		memcpy(&channel->last_ts, &pkt.header_ts, sizeof(struct timeval));
-		ast_jb_put(channel, jb.frame, &pkt.header_ts);
+		ast_jb_put(channel, &frame, &pkt.header_ts);
 		this->clearAudioBuff(owner, channel);
 		return;
 	}
@@ -995,7 +1046,7 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 	if(msdiff > media.packetization * 10000) {
 		// difference is too big, reseting last_ts to current packet. If we dont check this it could happen to run while cycle endlessly
 		memcpy(&channel->last_ts, &pkt.header_ts, sizeof(struct timeval));
-		ast_jb_put(channel, jb.frame, &pkt.header_ts);
+		ast_jb_put(channel, &frame, &pkt.header_ts);
 		if(verbosity > 4) syslog(LOG_ERR, "big timestamp jump (msdiff:%d packetization: %d) in this file: %s\n", msdiff, media.packetization, files.gfilename);
 		this->clearAudioBuff(owner, channel);
 		return;
@@ -1008,7 +1059,7 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 	 */
 
 	// relative time difference calculated from packet sequence
-	u_int32_t sequencems = (jb.frame->seqno - pkt.last_seq) * media.packetization;
+	u_int32_t sequencems = (frame.seqno - pkt.last_seq) * media.packetization;
 
 	/* and now if there is bigger (lets say one second) timestamp difference (calculated from packet headers)
 	 * between two last packets and transit time is equel or smaller than sequencems (with 200ms toleration),
@@ -1024,31 +1075,31 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 			// check if the last frame was CNG or the last frame was DTMF - force mark bit
 			if(media.lastcng || jb.lastframetype == AST_FRAME_DTMF) {
 				if(verbosity > 4) printf("jitterbuffer: manually marking packet, msdiff(%d) > 1000 and transit (%Lf) <= ((sequencems(%u) + 200)\n", msdiff, transit, sequencems);
-				jb.frame->marker = 1;
+				frame.marker = 1;
 			}
 		}
 	}
 	
 	if(opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap &&
 	   msdiff >= opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap &&
-	   rtp_pause_seq_ts_match(jb.frame->seqno, pkt.last_seq, jb.frame->ts, _last_ts, media.packetization)) {
-		jb.frame->marker = 1;
+	   rtp_pause_seq_ts_match(frame.seqno, pkt.last_seq, frame.ts, _last_ts, media.packetization)) {
+		frame.marker = 1;
 	}
 
 	// fetch packet from jitterbuffer every 20 ms regardless on packet loss or delay
 	while( msdiff >= media.packetization )  {
-		if(jb.frame->marker or jb.lastframetype == AST_FRAME_DTMF) {
+		if(frame.marker or jb.lastframetype == AST_FRAME_DTMF) {
 			/* if last frame was marked or DTMF, ignore interpolated frames */
 			channel->last_loss_burst = 0;
 		}
 		ast_jb_get_and_deliver(channel, &channel->last_ts);
 		/* adding packetization time to last_ts time */ 
-		channel->last_ts = ast_tv_add_ms_fast(channel->last_ts, (int)jb.frame->len);
+		channel->last_ts = ast_tv_add_ms_fast(channel->last_ts, (int)frame.len);
 		msdiff -= media.packetization;
 	}
 
 	//printf("s[%u] codec[%d]\n",getSeqNum(), media.codec);
-	ast_jb_put(channel, jb.frame, &pkt.header_ts);
+	ast_jb_put(channel, &frame, &pkt.header_ts);
 	
 	this->clearAudioBuff(owner, channel);
 	
@@ -1065,9 +1116,9 @@ RTP::jitterbuffer_mos_all() {
 	if(media.codec == PAYLOAD_TELEVENT) return;
 
 	if(__builtin_expect(media.codec == PAYLOAD_G729 || media.codec == PAYLOAD_G723 || media.codec == PAYLOAD_AMR || media.codec == PAYLOAD_AMRWB || media.codec == PAYLOAD_EVS, 0)) {
-		if(opt_jitterbuffer_f1 > 0) jitterbuffer(jb.channel_fix1, false, false, false);
-		if(opt_jitterbuffer_f2 > 0) jitterbuffer(jb.channel_fix2, false, false, false);
-		if(opt_jitterbuffer_adapt > 0) jitterbuffer(jb.channel_adapt, false, false, false);
+		if(opt_jitterbuffer_f1 > 0 && jb.channel_fix1) jitterbuffer(jb.channel_fix1, false, false, false);
+		if(opt_jitterbuffer_f2 > 0 && jb.channel_fix2) jitterbuffer(jb.channel_fix2, false, false, false);
+		if(opt_jitterbuffer_adapt > 0 && jb.channel_adapt) jitterbuffer(jb.channel_adapt, false, false, false);
 		return;
 	}
 
@@ -1085,7 +1136,7 @@ RTP::jitterbuffer_mos_all() {
 	if(media.lastcng || jb.lastframetype == AST_FRAME_DTMF) {
 		base_marker = 1;
 	}
-	int last_is_voice = (jb.frame->lastframetype == AST_FRAME_VOICE);
+	int last_is_voice = (jb.lastframetype == AST_FRAME_VOICE);
 
 	struct ast_channel *ch1 = (opt_jitterbuffer_f1 > 0) ? jb.channel_fix1 : NULL;
 	struct ast_channel *ch2 = (opt_jitterbuffer_f2 > 0) ? jb.channel_fix2 : NULL;
@@ -1108,23 +1159,21 @@ RTP::jitterbuffer_mos_all() {
 		}
 	}
 
-	if(__builtin_expect(jb.frame->frametype != AST_FRAME_VOICE, 0)) {
+	if(__builtin_expect(jb.frametype != AST_FRAME_VOICE, 0)) {
 		if(ch1) jitterbuffer(ch1, false, false, false);
 		if(ch2) jitterbuffer(ch2, false, false, false);
 		if(ch3) jitterbuffer(ch3, false, false, false);
 		return;
 	}
 
-	char m1 = base_marker, m2 = base_marker, m3 = base_marker;
-	if(__builtin_expect(opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap && !base_marker, 0) &&
+	int rtp_pause_threshold_ms = 0;
+	if(opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap > 0 && !base_marker &&
 	   rtp_pause_seq_ts_match(seqno, pkt.last_seq, frame_ts, _last_ts, media.packetization)) {
-		if(rtp_channel_has_rtp_pause(ch1, pkt.header_ts, media.packetization)) m1 = 1;
-		if(rtp_channel_has_rtp_pause(ch2, pkt.header_ts, media.packetization)) m2 = 1;
-		if(rtp_channel_has_rtp_pause(ch3, pkt.header_ts, media.packetization)) m3 = 1;
+		rtp_pause_threshold_ms = opt_ignore_mos_degradation_in_rtp_pause_without_seq_gap;
 	}
 
 	ast_jb_sim_step_3(ch1, ch2, ch3, &pkt.header_ts, frame_ts, media.packetization, seqno,
-			  m1, m2, m3, last_is_voice, pkt.ignore, media.codec);
+			  base_marker, last_is_voice, pkt.ignore, media.codec, rtp_pause_threshold_ms);
 	#endif
 }
 #endif
@@ -1194,10 +1243,303 @@ RTP::process_dtmf_rfc2833() {
 //party in early media; the value is documented in config/voipmonitor.conf
 #define IVRDETECT_MIN_VOICE_MS 500
 
+bool RTP::processDsp(Call *owner, RTP *lastactivertp, u_int64_t pcap_header_us, struct pcap_pkthdr *header, const vmIP &saddr, const vmIP &daddr) {
+	bool do_fasdetect = opt_fasdetect && !id.iscaller && owner && owner->timing.connect_time_us &&
+			    (pkt.header_ts.tv_sec - TIME_US_TO_S(owner->timing.connect_time_us) < 10) &&
+			    pcap_header_us > owner->timing.connect_time_us;
+	bool do_energylevels = opt_save_energylevels && (!opt_energylevelheader[0] || (owner && owner->media.save_energylevels)) &&
+			       !energy.via_jb;
+	bool do_silencedetect = opt_silencedetect && this == lastactivertp;
+	bool do_silence_afteranswer = opt_silence_detect_after_answer && !id.iscaller &&
+				      owner && owner->timing.connect_time_us &&
+				      !owner->audio.silence_afteranswer_noise_start_us &&
+				      timing.last_packet_time_us > owner->timing.connect_time_us;
+	if(owner && (opt_inbanddtmf || opt_faxt30detect || do_silencedetect || opt_clippingdetect || do_fasdetect || do_silence_afteranswer || do_energylevels)
+	   && jb.frametype == AST_FRAME_VOICE && (media.codec == 0 || media.codec == 8) && pkt.payload_len > 0) {
+		int res;
+		if(!jb.DSP) {
+			jb.DSP = dsp_new();
+			if(jb.DSP) {
+				int features = 0;
+				if(opt_inbanddtmf) {
+					features |= DSP_FEATURE_DIGIT_DETECT;
+				}
+				if(opt_faxt30detect) {
+					features |= DSP_FEATURE_FAX_DETECT;
+				}
+				if(do_silencedetect) {
+					features |= DSP_FEATURE_SILENCE_SUPPRESS;
+				}
+				dsp_set_features(jb.DSP, features);
+			}
+		}
+
+		if(jb.DSP) {
+			if(do_fasdetect) {
+				dsp_set_feature(jb.DSP, DSP_FEATURE_CALL_PROGRESS);
+			} else {
+				dsp_clear_feature(jb.DSP, DSP_FEATURE_CALL_PROGRESS);
+			}
+			if(do_energylevels) {
+				dsp_set_feature(jb.DSP, DSP_FEATURE_ENERGYLEVEL);
+			} else {
+				dsp_clear_feature(jb.DSP, DSP_FEATURE_ENERGYLEVEL);
+			}
+			if(do_silencedetect || do_silence_afteranswer) {
+				dsp_set_feature(jb.DSP, DSP_FEATURE_SILENCE_SUPPRESS);
+			} else {
+				dsp_clear_feature(jb.DSP, DSP_FEATURE_SILENCE_SUPPRESS);
+			}
+		}
+
+		char event_digit;
+		int event_len;
+		short int sdata_stack[1024];
+		short int *sdata = (pkt.payload_len <= 1024) ? sdata_stack : new FILE_LINE(24008) short int[pkt.payload_len];
+		if(!sdata) {
+			syslog(LOG_ERR, "sdata malloc failed [%u]\n", (unsigned int)(pkt.payload_len * 2));
+			return(false);
+		}
+		if(media.codec == 0) {
+			for(int i = 0; i < pkt.payload_len; i++) {
+				sdata[i] = ULAW((unsigned char)pkt.payload_data[i]);
+				if(opt_clippingdetect && this == lastactivertp && ((abs(sdata[i])) >= 32124)) {
+					if(id.iscaller) {
+						owner->audio.caller_clipping_8k++;
+					} else {
+						owner->audio.called_clipping_8k++;
+					}
+				}
+			}
+		} else if(media.codec == 8) {
+			for(int i = 0; i < pkt.payload_len; i++) {
+				sdata[i] = ALAW((unsigned char)pkt.payload_data[i]);
+				if(opt_clippingdetect && this == lastactivertp && ((abs(sdata[i])) >= 32256)) {
+					if(id.iscaller) {
+						owner->audio.caller_clipping_8k++;
+					} else {
+						owner->audio.called_clipping_8k++;
+					}
+				}
+			}
+		}
+		if(opt_inbanddtmf || opt_faxt30detect || do_silencedetect || do_fasdetect || do_silence_afteranswer || do_energylevels) {
+			int silence0 = 0;
+			int totalsilence = 0;
+			int totalnoise = 0;
+			int res_call_progress = 0;
+			u_int16_t energylevel = 0;
+			jb.DSP->codec = media.codec;
+			res = dsp_process(jb.DSP, sdata, pkt.payload_len, &event_digit, &event_len, &silence0, &totalsilence, &totalnoise, &res_call_progress, &energylevel);
+			if(do_silencedetect) {
+				if(silence0) {
+					if(!silence.last_was_silence) {
+						silence.sum_changes++;
+					}
+					if(id.iscaller) {
+						owner->audio.caller_lastsilence += pkt.payload_len / 8;
+						owner->audio.caller_silence += pkt.payload_len / 8;
+					} else {
+						owner->audio.called_lastsilence += pkt.payload_len / 8;
+						owner->audio.called_silence += pkt.payload_len / 8;
+					}
+					silence.last_was_silence = true;
+				} else {
+					if(id.iscaller) {
+						owner->audio.caller_lastsilence = 0;
+						owner->audio.caller_noise += pkt.payload_len / 8;
+					} else {
+						owner->audio.called_lastsilence = 0;
+						owner->audio.called_noise += pkt.payload_len / 8;
+					}
+					silence.last_was_silence = false;
+				}
+			}
+			if(do_silence_afteranswer) {
+				if(!owner->audio.silence_afteranswer_rtp_seen) {
+					//guarded to avoid a per-packet store into the shared Call
+					owner->audio.silence_afteranswer_rtp_seen = true;
+				}
+				if(!silence0 && totalnoise >= SILENCE_AFTERANSWER_MIN_NOISE_MS) {
+					//dead air from the called party ended; backdate to the
+					//start of the noise run (totalnoise includes this packet)
+					u_int64_t prev_noise_us = totalnoise > pkt.payload_len / 8 ?
+								  TIME_MS_TO_US(totalnoise - pkt.payload_len / 8) : 0;
+					u_int64_t noise_start_us = timing.last_packet_time_us > prev_noise_us ?
+								   timing.last_packet_time_us - prev_noise_us : timing.last_packet_time_us;
+					if(noise_start_us <= owner->timing.connect_time_us) {
+						//noise run already in progress at connect - dead air is zero
+						//(+1 keeps the latch distinguishable from the unset 0)
+						noise_start_us = owner->timing.connect_time_us + 1;
+					}
+					owner->audio.silence_afteranswer_noise_start_us = noise_start_us;
+				}
+			}
+			if(res) {
+				if(opt_faxt30detect && (event_digit == 'f' || event_digit == 'e')) {
+					owner->fax.isfax = T30FAX;
+				} else if(opt_inbanddtmf && (res & DSP_PROCESS_RES_DTMF) && event_digit >= 20 && event_digit <= 127) {
+					owner->handle_dtmf(event_digit, ts2double(header->ts.tv_sec, header->ts.tv_usec), saddr, daddr, s_dtmf::inband);
+				}
+				if(do_fasdetect && (res & DSP_PROCESS_RES_CALL_PROGRESSS)) {
+					//update only on call progress events; other features
+					//(silencedetect, inbanddtmf, faxdetect) set res on ordinary
+					//packets and would wipe the flag after the last ring burst
+					owner->media.is_fas_detected = (res_call_progress == AST_CONTROL_RINGING) ? true : false;
+				}
+			}
+			if(do_energylevels) {
+				this->addEnergyLevel(energylevel, pkt.seq);
+			}
+		}
+
+		if(sdata != sdata_stack) {
+			delete [] sdata;
+		}
+	} else if(jb.DSP) {
+		dsp_free(jb.DSP);
+		jb.DSP = NULL;
+	}
+	return(true);
+}
+
+void RTP::processIvrDetect(Call *owner) {
+	// ivrdetect: voice without ringback in the called party early media (before 200 OK)
+	// own DSP instance - call progress / silence state of the shared DSP (fasdetect,
+	// silence_detect_after_answer, mosSilence) stays untouched
+	bool do_ivrdetect = opt_ivrdetect && !id.iscaller && owner &&
+			    !owner->audio.ivr_ringback_detected &&
+			    (!owner->timing.connect_time_us || timing.last_packet_time_us < owner->timing.connect_time_us);
+	if(do_ivrdetect && jb.frametype == AST_FRAME_VOICE &&
+	   (media.codec == PAYLOAD_PCMU || media.codec == PAYLOAD_PCMA) && pkt.payload_len > 0) {
+		if(!jb.DSP_ivr) {
+			jb.DSP_ivr = dsp_new();
+			//replaces the dsp_new defaults (digit detection would need the event arguments);
+			//ringing is the only call progress event enabled - talk / busy events
+			//would make the dsp switch call progress off
+			dsp_set_features(jb.DSP_ivr, DSP_PROGRESS_RINGING | DSP_FEATURE_SILENCE_SUPPRESS);
+		}
+		short int sdata_ivr_stack[1024];
+		short int *sdata_ivr = (pkt.payload_len <= 1024) ? sdata_ivr_stack : new FILE_LINE(0) short int[pkt.payload_len];
+		for(int i = 0; i < pkt.payload_len; i++) {
+			sdata_ivr[i] = media.codec == PAYLOAD_PCMU ? ULAW((unsigned char)pkt.payload_data[i]) : ALAW((unsigned char)pkt.payload_data[i]);
+		}
+		int silence_ivr = 0;
+		int res_call_progress_ivr = 0;
+		dsp_process(jb.DSP_ivr, sdata_ivr, pkt.payload_len, NULL, NULL, &silence_ivr, NULL, NULL, &res_call_progress_ivr, NULL);
+		if(sdata_ivr != sdata_ivr_stack) {
+			delete [] sdata_ivr;
+		}
+		int tstate_ivr = dsp_get_tstate(jb.DSP_ivr);
+		if(res_call_progress_ivr == AST_CONTROL_RINGING) {
+			owner->audio.ivr_ringback_detected = true;
+		} else if(!silence_ivr && tstate_ivr != DSP_TONE_STATE_RINGING &&
+			  tstate_ivr != DSP_TONE_STATE_BUSY && tstate_ivr != DSP_TONE_STATE_DIALTONE) {
+			owner->audio.ivr_voice_ms += pkt.payload_len / 8;
+			if(!owner->audio.ivr_voice_reached_us && owner->audio.ivr_voice_ms >= IVRDETECT_MIN_VOICE_MS) {
+				owner->audio.ivr_voice_reached_us = timing.last_packet_time_us;
+			}
+		}
+	} else if(!do_ivrdetect && jb.DSP_ivr) {
+		dsp_free(jb.DSP_ivr);
+		jb.DSP_ivr = NULL;
+	}
+}
+
+#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
+void RTP::openRawRecordingFiles(Call *owner, unsigned char *data, iphdr2 *header_ip, unsigned len, struct pcap_pkthdr *header, bool save_audio, bool energylevels, bool mos_lqo) {
+	/* open file for raw codec */
+	if(raw.gfile || raw.init_done) {
+		if(jb.channel_record) {
+			jitterbuffer_fixed_flush(jb.channel_record);
+			ast_jb_empty_and_reset(jb.channel_record);
+			ast_jb_destroy(jb.channel_record);
+		}
+		__SYNC_LOCK(raw.gfile_lock);
+		FILE *tmp_gfileRAW = raw.gfile;
+		raw.gfile = NULL;
+		__SYNC_UNLOCK(raw.gfile_lock);
+		if(tmp_gfileRAW) {
+			fclose(tmp_gfileRAW);
+		}
+	} else {
+		/* look for the last RTP stream belonging to this direction and let jitterbuffer put silence
+		 * which fills potentionally gap between this and previouse RTP so it will stay in sync with
+		 * the other direction of call
+		 */
+		RTP *prevrtp = (RTP*)(owner->rtp.prev[id.iscaller]);
+		if(prevrtp && prevrtp != this) {
+			prevrtp->pkt.ignore = 1;
+			prevrtp->pkt.data = data;
+			prevrtp->pkt.header_ip = header_ip;
+			prevrtp->pkt.len = len;
+			prevrtp->pkt.header_ts = pkt.header_ts;
+			prevrtp->media.codec = prevrtp->media.prev_codec;
+			prevrtp->jitterbuffer(prevrtp->ensureRecordChannel(), save_audio, energylevels, mos_lqo);
+		}
+	}
+	unsigned long raw_unique = getTimestamp();
+	if(save_audio || mos_lqo) {
+		char raw_filename[1024 + 100];
+		snprintf(raw_filename, sizeof(raw_filename), "%s.%d.%lu.%d.%ld.%ld.raw", files.basefilename, sdp.ssrc_index, raw_unique, media.codec, header->ts.tv_sec, header->ts.tv_usec);
+		FILE *new_gfileRAW = NULL;
+		for(int passOpen = 0; passOpen < 2; passOpen++) {
+			if(passOpen == 1) {
+				char *pointToLastDirSeparator = strrchr(raw_filename, '/');
+				if(pointToLastDirSeparator) {
+					*pointToLastDirSeparator = 0;
+					spooldir_mkdir(raw_filename);
+					*pointToLastDirSeparator = '/';
+				} else {
+					break;
+				}
+			}
+			new_gfileRAW = fopen(raw_filename, "w");
+			if(new_gfileRAW) {
+				spooldir_file_chmod_own(raw_filename);
+				break;
+			}
+		}
+		if(!raw.gfile_buffer) {
+			raw.gfile_buffer = new FILE_LINE(24007) char[32768];
+			if(raw.gfile_buffer == NULL) {
+				syslog(LOG_ERR, "Cannot allocate memory for gfileRAW_buffer - low memory this is FATAL");
+				exit(2);
+			}
+		}
+		if(!new_gfileRAW) {
+			syslog(LOG_ERR, "Cannot open file %s for writing: %s\n", raw_filename, strerror(errno));
+		} else if(raw.gfile_buffer) {
+			setvbuf(new_gfileRAW, raw.gfile_buffer, _IOFBF, 32768);
+		}
+		__SYNC_LOCK(raw.gfile_lock);
+		raw.gfile = new_gfileRAW;
+		__SYNC_UNLOCK(raw.gfile_lock);
+
+		/* write file info to "playlist" */
+		char rawinfo_filename[1024 + 100];
+		snprintf(rawinfo_filename, sizeof(rawinfo_filename), "%s.rawInfo", files.basefilename);
+		owner->rtp.iscaller_consecutive[id.iscaller] = 0;
+		bool gfileRAWInfo_exists = file_exists(rawinfo_filename);
+		FILE *gfileRAWInfo = fopen(rawinfo_filename, "a");
+		if(gfileRAWInfo) {
+			if(!gfileRAWInfo_exists) {
+				spooldir_file_chmod_own(rawinfo_filename);
+			}
+			fprintf(gfileRAWInfo, "%d:%lu:%d:%d:%ld:%ld:%d\n", sdp.ssrc_index, raw_unique, media.codec, sdp.frame_size, header->ts.tv_sec, header->ts.tv_usec, sdp.bit_rate);
+			fclose(gfileRAWInfo);
+		} else {
+			syslog(LOG_ERR, "Cannot open file %s.rawInfo for writing\n", files.basefilename);
+		}
+	}
+	raw.init_done = true;
+}
+#endif
+
 /* read rtp packet */
 bool RTP::read(CallBranch *c_branch,
-	       unsigned char* data, iphdr2 *header_ip, unsigned *len, struct pcap_pkthdr *header, vmIP saddr, vmIP daddr, vmPort sport, vmPort dport,
-	       int sensor_id, vmIP sensor_ip, char *ifname, bool *decrypt_ok, volatile int8_t *decrypt_sync) {
+	       unsigned char* data, iphdr2 *header_ip, unsigned *len, struct pcap_pkthdr *header, const vmIP &saddr, const vmIP &daddr, vmPort sport, vmPort dport,
+	       int sensor_id, const vmIP &sensor_ip, char *ifname, bool *decrypt_ok, volatile int8_t *decrypt_sync) {
  
 	if(if_unlikely(link.stopReadProcessing)) {
 		return(false);
@@ -1207,14 +1549,16 @@ bool RTP::read(CallBranch *c_branch,
 	pkt.header_ip = header_ip;
 	pkt.len = *len;
 	pkt.header_ts = header->ts;
-	id.saddr = saddr;
-	id.daddr = daddr;
-	id.dport = dport;
-	id.sport = sport;
+	if(if_unlikely(!eqAddrPort(saddr, daddr, sport, dport))) {
+		id.saddr = saddr;
+		id.daddr = daddr;
+		id.dport = dport;
+		id.sport = sport;
+	}
 	pkt.ignore = 0;
 	pkt.resetgraph = 0;
 	
-	if(if_likely(media.codec != -1 && media.codec != 13 && media.codec != 19 && media.codec != PAYLOAD_TELEVENT && !is_video())) {
+	if(if_unlikely(!media.had_audio) && media.codec != -1 && media.codec != 13 && media.codec != 19 && media.codec != PAYLOAD_TELEVENT && !is_video()) {
 		media.had_audio = true;
 	}
 
@@ -1250,8 +1594,8 @@ bool RTP::read(CallBranch *c_branch,
 
 	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
 	extern bool opt_receiver_check_id_sensor;
-	if(if_unlikely(opt_receiver_check_id_sensor && ((diag.sensor_id >= 0 && diag.sensor_id != sensor_id) ||
-	   (diag.sensor_ip.isSet() && diag.sensor_ip != sensor_ip)))) {
+	if(if_unlikely(opt_receiver_check_id_sensor && ((id.sensor_id >= 0 && id.sensor_id != sensor_id) ||
+	   (id.sensor_ip.isSet() && id.sensor_ip != sensor_ip)))) {
 		if(!owner || !owner->proc.rtp_from_multiple_sensors) {
 			extern bool opt_disable_rtp_warning;
 			if(!opt_disable_rtp_warning) {
@@ -1259,7 +1603,7 @@ bool RTP::read(CallBranch *c_branch,
 				if(actTime - 1000 > diag.lastTimeSyslog) {
 					syslog(LOG_NOTICE, "warning - packet from sensor (%i/%s) in RTP created for sensor (%i/%s) - call %s", 
 					       sensor_id, sensor_ip.isSet() ? sensor_ip.getString().c_str() : "-", 
-					       diag.sensor_id, diag.sensor_ip.isSet() ? diag.sensor_ip.getString().c_str() : "-",
+					       id.sensor_id, id.sensor_ip.isSet() ? id.sensor_ip.getString().c_str() : "-",
 					       owner->fbasename);
 					diag.lastTimeSyslog = actTime;
 				}
@@ -1363,17 +1707,17 @@ bool RTP::read(CallBranch *c_branch,
 		opt_saveRAW || opt_savewav_force || 
 		(owner && 
 		 (enable_audio_any(owner) ||
-		  owner->audio.buffer_data[0].audiobuffer || owner->audio.buffer_data[1].audiobuffer));
+		  ATOMIC_LOAD(owner->proc.has_listening_audio)));
 	bool energylevels = 
 		opt_save_energylevels && (!opt_energylevelheader[0] || (owner && owner->media.save_energylevels));
 	bool mos_lqo = 
 		owner &&
 		((owner->flags & FLAG_RUNAMOSLQO) || (owner->flags & FLAG_RUNBMOSLQO)) &&
-		(owner->timing.connect_time_us && getTimeUS(header) > owner->timing.connect_time_us);
+		(owner->timing.connect_time_us && pcap_header_us > owner->timing.connect_time_us);
 	bool use_channel_record =
 		((save_audio || energylevels) &&
 		 (!opt_saveaudio_answeronly ||
-		  (owner && owner->timing.connect_time_us && getTimeUS(header) > owner->timing.connect_time_us))) ||
+		  (owner && owner->timing.connect_time_us && pcap_header_us > owner->timing.connect_time_us))) ||
 		mos_lqo;
 	#endif
 	
@@ -1459,8 +1803,7 @@ bool RTP::read(CallBranch *c_branch,
 		   stats.received <= (unsigned)opt_srtp_rtp_verify_tag_max_attempts && is_unencrypted_payload(pkt.payload_data, pkt.payload_len)) {
 			srtp.probably_unencrypted_payload = true;
 		}
-		if(owner && owner->dtls.ctx &&
-		   sverb.dtls && ssl_sessionkey_enable()) {
+		if(if_unlikely(sverb.dtls && owner && owner->dtls.ctx && ssl_sessionkey_enable())) {
 			if(!owner->dtls.ctx->debug_flags[0]) {
 				string log_str;
 				log_str += string("error (potentialy missing srtp_decrypt instance) decrypt_rtp for call: ") + (owner ? owner->id.call_id : "unknown");
@@ -1509,7 +1852,7 @@ bool RTP::read(CallBranch *c_branch,
 			u_int64_t actTime = getTimeMS();
 			if(actTime - 1000 > diag.lastTimeSyslog) {
 				syslog(LOG_NOTICE, "warning - bad packet order (%" int_64_format_prefix "lu us) in RTP::read (seq/lastseq: %u/%u, ifname/lastifname: %s/%s, sensor/lastsenspor: %i/%i)- packet ignored",
-				       getTimeUS(timing._last_ts) - getTimeUS(header),
+				       getTimeUS(timing._last_ts) - pcap_header_us,
 				       pkt.seq, pkt.last_seq,
 				       ifname && ifname[0] ? ifname : "--", diag._last_ifname[0] ? diag._last_ifname : "--",
 				       sensor_id, diag._last_sensor_id);
@@ -1608,19 +1951,7 @@ bool RTP::read(CallBranch *c_branch,
 			// there was packet loss but the timestamp is like there was no packet loss 
 
 			pkt.resetgraph = true;
-
-			if(opt_jitterbuffer_adapt > 0) {
-				ast_jb_empty_and_reset(jb.channel_adapt);
-				ast_jb_destroy(jb.channel_adapt);
-			}
-			if(opt_jitterbuffer_f1 > 0) {
-				ast_jb_empty_and_reset(jb.channel_fix1);
-				ast_jb_destroy(jb.channel_fix1);
-			}
-			if(opt_jitterbuffer_f2 > 0) {
-				ast_jb_empty_and_reset(jb.channel_fix2);
-				ast_jb_destroy(jb.channel_fix2);
-			}
+			resetMosJitterbuffers();
 
 			forcemark.mark = _forcemark_diff_seq;
 		} else {
@@ -1628,7 +1959,7 @@ bool RTP::read(CallBranch *c_branch,
 			   ROT_SEQ(pkt.last_seq + 2) == pkt.seq) {
 				int64_t delta = (int64_t)((getTimestamp() - s.lastTimeStamp)/(media.samplerate/1000.0)*1000);
 				if(delta > opt_jitter_forcemark_delta_threshold * 1000ll) {
-					int64_t transit = ((int64_t)(getTimeUS(pkt.header_ts) - getTimeUS(s.lastTimeRec)) - (int64_t)((getTimestamp() - s.lastTimeStamp)/(media.samplerate/1000.0)*1000));
+					int64_t transit = ((int64_t)(pcap_header_us - getTimeUS(s.lastTimeRec)) - (int64_t)((getTimestamp() - s.lastTimeStamp)/(media.samplerate/1000.0)*1000));
 					if((transit >= 0 ? transit : -transit) < opt_jitter_forcemark_transit_threshold * 1000ll) {
 						forcemark.mark = _forcemark_diff_seq;
 					}
@@ -1642,16 +1973,12 @@ bool RTP::read(CallBranch *c_branch,
 	}
 	#endif
 
-	unsigned int *lastssrc = NULL;
 	RTP *lastrtp = NULL;
 	RTP *lastactivertp = NULL;
 	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
 	bool diffSsrcInEqAddrPort = false;
 	#endif
 	if(owner) {
-		lastssrc = id.iscaller ?
-			(owner->rtp.last_caller ? &owner->rtp.last_caller->id.ssrc : NULL) :
-			(owner->rtp.last_called ? &owner->rtp.last_called->id.ssrc : NULL);
 		lastrtp = id.iscaller ?
 			owner->rtp.last_caller :
 			owner->rtp.last_called;
@@ -1659,9 +1986,8 @@ bool RTP::read(CallBranch *c_branch,
 			owner->rtp.last_active_caller :
 			owner->rtp.last_active_called;
 		#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
-		if(opt_check_diff_ssrc_on_same_ip_port) {
-			diffSsrcInEqAddrPort = lastssrc and *lastssrc != id.ssrc and 
-					       lastrtp and this->eqAddrPort(lastrtp);
+		if(opt_check_diff_ssrc_on_same_ip_port && lastrtp && lastrtp != this) {
+			diffSsrcInEqAddrPort = (lastrtp->id.ssrc != id.ssrc) && this->eqAddrPort(lastrtp);
 		}
 		#endif
 	}
@@ -1693,7 +2019,7 @@ bool RTP::read(CallBranch *c_branch,
 	// if packet has Mark bit OR last frame was not dtmf and current frame is voice and last ssrc is different then current ssrc packet AND (last RTP saddr == current RTP saddr)  - reset
 	if(getMarker() or
 	   (diffSsrcInEqAddrPort and !(jb.lastframetype == AST_FRAME_DTMF and media.codec != PAYLOAD_TELEVENT))) {
-		if(sverb.graph) printf("rtp[%p] mark[%u] lastframetype[%u] codec[%u] lastssrc[%x] ssrc[%x] iscaller[%u] lastframetype[%u][%u] codec[%u]\n", this, getMarker(), jb.lastframetype, media.codec, (lastssrc ? *lastssrc : 0), id.ssrc, id.iscaller, jb.lastframetype, AST_FRAME_DTMF, media.codec);
+		if(sverb.graph) printf("rtp[%p] mark[%u] lastframetype[%u] codec[%u] lastssrc[%x] ssrc[%x] iscaller[%u] lastframetype[%u][%u] codec[%u]\n", this, getMarker(), jb.lastframetype, media.codec, (lastrtp ? lastrtp->id.ssrc : 0), id.ssrc, id.iscaller, jb.lastframetype, AST_FRAME_DTMF, media.codec);
 
 		pkt.resetgraph = true;
 
@@ -1716,18 +2042,7 @@ bool RTP::read(CallBranch *c_branch,
 
 		if(!(jb.lastframetype == AST_FRAME_DTMF and media.codec != PAYLOAD_TELEVENT) and diffSsrcInEqAddrPort) {
 			// reset jitter if ssrc changed
-			if(opt_jitterbuffer_adapt > 0) {
-				ast_jb_empty_and_reset(jb.channel_adapt);
-				ast_jb_destroy(jb.channel_adapt);
-			}
-			if(opt_jitterbuffer_f1 > 0) {
-				ast_jb_empty_and_reset(jb.channel_fix1);
-				ast_jb_destroy(jb.channel_fix1);
-			}
-			if(opt_jitterbuffer_f2 > 0) {
-				ast_jb_empty_and_reset(jb.channel_fix2);
-				ast_jb_destroy(jb.channel_fix2);
-			}
+			resetMosJitterbuffers();
 		}
 		//reset silence DSP
 		if(jb.DSP) {
@@ -1737,18 +2052,7 @@ bool RTP::read(CallBranch *c_branch,
 
 	if(jb.lastframetype == AST_FRAME_DTMF and media.codec != PAYLOAD_TELEVENT) {
 		// last frame was DTMF and now we have voice. Reset jitterbuffers (case 338f884b17f9e5de6c830c237dcc09dd) 
-		if(opt_jitterbuffer_adapt > 0) {
-			ast_jb_empty_and_reset(jb.channel_adapt);
-			ast_jb_destroy(jb.channel_adapt);
-		}
-		if(opt_jitterbuffer_f1 > 0) {
-			ast_jb_empty_and_reset(jb.channel_fix1);
-			ast_jb_destroy(jb.channel_fix1);
-		}
-		if(opt_jitterbuffer_f2 > 0) {
-			ast_jb_empty_and_reset(jb.channel_fix2);
-			ast_jb_destroy(jb.channel_fix2);
-		}
+		resetMosJitterbuffers();
 		//reset silence DSP
 		if(jb.DSP) {
 			memcpy(jb.DSP->last_interval_loss_hist, jb.DSP->loss_hist, sizeof(unsigned short int) * 32);
@@ -1820,18 +2124,7 @@ bool RTP::read(CallBranch *c_branch,
 		// on reinvite (which indicates forcemark.by_owner completely reset rtp jitterbuffer simulator and 
 		// there are cases where on reinvite rtp stream stops and there is gap in rtp sequence and timestamp but 
 		// since it was reinvite the stream just continues as expected
-		if(opt_jitterbuffer_adapt > 0) {
-			ast_jb_empty_and_reset(jb.channel_adapt);
-			ast_jb_destroy(jb.channel_adapt);
-		}
-		if(opt_jitterbuffer_f1 > 0) {
-			ast_jb_empty_and_reset(jb.channel_fix1);
-			ast_jb_destroy(jb.channel_fix1);
-		}
-		if(opt_jitterbuffer_f2 > 0) {
-			ast_jb_empty_and_reset(jb.channel_fix2);
-			ast_jb_destroy(jb.channel_fix2);
-		}
+		resetMosJitterbuffers();
 
 		forcemark.by_owner = false;
 		forcemark.mark = _forcemark_sip_sdp;
@@ -1859,11 +2152,9 @@ bool RTP::read(CallBranch *c_branch,
 	}
 	
 	// codec changed 
-	RTP *laststream = id.iscaller ? owner->rtp.last_caller : owner->rtp.last_called;
-
 	bool doInitRaw = false;
 	if(media.defer_codec_change or 
-	    (owner->rtp.iscaller_consecutive[id.iscaller] >= 5 and owner->rtp.lastraw[id.iscaller] != this and (lastssrc and *lastssrc != id.ssrc and (laststream and laststream->id.daddr == id.daddr))) or
+	    (owner->rtp.lastraw[id.iscaller] != this and owner->rtp.iscaller_consecutive[id.iscaller] >= 5 and (lastrtp and lastrtp->id.ssrc != id.ssrc and lastrtp->id.daddr == id.daddr)) or
 	   (curpayload != media.prev_payload and 
 	    media.codec != PAYLOAD_TELEVENT and 
 	    (media.prev_codec != PAYLOAD_TELEVENT or !media.codecchanged) and 
@@ -1927,100 +2218,17 @@ bool RTP::read(CallBranch *c_branch,
 		}
 	}
 
-	if(use_channel_record &&
-	   (doInitRaw || (raw.need_init_for_channel_record && !raw.init_done))) {
-		//if(verbosity > 0) syslog(LOG_ERR, "converting WAV! [%u]\n", owner->flags);
-		/* open file for raw codec */
-		if(raw.gfile || raw.init_done) {
-			jitterbuffer_fixed_flush(jb.channel_record);
-			ast_jb_empty_and_reset(jb.channel_record);
-			ast_jb_destroy(jb.channel_record);
-			__SYNC_LOCK(raw.gfile_lock);
-			FILE *tmp_gfileRAW = raw.gfile;
-			raw.gfile = NULL;
-			__SYNC_UNLOCK(raw.gfile_lock);
-			if(tmp_gfileRAW) {
-				fclose(tmp_gfileRAW);
-			}
-		} else {
-			/* look for the last RTP stream belonging to this direction and let jitterbuffer put silence 
-			 * which fills potentionally gap between this and previouse RTP so it will stay in sync with
-			 * the other direction of call 
-			 */
-			RTP *prevrtp = (RTP*)(owner->rtp.prev[id.iscaller]);
-			if(prevrtp && prevrtp != this) {
-				prevrtp->pkt.ignore = 1; 
-				prevrtp->pkt.data = data; 
-				prevrtp->pkt.header_ip = header_ip; 
-				prevrtp->pkt.len = *len;
-				prevrtp->pkt.header_ts = pkt.header_ts;
-				prevrtp->media.codec = prevrtp->media.prev_codec;
-				prevrtp->jitterbuffer(prevrtp->jb.channel_record, save_audio, energylevels, mos_lqo);
-			}
-		}
-		unsigned long raw_unique = getTimestamp();
-		if(save_audio || mos_lqo) {
-			char raw_filename[1024 + 100];
-			snprintf(raw_filename, sizeof(raw_filename), "%s.%d.%lu.%d.%ld.%ld.raw", files.basefilename, sdp.ssrc_index, raw_unique, media.codec, header->ts.tv_sec, header->ts.tv_usec);
-			FILE *new_gfileRAW = NULL;
-			for(int passOpen = 0; passOpen < 2; passOpen++) {
-				if(passOpen == 1) {
-					char *pointToLastDirSeparator = strrchr(raw_filename, '/');
-					if(pointToLastDirSeparator) {
-						*pointToLastDirSeparator = 0;
-						spooldir_mkdir(raw_filename);
-						*pointToLastDirSeparator = '/';
-					} else {
-						break;
-					}
-				}
-				new_gfileRAW = fopen(raw_filename, "w");
-				if(new_gfileRAW) {
-					spooldir_file_chmod_own(raw_filename);
-					break;
-				}
-			}
-			if(!raw.gfile_buffer) {
-				raw.gfile_buffer = new FILE_LINE(24007) char[32768];
-				if(raw.gfile_buffer == NULL) {
-					syslog(LOG_ERR, "Cannot allocate memory for gfileRAW_buffer - low memory this is FATAL");
-					exit(2);
-				}
-			}
-			if(!new_gfileRAW) {
-				syslog(LOG_ERR, "Cannot open file %s for writing: %s\n", raw_filename, strerror (errno));
-			} else if(raw.gfile_buffer) {
-				setvbuf(new_gfileRAW, raw.gfile_buffer, _IOFBF, 32768);
-			}
-			__SYNC_LOCK(raw.gfile_lock);
-			raw.gfile = new_gfileRAW;
-			__SYNC_UNLOCK(raw.gfile_lock);
-			
-			/* write file info to "playlist" */
-			char rawinfo_filename[1024 + 100];
-			snprintf(rawinfo_filename, sizeof(rawinfo_filename), "%s.rawInfo", files.basefilename);
-			owner->rtp.iscaller_consecutive[id.iscaller] = 0;
-			bool gfileRAWInfo_exists = file_exists(rawinfo_filename);
-			FILE *gfileRAWInfo = fopen(rawinfo_filename, "a");
-			if(gfileRAWInfo) {
-				if(!gfileRAWInfo_exists) {
-					spooldir_file_chmod_own(rawinfo_filename);
-				}
-				fprintf(gfileRAWInfo, "%d:%lu:%d:%d:%ld:%ld:%d\n", sdp.ssrc_index, raw_unique, media.codec, sdp.frame_size, header->ts.tv_sec, header->ts.tv_usec, sdp.bit_rate);
-				fclose(gfileRAWInfo);
-			} else {
-				syslog(LOG_ERR, "Cannot open file %s.rawInfo for writing\n", files.basefilename);
-			}
-		}
-		raw.init_done = true;
+	if(if_unlikely(use_channel_record &&
+		       (doInitRaw || (raw.need_init_for_channel_record && !raw.init_done)))) {
+		openRawRecordingFiles(owner, data, header_ip, *len, header, save_audio, energylevels, mos_lqo);
 	}
 
-	if(owner->rtp.lastraw[id.iscaller] != this) {
+	if(if_unlikely(owner->rtp.lastraw[id.iscaller] != this)) {
 		owner->rtp.iscaller_consecutive[id.iscaller] = 0;
-	} else {
+		owner->rtp.lastraw[id.iscaller] = this;
+	} else if(if_unlikely(owner->rtp.iscaller_consecutive[id.iscaller] < 5)) {
 		owner->rtp.iscaller_consecutive[id.iscaller]++;
 	}
-	owner->rtp.lastraw[id.iscaller] = this;
 
 
 	if(media.first_codec < 0 && media.codec != PAYLOAD_TELEVENT && media.codec != 13 && media.codec != 19) {
@@ -2032,11 +2240,10 @@ bool RTP::read(CallBranch *c_branch,
 	}
 
 	if(media.codec == PAYLOAD_TELEVENT) {
-		jb.frame->frametype = AST_FRAME_DTMF;
+		jb.frametype = AST_FRAME_DTMF;
 	} else {
-		jb.frame->frametype = AST_FRAME_VOICE;
+		jb.frametype = AST_FRAME_VOICE;
 	}
-	jb.frame->lastframetype = (enum ast_frame_type)(jb.lastframetype);
 
 	if(if_unlikely(media.packetization_iterator == 0 || media.packetization_iterator == 1)) {
 		// we dont know packetization yet. Behave differently n G723 codec 
@@ -2127,9 +2334,8 @@ bool RTP::read(CallBranch *c_branch,
 				break;
 			}
 
-			jb.channel_fix1->packetization = media.default_packetization = 
-				jb.channel_fix2->packetization = jb.channel_adapt->packetization = 
-				jb.channel_record->packetization = media.packetization = apacketization;
+			media.default_packetization = media.packetization = apacketization;
+			setChannelsPacketization(apacketization);
 
 			if(media.packetization >= 10) {
 				if(verbosity > 3) printf("packetization:[%d] ssrc[%x]\n", media.packetization, getSSRC());
@@ -2144,44 +2350,45 @@ bool RTP::read(CallBranch *c_branch,
 
 		/* for recording, we cannot loose any packet */
 		if(use_channel_record) {
+			struct ast_channel *record_channel = ensureRecordChannel();
 			if(media.packetization < 10) {
 				if(curpayload == PAYLOAD_G729) {
 					// if G729 packet len is 20, packet len is 20ms. In other cases - will be added later (do not have 40ms packetizations samples right now)
 					if(pkt.payload_len == 60) {
-						media.packetization = jb.channel_record->packetization = 60;
+						media.packetization = record_channel->packetization = 60;
 					} else if(pkt.payload_len == 50) {
-						media.packetization = jb.channel_record->packetization = 50;
+						media.packetization = record_channel->packetization = 50;
 					} else if(pkt.payload_len == 40) {
-						media.packetization = jb.channel_record->packetization = 40;
+						media.packetization = record_channel->packetization = 40;
 					} else if(pkt.payload_len == 30) {
-						media.packetization = jb.channel_record->packetization = 30;
+						media.packetization = record_channel->packetization = 30;
 					} else if(pkt.payload_len == 20) {
-						media.packetization = jb.channel_record->packetization = 20;
+						media.packetization = record_channel->packetization = 20;
 					} else if(pkt.payload_len == 10) {
-						media.packetization = jb.channel_record->packetization = 10;
+						media.packetization = record_channel->packetization = 10;
 					} else {
-						media.packetization = jb.channel_record->packetization = media.default_packetization;
+						media.packetization = record_channel->packetization = media.default_packetization;
 					}
 				} else if(media.codec == PAYLOAD_ILBC) {
 					if(pkt.payload_len % 50 == 0) {
-						media.packetization = jb.channel_record->packetization = 30 * pkt.payload_len / 50;
+						media.packetization = record_channel->packetization = 30 * pkt.payload_len / 50;
 					} else {
-						media.packetization = jb.channel_record->packetization = media.default_packetization;
+						media.packetization = record_channel->packetization = media.default_packetization;
 					}
 				} else if(curpayload == PAYLOAD_G723) {
 					if(pkt.payload_len == 24) {
-						media.packetization = jb.channel_record->packetization = 30;
+						media.packetization = record_channel->packetization = 30;
 					} else if(pkt.payload_len == 24*2) {
-						media.packetization = jb.channel_record->packetization = 60;
+						media.packetization = record_channel->packetization = 60;
 					} else if(pkt.payload_len == 24*3) {
-						media.packetization = jb.channel_record->packetization = 90;
+						media.packetization = record_channel->packetization = 90;
 					}
 				} else {
-					media.packetization = jb.channel_record->packetization = media.default_packetization;
+					media.packetization = record_channel->packetization = media.default_packetization;
 				}
 			}
 			if(checkDuplChannelRecordSeq(pkt.seq)) {
-				jitterbuffer(jb.channel_record, save_audio, energylevels, mos_lqo);
+				jitterbuffer(record_channel, save_audio, energylevels, mos_lqo);
 			}
 		}
 	} else if(media.packetization_iterator == 1) {
@@ -2223,20 +2430,22 @@ bool RTP::read(CallBranch *c_branch,
 
 				/* for recording, we cannot loose any packet */
 				if(use_channel_record) {
-					media.packetization = jb.channel_record->packetization = media.default_packetization;
+					struct ast_channel *record_channel = ensureRecordChannel();
+					media.packetization = record_channel->packetization = media.default_packetization;
 					if(checkDuplChannelRecordSeq(pkt.seq)) {
-						jitterbuffer(jb.channel_record, save_audio, energylevels, mos_lqo);
+						jitterbuffer(record_channel, save_audio, energylevels, mos_lqo);
 					}
 				}
 			} else {
 				media.packetization_iterator++;
-				jb.channel_fix1->packetization = jb.channel_fix2->packetization = jb.channel_adapt->packetization = jb.channel_record->packetization = media.packetization;
+				setChannelsPacketization(media.packetization);
 				if(verbosity > 3) printf("[%x] packetization:[%d]\n", getSSRC(), media.packetization);
 
 				jitterbuffer_mos_all();
 				if(use_channel_record) {
+					struct ast_channel *record_channel = ensureRecordChannel();
 					if(checkDuplChannelRecordSeq(pkt.seq)) {
-						jitterbuffer(jb.channel_record, save_audio, energylevels, mos_lqo);
+						jitterbuffer(record_channel, save_audio, energylevels, mos_lqo);
 					}
 				}
 			}
@@ -2244,43 +2453,44 @@ bool RTP::read(CallBranch *c_branch,
 			media.packetization_iterator = 0;
 			/* for recording, we cannot loose any packet */
 			if(use_channel_record) {
+				struct ast_channel *record_channel = ensureRecordChannel();
 				if(curpayload == PAYLOAD_G729) {
 					// if G729 packet len is 20, packet len is 20ms. In other cases - will be added later (do not have 40ms packetizations samples right now)
 					if(pkt.payload_len == 60) {
-						media.packetization = jb.channel_record->packetization = 60;
+						media.packetization = record_channel->packetization = 60;
 					} else if(pkt.payload_len == 50) {
-						media.packetization = jb.channel_record->packetization = 50;
+						media.packetization = record_channel->packetization = 50;
 					} else if(pkt.payload_len == 40) {
-						media.packetization = jb.channel_record->packetization = 40;
+						media.packetization = record_channel->packetization = 40;
 					} else if(pkt.payload_len == 30) {
-						media.packetization = jb.channel_record->packetization = 30;
+						media.packetization = record_channel->packetization = 30;
 					} else if(pkt.payload_len == 20) {
-						media.packetization = jb.channel_record->packetization = 20;
+						media.packetization = record_channel->packetization = 20;
 					} else if(pkt.payload_len == 10) {
-						media.packetization = jb.channel_record->packetization = 10;
+						media.packetization = record_channel->packetization = 10;
 					} else {
-						media.packetization = jb.channel_record->packetization = media.default_packetization;
+						media.packetization = record_channel->packetization = media.default_packetization;
 					}
 				} else if(media.codec == PAYLOAD_ILBC) {
 					if(pkt.payload_len % 50 == 0) {
-						media.packetization = jb.channel_record->packetization = 30 * pkt.payload_len / 50;
+						media.packetization = record_channel->packetization = 30 * pkt.payload_len / 50;
 					} else {
-						media.packetization = jb.channel_record->packetization = media.default_packetization;
+						media.packetization = record_channel->packetization = media.default_packetization;
 					}
 				} else if(curpayload == PAYLOAD_G723) {
 					if(pkt.payload_len == 24) {
-						media.packetization = jb.channel_record->packetization = 30;
+						media.packetization = record_channel->packetization = 30;
 					} else if(pkt.payload_len == 24*2) {
-						media.packetization = jb.channel_record->packetization = 60;
+						media.packetization = record_channel->packetization = 60;
 					} else if(pkt.payload_len == 24*3) {
-						media.packetization = jb.channel_record->packetization = 90;
+						media.packetization = record_channel->packetization = 90;
 					}
 				} else {
-					media.packetization = jb.channel_record->packetization = media.default_packetization;
+					media.packetization = record_channel->packetization = media.default_packetization;
 				}
 
 				if(checkDuplChannelRecordSeq(pkt.seq)) {
-					jitterbuffer(jb.channel_record, save_audio, energylevels, mos_lqo);
+					jitterbuffer(record_channel, save_audio, energylevels, mos_lqo);
 				}
 			}
 		}
@@ -2357,11 +2567,12 @@ bool RTP::read(CallBranch *c_branch,
 				if(media.change_packetization_iterator > 1) { 
 					//packetization changed for two last packets
 					if(verbosity > 3) printf("[%x] changing packetization:[%d]->[%d]\n", getSSRC(), media.packetization, curpacketization);
-					jb.channel_fix1->packetization = jb.channel_fix2->packetization = jb.channel_adapt->packetization = jb.channel_record->packetization = media.packetization = curpacketization;
+					media.packetization = curpacketization;
+					setChannelsPacketization(curpacketization);
 					media.last_packetization = curpacketization;
 					media.change_packetization_iterator = 0;
 				}
-			} else {
+			} else if(if_unlikely(media.change_packetization_iterator)) {
 				// packetization changed back, reset the iterator
 				media.change_packetization_iterator = 0;
 			}
@@ -2375,13 +2586,13 @@ bool RTP::read(CallBranch *c_branch,
 			} else if(pkt.payload_len == 24*3) {
 				media.packetization = 90;
 			}
-			jb.channel_fix1->packetization = jb.channel_fix2->packetization = jb.channel_adapt->packetization = jb.channel_record->packetization = media.packetization;
+			setChannelsPacketization(media.packetization);
 		}
 		//printf("packetization [%d]\n", media.packetization);
 		jitterbuffer_mos_all();
 		if(if_unlikely(use_channel_record)) {
 			if(checkDuplChannelRecordSeq(pkt.seq)) {
-				jitterbuffer(jb.channel_record, save_audio, energylevels, mos_lqo);
+				jitterbuffer(ensureRecordChannel(), save_audio, energylevels, mos_lqo);
 			}
 		}
 	}
@@ -2391,200 +2602,15 @@ bool RTP::read(CallBranch *c_branch,
 	media.prev_codec = media.codec;
 	media.prev_sid = media.sid;
 
-	// DSP processing
-	bool do_fasdetect = opt_fasdetect && !id.iscaller &&  owner->timing.connect_time_us && 
-			    (pkt.header_ts.tv_sec - TIME_US_TO_S(owner->timing.connect_time_us) < 10) &&
-			    getTimeUS(pkt.header_ts) > owner->timing.connect_time_us;
-	bool do_energylevels = opt_save_energylevels && (!opt_energylevelheader[0] || (owner && owner->media.save_energylevels)) &&
-			       !energy.via_jb;
-	bool do_silencedetect = opt_silencedetect && this == lastactivertp;
-	bool do_silence_afteranswer = opt_silence_detect_after_answer && !id.iscaller &&
-				      owner && owner->timing.connect_time_us &&
-				      !owner->audio.silence_afteranswer_noise_start_us &&
-				      timing.last_packet_time_us > owner->timing.connect_time_us;
-	if(owner and (opt_inbanddtmf or opt_faxt30detect or do_silencedetect or opt_clippingdetect or do_fasdetect or do_silence_afteranswer or do_energylevels)
-	   and jb.frame->frametype == AST_FRAME_VOICE and (media.codec == 0 or media.codec == 8) and pkt.payload_len > 0) {
-
-		int res;
-		if (!jb.DSP) {
-			jb.DSP = dsp_new();
-			if (jb.DSP) {
-				int features = 0;
-				if (opt_inbanddtmf) {
-					features |= DSP_FEATURE_DIGIT_DETECT;
-				}
-				if (opt_faxt30detect) {
-					features |= DSP_FEATURE_FAX_DETECT;
-				}
-				if (do_silencedetect) {
-					features |= DSP_FEATURE_SILENCE_SUPPRESS;
-				}
-				dsp_set_features(jb.DSP, features);
-			}
-		}
-
-		if (jb.DSP) {
-			if (do_fasdetect) {
-				dsp_set_feature(jb.DSP, DSP_FEATURE_CALL_PROGRESS);
-			} else {
-				dsp_clear_feature(jb.DSP, DSP_FEATURE_CALL_PROGRESS);
-			}
-			if (do_energylevels) {
-				dsp_set_feature(jb.DSP, DSP_FEATURE_ENERGYLEVEL);
-			} else {
-				dsp_clear_feature(jb.DSP, DSP_FEATURE_ENERGYLEVEL);
-			}
-			if (do_silencedetect || do_silence_afteranswer) {
-				dsp_set_feature(jb.DSP, DSP_FEATURE_SILENCE_SUPPRESS);
-			} else {
-				dsp_clear_feature(jb.DSP, DSP_FEATURE_SILENCE_SUPPRESS);
-			}
-		}
-
-		char event_digit;
-		int event_len;
-		short int *sdata = new FILE_LINE(24008) short int[pkt.payload_len];
-		if(!sdata) {
-			syslog(LOG_ERR, "sdata malloc failed [%u]\n", (unsigned int)(pkt.payload_len * 2));
+	// DSP processing (out-of-line cold helpers keep large PCM decode buffers off RTP::read's stack frame)
+	if(if_unlikely(opt_inbanddtmf || opt_faxt30detect || opt_silencedetect || opt_clippingdetect ||
+		       opt_fasdetect || opt_silence_detect_after_answer || opt_save_energylevels || jb.DSP != NULL)) {
+		if(!processDsp(owner, lastactivertp, pcap_header_us, header, saddr, daddr)) {
 			return(false);
 		}
-		if(media.codec == 0) {
-			for(int i = 0; i < pkt.payload_len; i++) {
-				sdata[i] = ULAW((unsigned char)pkt.payload_data[i]);
-				if(opt_clippingdetect && this == lastactivertp && ((abs(sdata[i])) >= 32124)) {
-					if(id.iscaller) {
-						owner->audio.caller_clipping_8k++;
-					} else {
-						owner->audio.called_clipping_8k++;
-					}
-				}
-			}
-		} else if(media.codec == 8) {
-			for(int i = 0; i < pkt.payload_len; i++) {
-				sdata[i] = ALAW((unsigned char)pkt.payload_data[i]);
-				if(opt_clippingdetect && this == lastactivertp && ((abs(sdata[i])) >= 32256)) {
-					if(id.iscaller) {
-						owner->audio.caller_clipping_8k++;
-					} else {
-						owner->audio.called_clipping_8k++;
-					}
-				}
-			}
-		}
-		if(opt_inbanddtmf or opt_faxt30detect or do_silencedetect or do_fasdetect or do_silence_afteranswer or do_energylevels) {
-			int silence0 = 0;
-			int totalsilence = 0;
-			int totalnoise = 0;
-			int res_call_progress = 0;
-			u_int16_t energylevel = 0;
-			jb.DSP->codec = media.codec;
-			res = dsp_process(jb.DSP, sdata, pkt.payload_len, &event_digit, &event_len, &silence0, &totalsilence, &totalnoise, &res_call_progress, &energylevel);
-			if(do_silencedetect) {
-				if(silence0) {
-					if(!silence.last_was_silence) {
-						silence.sum_changes++;
-					}
-					if(id.iscaller) {
-						owner->audio.caller_lastsilence += pkt.payload_len / 8;
-						owner->audio.caller_silence += pkt.payload_len / 8;
-					} else {
-						owner->audio.called_lastsilence += pkt.payload_len / 8;
-						owner->audio.called_silence += pkt.payload_len / 8;
-					}
-					silence.last_was_silence = true;
-				} else {
-					if(id.iscaller) {
-						owner->audio.caller_lastsilence = 0;
-						owner->audio.caller_noise += pkt.payload_len / 8;
-					} else {
-						owner->audio.called_lastsilence = 0;
-						owner->audio.called_noise += pkt.payload_len / 8;
-					}
-					silence.last_was_silence = false;
-				}
-			}
-			if(do_silence_afteranswer) {
-				if(!owner->audio.silence_afteranswer_rtp_seen) {
-					//guarded to avoid a per-packet store into the shared Call
-					owner->audio.silence_afteranswer_rtp_seen = true;
-				}
-				if(!silence0 && totalnoise >= SILENCE_AFTERANSWER_MIN_NOISE_MS) {
-					//dead air from the called party ended; backdate to the
-					//start of the noise run (totalnoise includes this packet)
-					u_int64_t prev_noise_us = totalnoise > pkt.payload_len / 8 ?
-								  TIME_MS_TO_US(totalnoise - pkt.payload_len / 8) : 0;
-					u_int64_t noise_start_us = timing.last_packet_time_us > prev_noise_us ?
-								   timing.last_packet_time_us - prev_noise_us : timing.last_packet_time_us;
-					if(noise_start_us <= owner->timing.connect_time_us) {
-						//noise run already in progress at connect - dead air is zero
-						//(+1 keeps the latch distinguishable from the unset 0)
-						noise_start_us = owner->timing.connect_time_us + 1;
-					}
-					owner->audio.silence_afteranswer_noise_start_us = noise_start_us;
-				}
-			}
-			if(res) {
-				if(opt_faxt30detect and (event_digit == 'f' or event_digit == 'e')) {
-					//printf("dsp_process: digit[%c] len[%u]\n", event_digit, event_len);
-					owner->fax.isfax = T30FAX;
-				} else if(opt_inbanddtmf and (res & DSP_PROCESS_RES_DTMF) and event_digit >= 20 and event_digit <= 127) {
-					owner->handle_dtmf(event_digit, ts2double(header->ts.tv_sec, header->ts.tv_usec), saddr, daddr, s_dtmf::inband);
-				}
-				if (do_fasdetect and (res & DSP_PROCESS_RES_CALL_PROGRESSS)) {
-					//update only on call progress events; other features
-					//(silencedetect, inbanddtmf, faxdetect) set res on ordinary
-					//packets and would wipe the flag after the last ring burst
-					//syslog(LOG_ERR, "fas detected");
-					owner->media.is_fas_detected = (res_call_progress == AST_CONTROL_RINGING) ? true : false;
-				}
-			}
-			if(do_energylevels) {
-				this->addEnergyLevel(energylevel, pkt.seq);
-			}
-		}
-
-		delete [] sdata;
-	} else if (jb.DSP) {
-		dsp_free(jb.DSP);
-		jb.DSP = NULL;
 	}
-
-	// ivrdetect: voice without ringback in the called party early media (before 200 OK)
-	// own DSP instance - call progress / silence state of the shared DSP (fasdetect,
-	// silence_detect_after_answer, mosSilence) stays untouched
-	bool do_ivrdetect = opt_ivrdetect && !id.iscaller &&
-			    !owner->audio.ivr_ringback_detected &&
-			    (!owner->timing.connect_time_us || timing.last_packet_time_us < owner->timing.connect_time_us);
-	if(do_ivrdetect && jb.frame->frametype == AST_FRAME_VOICE &&
-	   (media.codec == PAYLOAD_PCMU || media.codec == PAYLOAD_PCMA) && pkt.payload_len > 0) {
-		if(!jb.DSP_ivr) {
-			jb.DSP_ivr = dsp_new();
-			//replaces the dsp_new defaults (digit detection would need the event arguments);
-			//ringing is the only call progress event enabled - talk / busy events
-			//would make the dsp switch call progress off
-			dsp_set_features(jb.DSP_ivr, DSP_PROGRESS_RINGING | DSP_FEATURE_SILENCE_SUPPRESS);
-		}
-		short int *sdata_ivr = new FILE_LINE(0) short int[pkt.payload_len];
-		for(int i = 0; i < pkt.payload_len; i++) {
-			sdata_ivr[i] = media.codec == PAYLOAD_PCMU ? ULAW((unsigned char)pkt.payload_data[i]) : ALAW((unsigned char)pkt.payload_data[i]);
-		}
-		int silence_ivr = 0;
-		int res_call_progress_ivr = 0;
-		dsp_process(jb.DSP_ivr, sdata_ivr, pkt.payload_len, NULL, NULL, &silence_ivr, NULL, NULL, &res_call_progress_ivr, NULL);
-		delete [] sdata_ivr;
-		int tstate_ivr = dsp_get_tstate(jb.DSP_ivr);
-		if(res_call_progress_ivr == AST_CONTROL_RINGING) {
-			owner->audio.ivr_ringback_detected = true;
-		} else if(!silence_ivr && tstate_ivr != DSP_TONE_STATE_RINGING &&
-			  tstate_ivr != DSP_TONE_STATE_BUSY && tstate_ivr != DSP_TONE_STATE_DIALTONE) {
-			owner->audio.ivr_voice_ms += pkt.payload_len / 8;
-			if(!owner->audio.ivr_voice_reached_us && owner->audio.ivr_voice_ms >= IVRDETECT_MIN_VOICE_MS) {
-				owner->audio.ivr_voice_reached_us = timing.last_packet_time_us;
-			}
-		}
-	} else if(!do_ivrdetect && jb.DSP_ivr) {
-		dsp_free(jb.DSP_ivr);
-		jb.DSP_ivr = NULL;
+	if(if_unlikely(opt_ivrdetect || jb.DSP_ivr != NULL)) {
+		processIvrDetect(owner);
 	}
 
 	if(if_unlikely(hdr_marker || forcemark.mark)) {
@@ -2597,7 +2623,7 @@ bool RTP::read(CallBranch *c_branch,
 	if(if_likely(update_seq(pkt.seq))) {
 		update_stats();
 	}
-	jb.lastframetype = jb.frame->frametype;
+	jb.lastframetype = jb.frametype;
 	pkt.last_seq = pkt.seq;
 	media.lastcng = 0;
 
@@ -2860,14 +2886,18 @@ RTP::update_stats() {
 		stats.last_lost = lost;
 		if(owner && (owner->flags & FLAG_SAVEGRAPH) && !is_video()) {
 			if(this->graph.isOpenOrEnableAutoOpen()) {
-				if(nintervals > 20) {
-					/* after 20 packets, send new line */
-					this->graph.write((char*)&graph_delimiter, 4);
-					nintervals -= 20;
-				}
 				float tmp = s.fdelay;
 				if(tmp == graph_delimiter) tmp = graph_delimiter - 1;
-				this->graph.write((char*)&tmp, 4);
+				if(if_unlikely(nintervals > 20)) {
+					/* after 20 packets, send new line + delay sample in a single write */
+					char pair[8];
+					memcpy(pair, &graph_delimiter, 4);
+					memcpy(pair + 4, &tmp, 4);
+					this->graph.write(pair, sizeof(pair));
+					nintervals -= 20;
+				} else {
+					this->graph.write((char*)&tmp, 4);
+				}
 				nintervals++;
 			}
 		}
@@ -3511,20 +3541,26 @@ RTP::dump() {
 	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
 	double burstr, lossr;
 	printf("jitter stats:\n");
-	burstr_calculate(jb.channel_fix1, s.received, &burstr, &lossr, 1);
-	//printf("s.received: %d, loss: %d, bursts: %d\n", s.received, lost, bursts);
-	printf("fix(50/50)\tloss rate:\t%f\n", lossr);
-	printf("fix(50/50)\tburst rate:\t%f\n", burstr);
+	if(jb.channel_fix1) {
+		burstr_calculate(jb.channel_fix1, s.received, &burstr, &lossr, 1);
+		//printf("s.received: %d, loss: %d, bursts: %d\n", s.received, lost, bursts);
+		printf("fix(50/50)\tloss rate:\t%f\n", lossr);
+		printf("fix(50/50)\tburst rate:\t%f\n", burstr);
+	}
 
-	burstr_calculate(jb.channel_fix2, s.received, &burstr, &lossr, 1);
-	//printf("s.received: %d, loss: %d, bursts: %d\n", s.received, lost, bursts);
-	printf("fix(200/200)\tloss rate:\t%f\n", lossr);
-	printf("fix(200/200)\tburst rate:\t%f\n", burstr);
+	if(jb.channel_fix2) {
+		burstr_calculate(jb.channel_fix2, s.received, &burstr, &lossr, 1);
+		//printf("s.received: %d, loss: %d, bursts: %d\n", s.received, lost, bursts);
+		printf("fix(200/200)\tloss rate:\t%f\n", lossr);
+		printf("fix(200/200)\tburst rate:\t%f\n", burstr);
+	}
 
-	burstr_calculate(jb.channel_adapt, s.received, &burstr, &lossr, 1);
-	//printf("s.received: %d, loss: %d, bursts: %d\n", s.received, lost, bursts);
-	printf("adapt(500/500)\tloss rate:\t%f\n", lossr);
-	printf("adapt(500/500)\tburst rate:\t%f\n", burstr);
+	if(jb.channel_adapt) {
+		burstr_calculate(jb.channel_adapt, s.received, &burstr, &lossr, 1);
+		//printf("s.received: %d, loss: %d, bursts: %d\n", s.received, lost, bursts);
+		printf("adapt(500/500)\tloss rate:\t%f\n", lossr);
+		printf("adapt(500/500)\tburst rate:\t%f\n", burstr);
+	}
 	#endif
 	
 	printf("---\n");

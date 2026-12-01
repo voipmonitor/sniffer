@@ -828,7 +828,8 @@ static void ast_jb_sim_step_cold(struct ast_channel *chan, const struct timeval 
 template<bool IsFixed>
 static inline void ast_jb_sim_step_typed(struct ast_channel *chan, const struct timeval *header_ts,
 					 long frame_ts, int packetization, int seqno,
-					 char marker, int last_is_voice, uint8_t flags)
+					 char marker, int last_is_voice, uint8_t flags,
+					 int rtp_pause_threshold_ms)
 {
 	typedef JbTraits<IsFixed> Traits;
 	struct ast_jb *jb = &chan->jb;
@@ -840,6 +841,12 @@ static inline void ast_jb_sim_step_typed(struct ast_channel *chan, const struct 
 
 	struct timeval next_ts = ast_tv_add_ms_fast(chan->last_ts, packetization);
 	int msdiff = (int)tvdiff_ms_fast(header_ts, &next_ts);
+
+	if (__builtin_expect(rtp_pause_threshold_ms > 0 && !marker &&
+			     msdiff >= rtp_pause_threshold_ms && msdiff <= packetization * 10000, 0)) {
+		marker = 1;
+		flags |= JB_SLOT_FLAG_MARKER;
+	}
 
 	if (__builtin_expect(msdiff > packetization * 10000, 0)) {
 		chan->last_ts = *header_ts;
@@ -886,7 +893,8 @@ static inline void ast_jb_sim_step_typed(struct ast_channel *chan, const struct 
 /* Fused ultra-fast MOS simulation step: steady-state hot path, cold init out-of-line */
 static inline void ast_jb_sim_step_inl(struct ast_channel *chan, const struct timeval *header_ts,
 				       long frame_ts, int packetization, int seqno,
-				       char marker, int last_is_voice, char ignore, int codec)
+				       char marker, int last_is_voice, char ignore, int codec,
+				       int rtp_pause_threshold_ms)
 {
 	struct ast_jb *jb = &chan->jb;
 	chan->codec = codec;
@@ -904,44 +912,41 @@ static inline void ast_jb_sim_step_inl(struct ast_channel *chan, const struct ti
 	}
 
 	if (jb->impl == &avail_impl[0]) {
-		ast_jb_sim_step_typed<true>(chan, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, flags);
+		ast_jb_sim_step_typed<true>(chan, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, flags, rtp_pause_threshold_ms);
 	} else {
-		ast_jb_sim_step_typed<false>(chan, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, flags);
+		ast_jb_sim_step_typed<false>(chan, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, flags, rtp_pause_threshold_ms);
 	}
 }
 
 void ast_jb_sim_step(struct ast_channel *chan, const struct timeval *header_ts,
 		     long frame_ts, int packetization, int seqno,
-		     char marker, int last_is_voice, char ignore, int codec)
+		     char marker, int last_is_voice, char ignore, int codec,
+		     int rtp_pause_threshold_ms)
 {
-	ast_jb_sim_step_inl(chan, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, ignore, codec);
+	ast_jb_sim_step_inl(chan, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, ignore, codec, rtp_pause_threshold_ms);
 }
 
 void ast_jb_sim_step_3(struct ast_channel *ch_fix1, struct ast_channel *ch_fix2, struct ast_channel *ch_adapt,
 		       const struct timeval *header_ts, long frame_ts, int packetization, int seqno,
-		       char marker1, char marker2, char marker3, int last_is_voice, char ignore, int codec)
+		       char marker, int last_is_voice, char ignore, int codec,
+		       int rtp_pause_threshold_ms)
 {
-	/* Overlap DRAM fetches of ch_fix2/ch_adapt and their jbobj headers with ch_fix1 execution */
+	/* Overlap ch_fix2/ch_adapt header fetches with ch_fix1 execution (no demand load before ch_fix1) */
 	if (ch_fix2) {
-		__builtin_prefetch(ch_fix2, 0, 3);
-		if (ch_fix2->jb.jbobj) __builtin_prefetch(ch_fix2->jb.jbobj, 0, 3);
+		__builtin_prefetch(ch_fix2, 1, 1);
 	}
 	if (ch_adapt) {
-		__builtin_prefetch(ch_adapt, 0, 3);
-		if (ch_adapt->jb.jbobj) {
-			__builtin_prefetch(ch_adapt->jb.jbobj, 0, 3);
-			__builtin_prefetch((const char *)ch_adapt->jb.jbobj + 64, 0, 3);
-		}
+		__builtin_prefetch(ch_adapt, 1, 1);
 	}
 
 	if (ch_fix1) {
-		ast_jb_sim_step_inl(ch_fix1, header_ts, frame_ts, packetization, seqno, marker1, last_is_voice, ignore, codec);
+		ast_jb_sim_step_inl(ch_fix1, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, ignore, codec, rtp_pause_threshold_ms);
 	}
 	if (ch_fix2) {
-		ast_jb_sim_step_inl(ch_fix2, header_ts, frame_ts, packetization, seqno, marker2, last_is_voice, ignore, codec);
+		ast_jb_sim_step_inl(ch_fix2, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, ignore, codec, rtp_pause_threshold_ms);
 	}
 	if (ch_adapt) {
-		ast_jb_sim_step_inl(ch_adapt, header_ts, frame_ts, packetization, seqno, marker3, last_is_voice, ignore, codec);
+		ast_jb_sim_step_inl(ch_adapt, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, ignore, codec, rtp_pause_threshold_ms);
 	}
 }
 

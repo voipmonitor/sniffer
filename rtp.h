@@ -364,12 +364,12 @@ class RTP {
 	};
 public:
 	// =========================================================================
-	// ZONE 1: HOT per-packet substructures (L1/L2 cache resident, CL 0..13)
+	// ZONE 1: HOT per-packet substructures (L1/L2 cache resident, contiguous)
 	// =========================================================================
 
-	/* Stream identity, 5-tuple, direction and Call owner (64B = CL 0) */
+	/* Stream identity, 5-tuple, sensor identity, direction and Call owner */
 	struct s_id {
-		void init() {
+		void init(int sensor_id_ = -1, const vmIP &sensor_ip_ = vmIP()) {
 			ssrc = 0;
 			ssrc2 = 0;
 			saddr.clear();
@@ -378,6 +378,8 @@ public:
 			dport.clear();
 			iscaller = 0;
 			call_owner = NULL;
+			sensor_ip = sensor_ip_;
+			sensor_id = sensor_id_;
 		}
 		u_int32_t ssrc;		//!< ssrc of this RTP class
 		u_int32_t ssrc2;	//!< matched ssrc of this RTP class
@@ -387,9 +389,11 @@ public:
 		vmPort dport;
 		int iscaller;		//!< flag which indicates if RTP stream is part of caller or callee
 		void *call_owner;	//!< which Call owns us
+		vmIP sensor_ip;
+		int sensor_id;
 	} id;
 
-	/* Current packet pointers, timestamp and sequence cursor (64B = CL 1) */
+	/* Current packet pointers, timestamp and sequence cursor (64B) */
 	struct s_pkt {
 		void init() {
 			memset(this, 0, sizeof(*this));
@@ -411,7 +415,7 @@ public:
 		bool resetgraph;
 	} pkt;
 
-	/* Jitterbuffer channels, frame and DSP instances (64B = CL 2) */
+	/* Jitterbuffer channels, frame type state and DSP instances */
 	struct s_jb {
 		void init() {
 			#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
@@ -419,10 +423,10 @@ public:
 			channel_fix2 = NULL;
 			channel_adapt = NULL;
 			channel_record = NULL;
-			frame = NULL;
 			#endif
 			DSP = NULL;
 			DSP_ivr = NULL;
+			frametype = 0;
 			lastframetype = 0;
 			pinformed = 0;
 		}
@@ -431,15 +435,15 @@ public:
 		struct ast_channel *channel_fix2;
 		struct ast_channel *channel_adapt;
 		struct ast_channel *channel_record;
-		struct ast_frame *frame;
 		#endif
 		struct dsp *DSP;
 		struct dsp *DSP_ivr;	//!< own DSP for ivrdetect (early media), the shared DSP state stays untouched
+		int frametype;
 		int lastframetype;
 		int pinformed;
 	} jb;
 
-	/* Codec, payload, packetization and media flags (64B = CL 3) */
+	/* Codec, payload, packetization and media flags (64B) */
 	struct s_media {
 		void init() {
 			codec = -1;
@@ -536,7 +540,7 @@ public:
 	} forcemark;
 
 private:
-	/* Call / CallBranch stream linkage (32B, kept hot with CL 5) */
+	/* Call / CallBranch stream linkage (32B) */
 	struct s_call_link {
 		void init() {
 			c_branch_created = NULL;
@@ -560,32 +564,37 @@ private:
 		bool stream_in_multiple_calls;
 	} link;
 
-public:
-	/* Per-packet loss, delay and jitter statistics (112B, starts on CL 6) */
-	struct stats_t {
+	/* SRTP decryption state (40B; hot decrypt/is_srtp checked per packet in first 16B) */
+	struct s_srtp {
 		void init() {
-			memset(this, 0, sizeof(*this));
+			decrypt = NULL;
+			auth_tag_size = 0;
+			is_srtp = false;
+			probably_unencrypted_payload = false;
+			decrypt_local = false;
+			tag_verified = false;
+			decrypt_index_call_ip_port = -1;
+			decrypt_rtp_attempt[0] = 0;
+			decrypt_rtp_attempt[1] = 0;
+			decrypt_ok = 0;
+			decrypt_failed = 0;
 		}
-		// Hot per-packet fields in first cache line
-		double		avgjitter;
-		double		maxjitter;
-		u_int32_t	received;		//!< overall received packets
-		u_int32_t	lost;			//!< overall lost packets (real)
-		u_int32_t	lost_with_reinvite_gaps;
-		u_int32_t	reordered;
-		int		last_lost;		//!< last overall lost packets
+		class RTPsecure *decrypt;
+		unsigned auth_tag_size;
+		bool is_srtp;
+		bool probably_unencrypted_payload;
+		bool decrypt_local;
+		bool tag_verified;
+		int decrypt_index_call_ip_port;
+		unsigned decrypt_rtp_attempt[2];
+		unsigned decrypt_ok;
+		unsigned decrypt_failed;
+	} srtp;
 
-		// Delay & serial-loss histograms (only touched on delay >= 50ms or loss)
-		u_int32_t	d50;			//!< delay from 0 to 50
-		u_int32_t	d70;
-		u_int32_t	d90;
-		u_int32_t	d120;
-		u_int32_t	d150;
-		u_int32_t	d200;
-		u_int32_t	d300;
-		u_int32_t	slost[11];		//!< lost counts
-	} stats;
+	cDuplCheckSeq dupl_check_seq;	//!< per-packet seq duplicate ringbuffer (44B)
+	int nintervals;			//!< graph delimiter packet interval counter (4B)
 
+public:
 	/* RFC 3550 per-source sequence & delay state (120B, embedded directly) */
 	struct source {
 		void init() {
@@ -627,39 +636,32 @@ public:
 		uint8_t idx;
 	} delay_win;
 
-private:
-	/* SRTP decryption state (40B; hot decrypt/is_srtp checked per packet in first 16B) */
-	struct s_srtp {
+	/* Per-packet loss, delay and jitter statistics (hot 40B first; cold 72B histograms trail into Zone 2) */
+	struct stats_t {
 		void init() {
-			decrypt = NULL;
-			auth_tag_size = 0;
-			is_srtp = false;
-			probably_unencrypted_payload = false;
-			decrypt_local = false;
-			tag_verified = false;
-			decrypt_index_call_ip_port = -1;
-			decrypt_rtp_attempt[0] = 0;
-			decrypt_rtp_attempt[1] = 0;
-			decrypt_ok = 0;
-			decrypt_failed = 0;
+			memset(this, 0, sizeof(*this));
 		}
-		class RTPsecure *decrypt;
-		unsigned auth_tag_size;
-		bool is_srtp;
-		bool probably_unencrypted_payload;
-		bool decrypt_local;
-		bool tag_verified;
-		int decrypt_index_call_ip_port;
-		unsigned decrypt_rtp_attempt[2];
-		unsigned decrypt_ok;
-		unsigned decrypt_failed;
-	} srtp;
+		// Hot per-packet fields
+		double		avgjitter;
+		double		maxjitter;
+		u_int32_t	received;		//!< overall received packets
+		u_int32_t	lost;			//!< overall lost packets (real)
+		u_int32_t	lost_with_reinvite_gaps;
+		u_int32_t	reordered;
+		int		last_lost;		//!< last overall lost packets
 
-	cDuplCheckSeq dupl_check_seq;	//!< per-packet seq duplicate ringbuffer (44B, CL 12)
-	int nintervals;			//!< graph delimiter packet interval counter (4B, CL 12)
+		// Delay & serial-loss histograms (only touched on delay >= 50ms or loss)
+		u_int32_t	d50;			//!< delay from 0 to 50
+		u_int32_t	d70;
+		u_int32_t	d90;
+		u_int32_t	d120;
+		u_int32_t	d150;
+		u_int32_t	d200;
+		u_int32_t	d300;
+		u_int32_t	slost[11];		//!< lost counts
+	} stats;
 
-public:
-	RtpGraphSaver graph;		//!< per-packet when FLAG_SAVEGRAPH is active (64B, CL 13)
+	RtpGraphSaver graph;		//!< per-packet when FLAG_SAVEGRAPH is active (64B)
 
 	// =========================================================================
 	// ZONE 2: WARM / COLD substructures (periodic / RTCP / setup / recording)
@@ -884,8 +886,46 @@ public:
 	 *
 	*/
 	bool read(class CallBranch *c_branch,
-		  unsigned char* data, iphdr2 *header_ip, unsigned *len, struct pcap_pkthdr *header, vmIP saddr, vmIP daddr, vmPort sport, vmPort dport,
-		  int sensor_id, vmIP sensor_ip, char *ifname = NULL, bool *decrypt_ok = NULL, volatile int8_t *decrypt_sync = NULL);
+		  unsigned char* data, iphdr2 *header_ip, unsigned *len, struct pcap_pkthdr *header, const vmIP &saddr, const vmIP &daddr, vmPort sport, vmPort dport,
+		  int sensor_id, const vmIP &sensor_ip, char *ifname = NULL, bool *decrypt_ok = NULL, volatile int8_t *decrypt_sync = NULL);
+
+	inline void prefetchHotState(bool save_graph) {
+		const char *base = (const char*)this;
+		const char *readonly_start = (const char*)&this->link;
+		const char *readonly_end = (const char*)&this->dupl_check_seq;
+		const char *hot_end = (const char*)&this->stats.last_lost;
+		__builtin_prefetch(base, 0, 3);
+		for(const char *cursor = base + 64; cursor <= hot_end; cursor += 64) {
+			if(cursor >= readonly_start && cursor < readonly_end) {
+				__builtin_prefetch(cursor, 0, 3);
+			} else {
+				__builtin_prefetch(cursor, 1, 3);
+			}
+		}
+		__builtin_prefetch(hot_end, 1, 3);
+		if(__builtin_expect(save_graph, 0)) {
+			__builtin_prefetch(&this->graph, 0, 3);
+		}
+	}
+	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
+	inline void prefetchJitterbufferChannels(bool use_fix1, bool use_fix2, bool use_adapt) {
+		if(use_fix1 && jb.channel_fix1) {
+			__builtin_prefetch(jb.channel_fix1, 1, 3);
+			__builtin_prefetch((const char*)jb.channel_fix1 + 64, 1, 3);
+		}
+		if(use_fix2 && jb.channel_fix2) {
+			__builtin_prefetch(jb.channel_fix2, 1, 3);
+			__builtin_prefetch((const char*)jb.channel_fix2 + 64, 1, 3);
+		}
+		if(use_adapt && jb.channel_adapt) {
+			__builtin_prefetch(jb.channel_adapt, 1, 3);
+			__builtin_prefetch((const char*)jb.channel_adapt + 64, 1, 3);
+		}
+	}
+	struct ast_channel *ensureRecordChannel();
+	void setChannelsPacketization(int packetization);
+	void resetMosJitterbuffers();
+	#endif
 
 	/**
 	 * @brief fill RTP packet into structures
@@ -1049,11 +1089,11 @@ public:
 	
 	inline void clearAudioBuff(class Call *call, ast_channel *channel);
 	
-	bool eqAddrPort(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport) {
+	inline bool eqAddrPort(const vmIP &saddr, const vmIP &daddr, vmPort sport, vmPort dport) const {
 		return(id.sport == sport && id.dport == dport &&
 		       id.saddr == saddr && id.daddr == daddr);
 	}
-	bool eqAddrPort(RTP *rtp) {
+	inline bool eqAddrPort(const RTP *rtp) const {
 		return(eqAddrPort(rtp->id.saddr, rtp->id.daddr, rtp->id.sport, rtp->id.dport));
 	}
 	
@@ -1165,6 +1205,11 @@ private:
 
 	void init_seq(u_int16_t seq);
 	int update_seq(u_int16_t seq);
+	__attribute__((noinline, cold)) bool processDsp(class Call *owner, RTP *lastactivertp, u_int64_t pcap_header_us, struct pcap_pkthdr *header, const vmIP &saddr, const vmIP &daddr);
+	__attribute__((noinline, cold)) void processIvrDetect(class Call *owner);
+	#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
+	__attribute__((noinline, cold)) void openRawRecordingFiles(class Call *owner, unsigned char *data, iphdr2 *header_ip, unsigned len, struct pcap_pkthdr *header, bool save_audio, bool energylevels, bool mos_lqo);
+	#endif
 
 	// ===== Cold private substructures =====
 
@@ -1184,19 +1229,15 @@ private:
 
 	sRSA rsa;
 
-	/* Sensor metadata, syslog throttling and debug counters (56B) */
+	/* Syslog throttling and debug counters (32B) */
 	struct s_diag {
-		void init(int sensor_id_, vmIP sensor_ip_) {
+		void init() {
 			lastTimeSyslog = 0;
-			sensor_ip = sensor_ip_;
-			sensor_id = sensor_id_;
 			_last_sensor_id = 0;
 			read_rtp_counter = 0;
 			_last_ifname[0] = '\0';
 		}
 		u_int64_t lastTimeSyslog;
-		vmIP sensor_ip;
-		int sensor_id;
 		int _last_sensor_id;
 		unsigned read_rtp_counter;
 		char _last_ifname[10];

@@ -1419,6 +1419,12 @@ inline bool isFraudReady() {
 	return(fraudAlerts && _fraudAlerts_ready);
 }
 
+inline bool needFraudEvRtpStream() {
+	extern int opt_enable_fraud;
+	extern volatile bool _needFraudEvRtpStream;
+	return(opt_enable_fraud && isFraudReady() && _needFraudEvRtpStream);
+}
+
 inline bool needCustomHeadersForFraud() {
 	extern FraudAlerts *fraudAlerts;
 	return(fraudAlerts && fraudAlerts->needCustomHeaders());

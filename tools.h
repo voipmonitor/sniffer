@@ -928,6 +928,64 @@ public:
 		#endif
 		return(rslt);
 	}
+	bool writePair(char *data1, int length1, char *data2, int length2) {
+		if(__builtin_expect(length1 < 0 || length2 < 0 || length1 > INT_MAX - length2, 0)) {
+			return(false);
+		}
+		int totalLength = length1 + length2;
+		if(enableAsyncWrite && this->useBuffer &&
+		   (!ATOMIC_LOAD(this->buffer) || (int64_t)ATOMIC_LOAD(this->useBufferLength) + totalLength > (int64_t)this->bufferLength)) {
+			extern cBuffersControl buffersControl;
+			while(!buffersControl.check__asyncwrite__add(totalLength) && !is_terminating()) {
+				USLEEP(1000);
+			}
+		}
+		#if not EXPERIMENTAL_SUPPRESS_FILEZIPHANDLER_WRITELOCK
+		lock_write();
+		#endif
+		mode = mode_write;
+		if(totalLength) {
+			existsData = true;
+		}
+		bool rslt;
+		if(__builtin_expect(this->buffer && (int64_t)this->useBufferLength + totalLength <= (int64_t)this->bufferLength, 1)) {
+			char *dest = this->buffer + this->useBufferLength;
+			if(length1 > 0) {
+				memcpy_heapsafe(dest, this->buffer,
+						data1, NULL,
+						length1,
+						__FILE__, __LINE__);
+			}
+			if(length2 > 0) {
+				memcpy_heapsafe(dest + length1, this->buffer,
+						data2, NULL,
+						length2,
+						__FILE__, __LINE__);
+			}
+			VM_ATOMIC_STORE_RELAXED(this->useBufferLength, this->useBufferLength + totalLength);
+			rslt = true;
+		} else if(this->useBuffer) {
+			rslt = (length1 <= 0 || this->_writeToBuffer(data1, length1)) &&
+			       (length2 <= 0 || this->_writeToBuffer(data2, length2));
+		} else {
+			rslt = (length1 <= 0 || this->_writeToFile(data1, length1)) &&
+			       (length2 <= 0 || this->_writeToFile(data2, length2));
+		}
+		#if not EXPERIMENTAL_SUPPRESS_FILEZIPHANDLER_WRITELOCK
+		unlock_write();
+		#endif
+		return(rslt);
+	}
+	inline void prefetchHeader() {
+		__builtin_prefetch(this, 1, 3);
+	}
+	inline void prefetchWriteBuffer() {
+		char *buf = ATOMIC_LOAD(this->buffer);
+		int offset = ATOMIC_LOAD(this->useBufferLength);
+		if(buf && offset >= 0 && offset < this->bufferLength) {
+			__builtin_prefetch(buf + offset, 1, 3);
+		}
+	}
 	bool directWriteToFile(char *data, int length, bool flush = false) {
 		#if not EXPERIMENTAL_SUPPRESS_FILEZIPHANDLER_WRITELOCK
 		lock_write();
@@ -1007,8 +1065,18 @@ private:
 	void unlock_write() {
 		__SYNC_UNLOCK(_sync_write_lock);
 	}
+	// Hot per-write fields packed into CL 0 (bytes 8..39 alongside vptr)
+	volatile int _sync_write_lock;
 public:
+	int bufferLength;
+	volatile int useBufferLength;
 	eMode mode;
+	char *buffer;
+	bool useBuffer;
+	bool enableAsyncWrite;
+	bool existsData;
+	bool bufferFromPool;
+	// Warm / cold metadata & read state
 	eTypeSpoolFile typeSpoolFile;
 	string fileName;
 	int permission_file;
@@ -1020,20 +1088,13 @@ public:
 	data_tar tar_data;
 	CompressStream *compressStream;
 	string error;
-	int bufferLength;
-	char *buffer;
-	bool useBuffer;
-	bool bufferFromPool;
-	volatile int useBufferLength;
 	ChunkBuffer *tarBuffer;
 	bool tarBufferCreated;
-	bool enableAsyncWrite;
 	eTypeCompress typeCompress;
 	bool dumpHandler;
 	Call_abstract *call;
 	int time;
 	u_int64_t size;
-	bool existsData;
 	u_int32_t userData;
 	eTypeFile typeFile;
 	unsigned indexFile;
@@ -1042,7 +1103,6 @@ public:
 	bool eof;
 	volatile int _sync_userData_lock;
 private:
-	volatile int _sync_write_lock;
 	static volatile u_int64_t buffers_sumcapacity;
 };
 
@@ -1098,10 +1158,15 @@ public:
 	bool flushToDisk(volatile bool *donePtr);
 	void remove();
 	bool isOpen() {
-		return(this->handle != NULL);
+		return(ATOMIC_LOAD(this->handle) != NULL);
+	}
+	inline FileZipHandler *getFileZipHandler() {
+		extern int opt_pcap_dump_bufflength;
+		return(opt_pcap_dump_bufflength ? (FileZipHandler*)ATOMIC_LOAD(this->handle) : NULL);
 	}
 	bool isClose() {
-		return(this->state == state_na || this->state == state_close);
+		eState current_state = ATOMIC_LOAD(this->state);
+		return(current_state == state_na || current_state == state_close);
 	}
 	bool isTar() {
 		extern int opt_pcap_dump_bufflength;
@@ -1112,7 +1177,7 @@ public:
 	}
 	void setStateClose();
 	eState getState() {
-		return(this->state);
+		return(ATOMIC_LOAD(this->state));
 	}
 	string getFileName() {
 		return(fileName);
@@ -1174,18 +1239,20 @@ private:
 	bool fixSyntheticTcpSeqAck(int dlt, const u_char *packet, pcap_pkthdr *header,
 				   u_char **packet_new, pcap_pkthdr **header_new);
 private:
-	eTypeSpoolFile typeSpoolFile;
-	string fileName;
-	eTypePcapDump type;
-	class Call_abstract *call;
+	// Hot per-packet dump fields packed in first cache line
+	pcap_dumper_t *handle;
 	u_int64_t capsize;
 	u_int64_t size;
-	pcap_dumper_t *handle;
-	bool openError;
-	int openAttempts;
+	int dlt;
+	eTypePcapDump type;
 	volatile eState state;
 	bool existsContent;
-	int dlt;
+	// Cold open/close & TCP sequence metadata
+	eTypeSpoolFile typeSpoolFile;
+	string fileName;
+	class Call_abstract *call;
+	bool openError;
+	int openAttempts;
 	u_int64_t lastTimeSyslog;
 	int _bufflength;
 	int _asyncwrite;
@@ -1234,13 +1301,16 @@ public:
 	void close(bool updateFilesQueue = true);
 	void clearAutoOpen();
 	bool isOpen() {
-		return(this->handle != NULL);
+		return(ATOMIC_LOAD(this->handle) != NULL);
+	}
+	inline FileZipHandler *getFileZipHandler() {
+		return(ATOMIC_LOAD(this->handle));
 	}
 	bool isClose() {
-		return(!this->enableAutoOpen && this->handle == NULL && state_async_close != _sac_sent);
+		return(!this->enableAutoOpen && ATOMIC_LOAD(this->handle) == NULL && ATOMIC_LOAD(state_async_close) != _sac_sent);
 	}
 	void setCompleteAsyncClose() {
-		state_async_close = _sac_completed;
+		VM_ATOMIC_STORE_RELEASE(state_async_close, _sac_completed);
 	}
 	bool isOpenOrEnableAutoOpen() {
 		return(isOpen() || this->enableAutoOpen);
@@ -1249,13 +1319,15 @@ public:
 		return(this->existsContent);
 	}
 private:
-	eTypeSpoolFile typeSpoolFile;
-	string fileName;
-	class RTP *rtp;
+	// Hot per-packet graph write fields first (kept in single cache line with RTP::graph)
 	FileZipHandler *handle;
 	bool existsContent;
 	bool enableAutoOpen;
 	volatile eStateAsyncClose state_async_close;
+	// Cold open/close metadata
+	class RTP *rtp;
+	eTypeSpoolFile typeSpoolFile;
+	string fileName;
 };
 
 #define AsyncClose_maxPcapThreads 32

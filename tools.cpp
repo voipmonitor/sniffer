@@ -1788,11 +1788,13 @@ bool PcapDumper::open(eTypeSpoolFile typeSpoolFile, const char *fileName, pcap_t
 	this->size = 0;
 	string errorString;
 	this->dlt = convert_dlt_sll_to_en10(useDlt);
-	this->handle = __pcap_dump_open(_handle, typeSpoolFile, fileName, this->dlt, &errorString,
-					_bufflength, _asyncwrite, _typeCompress,
-					call, this->type);
+	pcap_dumper_t *opened_handle = __pcap_dump_open(_handle, typeSpoolFile, fileName, this->dlt, &errorString,
+							_bufflength, _asyncwrite, _typeCompress,
+							call, this->type);
 	++this->openAttempts;
-	if(!this->handle) {
+	this->typeSpoolFile = typeSpoolFile;
+	this->fileName = fileName;
+	if(!opened_handle) {
 		if(this->type != rtp || !this->openError) {
 			const char *openError = opt_pcap_dump_bufflength ?
 						 errorString.c_str() : 
@@ -1804,20 +1806,17 @@ bool PcapDumper::open(eTypeSpoolFile typeSpoolFile, const char *fileName, pcap_t
 			}
 		}
 		this->openError = true;
-	}
-	this->typeSpoolFile = typeSpoolFile,
-	this->fileName = fileName;
-	if(this->handle != NULL) {
-		this->state = state_open;
-		#if DEBUG_ASYNC_TAR_WRITE
-		if((this->type == sip || this->type == rtp) && call) {
-			call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_open_ok);
-		}
-		#endif
-		return(true);
-	} else {
+		VM_ATOMIC_STORE_RELEASE(this->handle, (pcap_dumper_t*)NULL);
 		return(false);
 	}
+	this->state = state_open;
+	VM_ATOMIC_STORE_RELEASE(this->handle, opened_handle);
+	#if DEBUG_ASYNC_TAR_WRITE
+	if((this->type == sip || this->type == rtp) && call) {
+		call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_open_ok);
+	}
+	#endif
+	return(true);
 }
 
 bool PcapDumper::getEnableAsyncWrite() {
@@ -2027,27 +2026,31 @@ void PcapDumper::close(bool updateFilesQueue) {
 		call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_dump_close);
 	}
 	#endif
-	if(this->handle) {
+	pcap_dumper_t *closing_handle = this->handle;
+	if(closing_handle) {
 		#if DEBUG_ASYNC_TAR_WRITE
 		if((this->type == sip || this->type == rtp) && call) {
 			call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_dump_close_2);
 		}
 		#endif
-		if(!this->getEnableAsyncWrite()) {
+		bool is_async = this->getEnableAsyncWrite();
+		if(!is_async) {
+			VM_ATOMIC_STORE_RELEASE(this->handle, (pcap_dumper_t*)NULL);
 			#if DEBUG_ASYNC_TAR_WRITE
 			if((this->type == sip || this->type == rtp) && call) {
 				call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_dump_close_not_async);
 			}
 			#endif
-			__pcap_dump_close(this->handle);
-			this->handle = NULL;
-			this->state = state_close;
+			__pcap_dump_close(closing_handle);
+			VM_ATOMIC_STORE_RELEASE(this->state, state_close);
 		} else {
 			#if DEBUG_ASYNC_TAR_WRITE
 			if((this->type == sip || this->type == rtp) && call) {
 				call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_dump_close_3);
 			}
 			#endif
+			VM_ATOMIC_STORE_RELEASE(this->state, asyncClose ? state_do_close : state_close);
+			VM_ATOMIC_STORE_RELEASE(this->handle, (pcap_dumper_t*)NULL);
 			if(asyncClose) {
 				#if DEBUG_ASYNC_TAR_WRITE
 				if((this->type == sip || this->type == rtp) && call) {
@@ -2055,7 +2058,7 @@ void PcapDumper::close(bool updateFilesQueue) {
 				}
 				#endif
 				if(this->call) {
-					asyncClose->add(this->handle, updateFilesQueue,
+					asyncClose->add(closing_handle, updateFilesQueue,
 							this->call, this,
 							this->typeSpoolFile, this->fileName.c_str());
 					#if DEBUG_ASYNC_TAR_WRITE
@@ -2064,11 +2067,9 @@ void PcapDumper::close(bool updateFilesQueue) {
 					}
 					#endif
 				} else {
-					asyncClose->add(this->handle);
+					asyncClose->add(closing_handle);
 				}
 			}
-			this->handle = NULL;
-			this->state = state_do_close;
 			#if DEBUG_ASYNC_TAR_WRITE
 			if((this->type == sip || this->type == rtp) && call) {
 				call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_dump_close_end);
@@ -2118,7 +2119,7 @@ void PcapDumper::setStateClose() {
 		call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_set_state_close);
 	}
 	#endif
-	this->state = state_close;
+	VM_ATOMIC_STORE_RELEASE(this->state, state_close);
 }
 
 
@@ -2151,17 +2152,18 @@ bool RtpGraphSaver::open(eTypeSpoolFile typeSpoolFile, const char *fileName) {
 		}
 	}
 	*/
-	this->handle = new FILE_LINE(38003) FileZipHandler(opt_pcap_dump_bufflength, -1, opt_gzipGRAPH,
-							   false, rtp && rtp->id.call_owner ? (Call*)rtp->id.call_owner : 0,
-							   FileZipHandler::graph_rtp, rtp ? rtp->sdp.ssrc_index : 0);
-	if(!this->handle->open(typeSpoolFile, fileName)) {
-		syslog(LOG_NOTICE, "graphsaver: error open file %s - %s", fileName, this->handle->error.c_str());
-		delete this->handle;
-		this->handle = NULL;
+	FileZipHandler *opened_handle = new FILE_LINE(38003) FileZipHandler(opt_pcap_dump_bufflength, -1, opt_gzipGRAPH,
+									    false, rtp && rtp->id.call_owner ? (Call*)rtp->id.call_owner : 0,
+									    FileZipHandler::graph_rtp, rtp ? rtp->sdp.ssrc_index : 0);
+	if(!opened_handle->open(typeSpoolFile, fileName)) {
+		syslog(LOG_NOTICE, "graphsaver: error open file %s - %s", fileName, opened_handle->error.c_str());
+		delete opened_handle;
+		opened_handle = NULL;
 	}
 	this->typeSpoolFile = typeSpoolFile;
 	this->fileName = fileName;
-	return(this->isOpen());
+	VM_ATOMIC_STORE_RELEASE(this->handle, opened_handle);
+	return(opened_handle != NULL);
 
 }
 
@@ -2186,7 +2188,9 @@ void RtpGraphSaver::write(char *buffer, int length) {
 			return;
 		}
 	}
-	this->existsContent = true;
+	if(!this->existsContent) {
+		this->existsContent = true;
+	}
 	this->handle->write(buffer, length);
 }
 
@@ -2197,22 +2201,24 @@ void RtpGraphSaver::close(bool updateFilesQueue) {
 		uint16_t packetization = uint16_t(this->rtp->media.packetization);
 		this->write((char*)&packetization, 2);
 		#endif
-		if(!this->handle->enableAsyncWrite) {
-			this->handle->close();
-			delete this->handle;
-			this->handle = NULL;
+		FileZipHandler *closing_handle = this->handle;
+		if(!closing_handle->enableAsyncWrite) {
+			VM_ATOMIC_STORE_RELEASE(this->handle, (FileZipHandler*)NULL);
+			closing_handle->close();
+			delete closing_handle;
 		} else {
+			long long closing_size = closing_handle->size;
+			VM_ATOMIC_STORE_RELEASE(state_async_close, _sac_sent);
+			VM_ATOMIC_STORE_RELEASE(this->handle, (FileZipHandler*)NULL);
 			Call *call = (Call*)this->rtp->id.call_owner;
 			if(call) {
-				asyncClose->add(this->handle, updateFilesQueue,
+				asyncClose->add(closing_handle, updateFilesQueue,
 						call, this,
 						this->typeSpoolFile, this->fileName.c_str(),
-						this->handle->size);
+						closing_size);
 			} else {
-				asyncClose->add(this->handle);
+				asyncClose->add(closing_handle);
 			}
-			state_async_close = _sac_sent;
-			this->handle = NULL;
 			if(updateFilesQueue && !call) {
 				syslog(LOG_ERR, "graphsaver: gfilename[%s] does not have owner", this->fileName.c_str());
 			}
@@ -6642,8 +6648,7 @@ void __pcap_dump(u_char *user, const struct pcap_pkthdr *h, const u_char *sp, bo
 			sf_hdr.ts.tv_usec = h->ts.tv_usec;
 			sf_hdr.caplen     = h->caplen;
 			sf_hdr.len        = h->len;
-			handler->write((char*)&sf_hdr, sizeof(sf_hdr));
-			handler->write((char*)sp, sf_hdr.caplen);
+			handler->writePair((char*)&sf_hdr, sizeof(sf_hdr), (char*)sp, sf_hdr.caplen);
 		} else {
 			syslog(LOG_NOTICE, "__pcap_dump: incorrect caplen/len (%u/%u) in %s", h->caplen, h->len, handler->fileName.c_str());
 			incorrectCaplenDetected = true;

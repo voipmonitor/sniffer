@@ -235,15 +235,17 @@ static inline struct timeval ast_tv_add_ms_fast(struct timeval tv, int ms)
  */
 void ast_jb_sim_step(struct ast_channel *chan, const struct timeval *header_ts,
 		     long frame_ts, int packetization, int seqno,
-		     char marker, int last_is_voice, char ignore, int codec);
+		     char marker, int last_is_voice, char ignore, int codec,
+		     int rtp_pause_threshold_ms);
 
 /*!
- * \brief Fused 3-simulator MOS step (fix1 + fix2 + adapt) with parallel prefetching.
+ * \brief Fused 3-simulator MOS step (fix1 + fix2 + adapt) with optional RTP pause detection.
  * Any channel pointer may be NULL if disabled.
  */
 void ast_jb_sim_step_3(struct ast_channel *ch_fix1, struct ast_channel *ch_fix2, struct ast_channel *ch_adapt,
 		       const struct timeval *header_ts, long frame_ts, int packetization, int seqno,
-		       char marker1, char marker2, char marker3, int last_is_voice, char ignore, int codec);
+		       char marker, int last_is_voice, char ignore, int codec,
+		       int rtp_pause_threshold_ms);
 
 #if defined(__cplusplus) || defined(c_plusplus)
 }

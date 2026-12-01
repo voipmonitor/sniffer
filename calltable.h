@@ -2033,6 +2033,7 @@ public:
 			sip_fragmented = false;
 			rtp_fragmented = false;
 			use_rtcp_mux = false;
+			has_listening_audio = false;
 			#if CALL_DEBUG_RTP
 			debug_rtp = false;
 			#endif
@@ -2053,6 +2054,7 @@ public:
 		bool sip_fragmented;
 		bool rtp_fragmented;
 		bool use_rtcp_mux;
+		volatile bool has_listening_audio;
 		#if CALL_DEBUG_RTP
 		volatile int8_t debug_rtp;
 		#endif
@@ -2111,7 +2113,69 @@ public:
 		u_int64_t first_response_200_time_us;
 	} timing __attribute__((aligned(64)));
 
-	/* Codecs, recording state, MOS LQO, hold & FAS flags (44B, packed on hot CL 18) */
+private:
+	/* Hot per-RTP-packet flags packed onto ONE 64B cache line (CL 18): srtp + save_flags + fax + forcemark */
+	struct s_srtp {
+		void init() {
+			exists = false;
+			exists_crypto_config = false;
+			exists_fingerprint = false;
+			log_callid = false;
+			confirm_by_both_sides_sdp[0] = 0;
+			confirm_by_both_sides_sdp[1] = 0;
+		}
+		bool exists;
+		bool exists_crypto_config;
+		bool exists_fingerprint;
+		bool log_callid;
+		volatile int8_t confirm_by_both_sides_sdp[2];
+	} srtp __attribute__((aligned(64)));
+
+public:
+	/* PCAP / graph save bitfields (1B, rtp_graph written per RTP packet when saving graph) */
+	struct s_save_flags {
+		void init() {
+			sip_pcap = false;
+			rtp_pcap = false;
+			rtp_payload_pcap = false;
+			rtcp_pcap = false;
+			rtp_graph = false;
+		}
+		bool sip_pcap : 1;
+		bool rtp_pcap : 1;
+		bool rtp_payload_pcap : 1;
+		bool rtcp_pcap : 1;
+		bool rtp_graph : 1;
+	} save_flags;
+
+	/* Fax / UDPTL detection flags (8B, checked in _read_rtp on non-RTP packets) */
+	struct s_fax {
+		void init() {
+			isfax = NOFAX;
+			seenudptl = 0;
+			seen_sdp_mt_image = 0;
+			exists_udptl_data = false;
+			not_acceptable = false;
+		}
+		int isfax;
+		char seenudptl;
+		volatile char seen_sdp_mt_image;
+		bool exists_udptl_data;
+		bool not_acceptable;
+	} fax;
+
+	/* Forced marker timestamps (32B, time_size checked per RTP packet) */
+	struct s_forcemark {
+		void init() {
+			time_size = 0;
+			lock_sync = 0;
+		}
+		volatile u_int32_t time_size;
+		volatile int lock_sync;
+		vector<u_int64_t> time;
+	} forcemark;
+
+	/* Warm media & DTLS state (only touched on first packet, codec change, recording, or pcap saving) */
 	struct s_media {
 		void init() {
 			first_codec = -1;
@@ -2143,69 +2207,7 @@ public:
 		bool hold_status;		//!< hold status var
 	} media __attribute__((aligned(64)));
 
-	/* PCAP / graph save bitfields (1B, rtp_graph written per RTP packet) */
-	struct s_save_flags {
-		void init() {
-			sip_pcap = false;
-			rtp_pcap = false;
-			rtp_payload_pcap = false;
-			rtcp_pcap = false;
-			rtp_graph = false;
-		}
-		bool sip_pcap : 1;
-		bool rtp_pcap : 1;
-		bool rtp_payload_pcap : 1;
-		bool rtcp_pcap : 1;
-		bool rtp_graph : 1;
-	} save_flags;
-
-	/* Fax / UDPTL detection flags (8B, checked in _read_rtp) */
-	struct s_fax {
-		void init() {
-			isfax = NOFAX;
-			seenudptl = 0;
-			seen_sdp_mt_image = 0;
-			exists_udptl_data = false;
-			not_acceptable = false;
-		}
-		int isfax;
-		char seenudptl;
-		volatile char seen_sdp_mt_image;
-		bool exists_udptl_data;
-		bool not_acceptable;
-	} fax;
-
-private:
-	/* SRTP presence & SDP confirmation flags (6B, exists checked per RTP packet) */
-	struct s_srtp {
-		void init() {
-			exists = false;
-			exists_crypto_config = false;
-			exists_fingerprint = false;
-			log_callid = false;
-			confirm_by_both_sides_sdp[0] = 0;
-			confirm_by_both_sides_sdp[1] = 0;
-		}
-		bool exists;
-		bool exists_crypto_config;
-		bool exists_fingerprint;
-		bool log_callid;
-		volatile int8_t confirm_by_both_sides_sdp[2];
-	} srtp;
-
-public:
-	/* Forced marker timestamps (32B, time_size checked per RTP packet) */
-	struct s_forcemark {
-		void init() {
-			time_size = 0;
-			lock_sync = 0;
-		}
-		volatile u_int32_t time_size;
-		volatile int lock_sync;
-		vector<u_int64_t> time;
-	} forcemark;
-
-	/* DTLS context & SRTP key queue (48B, ctx checked per RTP packet) */
+	/* DTLS context & SRTP key queue */
 	struct s_dtls {
 		void init() {
 			ctx = NULL;
@@ -2222,8 +2224,16 @@ public:
 		vector<cDtlsLink::sSrtpKeys*> keys;
 	} dtls;
 
-	/* RTP streams array, active cursors and per-packet counters (aligned 64B) */
+	/* RTP streams array, inline SSRC/port lookup slots, active cursors and per-packet counters (aligned 64B) */
 	struct s_rtp {
+		#if not EXPERIMENTAL_LITE_RTP_MOD
+		struct s_stream_slot {
+			RTP *stream;
+			u_int32_t ssrc;
+			u_int16_t sport;
+			u_int16_t dport;
+		};
+		#endif
 		void init() {
 			last_caller = NULL;
 			last_called = NULL;
@@ -2236,18 +2246,17 @@ public:
 			ssrc_n = 0;
 			remove_flag = false;
 			rtcp_exists = false;
+			remove_generation = 0;
 			remove_all = false;
 			is_zerossrc_detected = false;
-			process_counter = 0;
-			remove_sync = 0;
 			#if not EXPERIMENTAL_LITE_RTP_MOD
+			memset(fix, 0, sizeof(fix));
 			#if CALL_RTP_DYNAMIC_ARRAY
 			dynamic = NULL;
 			#endif
-			for(int i = 0; i < MAX_SSRC_PER_CALL_FIX; i++) {
-				fix[i] = NULL;
-			}
 			#endif
+			process_counter = 0;
+			remove_sync = 0;
 			ab[0] = NULL;
 			ab[1] = NULL;
 			cur[0] = NULL;
@@ -2270,20 +2279,19 @@ public:
 		int ssrc_n;			//!< last index of rtp array
 		volatile bool remove_flag;
 		bool rtcp_exists;
-		bool remove_all;
-		bool is_zerossrc_detected;	//!< detected zero SSRC
-		// Hot CL 1 (64B — process_counter, dynamic ptr & first 6 stream pointers)
-		unsigned process_counter;
-		volatile int remove_sync;
+		u_int16_t remove_generation;	//!< bumped when streams are removed (invalidates pipelined stream hints)
+		// Hot CL 1+ (first 4 stream slots {stream, ssrc, sport, dport} fit in ONE 64B cache line)
 		#if EXPERIMENTAL_LITE_RTP_MOD
 		RTP fix[MAX_SSRC_PER_CALL_FIX];	//!< array of RTP streams
 		#else
+		s_stream_slot fix[MAX_SSRC_PER_CALL_FIX];	//!< inline stream slots for cache-local SSRC matching
 		#if CALL_RTP_DYNAMIC_ARRAY
 		vector<RTP*> *dynamic;
 		#endif
-		RTP *fix[MAX_SSRC_PER_CALL_FIX];//!< array of RTP streams
 		#endif
 		// Warm/Cold tail of s_rtp
+		unsigned process_counter;
+		volatile int remove_sync;
 		RTP *ab[2];
 		void *cur[2];			//!< last RTP structure in direction 0 and 1 (iscaller = 1)
 		void *prev[2];			//!< previouse RTP structure in direction 0 and 1 (iscaller = 1)
@@ -2293,6 +2301,8 @@ public:
 		unsigned int last_caller_ssrc;
 		unsigned int last_called_ssrc;
 		bool zeropackets_stored;
+		bool remove_all;
+		bool is_zerossrc_detected;	//!< detected zero SSRC
 	} rtp __attribute__((aligned(64)));
 
 	/* SIP call branches (placed right after rtp at aligned 64B so CallBranch CL 0 stays on Page 0 and ip_port[0..1] stays inside Page 1 without straddling 4 KiB boundary) */
@@ -2862,10 +2872,51 @@ public:
 	 * Used for reading RTP packet 
 	 * 
 	*/
-	bool read_rtp(CallBranch *c_branch, struct packet_s_process_0 *packetS, int iscaller, bool find_by_dest, bool stream_in_multiple_calls, s_sdp_flags_base sdp_flags, char enable_save_packet, char *ifname = NULL);
+	enum eExistingRtpStreamResult {
+		existing_rtp_not_handled,
+		existing_rtp_handled_true,
+		existing_rtp_handled_false
+	};
+	bool read_rtp(CallBranch *c_branch, struct packet_s_process_0 *packetS, int iscaller, bool find_by_dest, bool stream_in_multiple_calls, s_sdp_flags_base sdp_flags, char enable_save_packet, char *ifname = NULL, RTP *hint_rtp = NULL);
 	inline void _read_rtp_srtp(CallBranch *c_branch, packet_s_process_0 *packetS, RTP *rtp, int iscaller, bool new_rtp);
-	inline bool _read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscaller, s_sdp_flags_base sdp_flags, bool find_by_dest, bool stream_in_multiple_calls, char *ifname, bool *record_dtmf, bool *disable_save);
+	inline eExistingRtpStreamResult _read_rtp_existing_stream(CallBranch *c_branch, packet_s_process_0 *packetS, RTP *rtp_i, int iscaller, bool stream_in_multiple_calls, char *ifname,
+								  const vmIP &packet_saddr, const vmIP &packet_daddr, vmPort packet_source, vmPort packet_dest,
+								  char *pkt_data, u_int32_t pkt_datalen, unsigned int curSSRC, int curpayload, bool udptl, bool *disable_save);
+	inline bool _read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscaller, s_sdp_flags_base sdp_flags, bool find_by_dest, bool stream_in_multiple_calls, char *ifname, bool *record_dtmf, bool *disable_save, RTP *hint_rtp = NULL);
 	inline void _save_rtp(packet_s_process_0 *packetS, s_sdp_flags_base sdp_flags, char enable_save_packet, bool record_dtmf, u_int8_t forceVirtualUdp = false);
+
+	inline void prefetchForReadRtp(bool save_packet, bool pcap_split) {
+		__builtin_prefetch(this, 0, 3);
+		__builtin_prefetch(&this->proc, 0, 3);
+		__builtin_prefetch((const void*)&this->queue.rtp_out, 1, 3);
+		__builtin_prefetch(&this->timing, 1, 3);
+		__builtin_prefetch(&this->srtp, 0, 3);
+		__builtin_prefetch(&this->rtp, 0, 3);
+		__builtin_prefetch(&this->rtp.fix[0], 0, 3);
+		if(__builtin_expect(save_packet, 0)) {
+			__builtin_prefetch(&this->media, 0, 3);
+			__builtin_prefetch(pcap_split ? (const void*)&this->pcap_dump.rtp : (const void*)&this->pcap_dump.all, 1, 3);
+		}
+	}
+	inline RTP *findRtpStreamSlot(u_int32_t ssrc, vmPort sport, vmPort dport) {
+		#if not EXPERIMENTAL_LITE_RTP_MOD
+		int count = rtp.ssrc_n < MAX_SSRC_PER_CALL_FIX ? rtp.ssrc_n : MAX_SSRC_PER_CALL_FIX;
+		u_int16_t sport_num = sport.getPort();
+		u_int16_t dport_num = dport.getPort();
+		for(int i = 0; i < count; i++) {
+			if(rtp.fix[i].ssrc == ssrc &&
+			   rtp.fix[i].sport == sport_num &&
+			   rtp.fix[i].dport == dport_num) {
+				return(rtp.fix[i].stream);
+			}
+		}
+		#else
+		(void)ssrc;
+		(void)sport;
+		(void)dport;
+		#endif
+		return(NULL);
+	}
 
 	/**
 	 * @brief read RTCP packet 
@@ -3052,10 +3103,12 @@ public:
 	 *
 	*/
 	void setFlagForRemoveRTP(CallBranch *c_branch = NULL);
-	inline void removeRTP_ifSetFlag() {
-		if(rtp.remove_flag) {
+	inline bool removeRTP_ifSetFlag() {
+		if(__builtin_expect(rtp.remove_flag, 0)) {
 			_removeRTP_branch();
+			return(true);
 		}
+		return(false);
 	}
 	void _removeRTP();
 	void _removeRTP_branch();
@@ -4072,18 +4125,26 @@ public:
 	void srvcc_check_pre(CallBranch *c_branch);
 	
 	#if not EXPERIMENTAL_LITE_RTP_MOD
-	inline void add_rtp_stream(RTP *rtp) {
+	inline void add_rtp_stream(RTP *rtp_stream) {
 		#if CALL_RTP_DYNAMIC_ARRAY
 		if(this->rtp.ssrc_n < MAX_SSRC_PER_CALL_FIX) {
-			this->rtp.fix[this->rtp.ssrc_n] = rtp;
+			s_rtp::s_stream_slot &slot = this->rtp.fix[this->rtp.ssrc_n];
+			slot.stream = rtp_stream;
+			slot.ssrc = rtp_stream->id.ssrc2;
+			slot.sport = rtp_stream->id.sport.getPort();
+			slot.dport = rtp_stream->id.dport.getPort();
 		} else {
 			if(!this->rtp.dynamic) {
 				this->rtp.dynamic = new FILE_LINE(0) CALL_RTP_DYNAMIC_ARRAY_TYPE;
 			}
-			this->rtp.dynamic->push_back(rtp);
+			this->rtp.dynamic->push_back(rtp_stream);
 		}
 		#else
-		this->rtp.fix[this->rtp.ssrc_n] = rtp;
+		s_rtp::s_stream_slot &slot = this->rtp.fix[this->rtp.ssrc_n];
+		slot.stream = rtp_stream;
+		slot.ssrc = rtp_stream->id.ssrc2;
+		slot.sport = rtp_stream->id.sport.getPort();
+		slot.dport = rtp_stream->id.dport.getPort();
 		#endif
 		++this->rtp.ssrc_n;
 	}
@@ -4109,12 +4170,12 @@ public:
 		#if not EXPERIMENTAL_LITE_RTP_MOD
 		#if CALL_RTP_DYNAMIC_ARRAY
 		if(index < MAX_SSRC_PER_CALL_FIX) {
-			return(rtp.fix[index]);
+			return(rtp.fix[index].stream);
 		} else {
 			return((*rtp.dynamic)[index - MAX_SSRC_PER_CALL_FIX]);
 		}
 		#else
-		return(rtp.fix[index]);
+		return(rtp.fix[index].stream);
 		#endif
 		#else
 		return(&rtp.fix[index]);

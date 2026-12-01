@@ -1102,11 +1102,11 @@ void Call::_removeRTP() {
 	}
 	#if not EXPERIMENTAL_LITE_RTP_MOD
 	for(int i = 0; i < MAX_SSRC_PER_CALL_FIX; i++) {
-		if(rtp.fix[i]) {
-			rtp.canceled->push_back(rtp.fix[i]);
-			rtp.fix[i] = NULL;
+		if(rtp.fix[i].stream) {
+			rtp.canceled->push_back(rtp.fix[i].stream);
 		}
 	}
+	memset(rtp.fix, 0, sizeof(rtp.fix));
 	#if CALL_RTP_DYNAMIC_ARRAY
 	if(rtp.dynamic) {
 		for(CALL_RTP_DYNAMIC_ARRAY_TYPE::iterator iter = rtp.dynamic->begin(); iter != rtp.dynamic->end(); iter++) {
@@ -1125,6 +1125,7 @@ void Call::_removeRTP() {
 	rtp.last_called = NULL;
 	rtp.last_active_caller = NULL;
 	rtp.last_active_called = NULL;
+	++rtp.remove_generation;
 }
 
 void Call::_removeRTP_branch() {
@@ -1155,6 +1156,7 @@ void Call::_removeRTP_branch() {
 	}
 	if((int)rtp_keep.size() < rtp.ssrc_n) {
 		refill_rtp_streams(rtp_keep);
+		++rtp.remove_generation;
 	}
 	#else
 	_removeRTP();
@@ -1163,9 +1165,7 @@ void Call::_removeRTP_branch() {
 
 void Call::refill_rtp_streams(vector<RTP*> &rtp_keep) {
 	#if not EXPERIMENTAL_LITE_RTP_MOD
-	for(int i = 0; i < MAX_SSRC_PER_CALL_FIX; i++) {
-		rtp.fix[i] = NULL;
-	}
+	memset(rtp.fix, 0, sizeof(rtp.fix));
 	#if CALL_RTP_DYNAMIC_ARRAY
 	if(rtp.dynamic) {
 		rtp.dynamic->clear();
@@ -1220,8 +1220,8 @@ Call::~Call(){
 	
 	#if not EXPERIMENTAL_LITE_RTP_MOD
 	for(int i = 0; i < MAX_SSRC_PER_CALL_FIX; i++) {
-		if(rtp.fix[i]) {
-			delete rtp.fix[i];
+		if(rtp.fix[i].stream) {
+			delete rtp.fix[i].stream;
 		}
 	}
 	#if CALL_RTP_DYNAMIC_ARRAY
@@ -1863,7 +1863,7 @@ bool Call::read_rtcp(CallBranch *c_branch, packet_s_process_0 *packetS, int isca
 }
 
 /* analyze rtp packet */
-bool Call::read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscaller, bool find_by_dest, bool stream_in_multiple_calls, s_sdp_flags_base sdp_flags, char enable_save_packet, char *ifname) {
+bool Call::read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscaller, bool find_by_dest, bool stream_in_multiple_calls, s_sdp_flags_base sdp_flags, char enable_save_packet, char *ifname, RTP *hint_rtp) {
  
 #if not EXPERIMENTAL_SUPPRESS_AUDIOCODES
 	extern bool opt_audiocodes;
@@ -1891,6 +1891,7 @@ bool Call::read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscal
 	}
  
 #if EXPERIMENTAL_LITE_RTP_MOD
+	(void)hint_rtp;
  
 	if(timing.first_rtp_time_us == 0) {
 		timing.first_rtp_time_us = packetS->getTimeUS();
@@ -2008,7 +2009,7 @@ bool Call::read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscal
 	bool disable_save = false;
 	bool may_save_rtp = enable_save_packet || sdp_flags.is_mt_image();
 	unsigned datalen_orig = may_save_rtp ? packetS->datalen_orig_() : 0;
-	bool rtp_read_rslt = _read_rtp(c_branch, packetS, iscaller, sdp_flags, find_by_dest, stream_in_multiple_calls, ifname, &record_dtmf, &disable_save);
+	bool rtp_read_rslt = _read_rtp(c_branch, packetS, iscaller, sdp_flags, find_by_dest, stream_in_multiple_calls, ifname, &record_dtmf, &disable_save, hint_rtp);
 	if(if_unlikely(may_save_rtp && !disable_save)) {
 		_save_rtp(packetS, sdp_flags, enable_save_packet, record_dtmf, packetS->datalen_() != datalen_orig);
 	}
@@ -2098,15 +2099,168 @@ void Call::_read_rtp_srtp(CallBranch *c_branch, packet_s_process_0 *packetS, RTP
 	}
 }
 
-bool Call::_read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscaller, s_sdp_flags_base sdp_flags, bool find_by_dest, bool stream_in_multiple_calls, char *ifname, bool *record_dtmf, bool *disable_save) {
+Call::eExistingRtpStreamResult Call::_read_rtp_existing_stream(CallBranch *c_branch, packet_s_process_0 *packetS, RTP *rtp_i, int iscaller, bool stream_in_multiple_calls, char *ifname,
+							       const vmIP &packet_saddr, const vmIP &packet_daddr, vmPort packet_source, vmPort packet_dest,
+							       char *pkt_data, u_int32_t pkt_datalen, unsigned int curSSRC, int curpayload, bool udptl, bool *disable_save) {
+	if(rtp_i->id.iscaller) {
+		timing.last_rtp_a_packet_time_us = packetS->getTimeUS();
+	} else {
+		timing.last_rtp_b_packet_time_us = packetS->getTimeUS();
+	}
+
+	if(if_unlikely(rtp_i->link.stopReadProcessing && opt_rtp_check_both_sides_by_sdp == 1)) {
+		*disable_save = true;
+		return(existing_rtp_handled_false);
+	}
+
+	if(if_unlikely(opt_dscp)) {
+		rtp_i->sdp.dscp = packetS->header_ip_()->get_tos() >> 2;
+		if(sverb.dscp) {
+			cout << "rtpdscp " << (int)(packetS->header_ip_()->get_tos()>>2) << endl;
+		}
+	}
+
+	if(if_unlikely(udptl)) {
+		++rtp_i->s.received;
+		++rtp_i->stats.received;
+		return(existing_rtp_handled_true);
+	}
+
+	// check if codec did not change (ignore payload 13/19 CNG and TELEVENT)
+	int oldcodec = rtp_i->media.codec;
+	if(if_likely(rtp_i->media.payload2 == curpayload || curpayload == 13 || curpayload == 19 || rtp_i->media.codec == PAYLOAD_TELEVENT)) {
+		goto read;
+	} else if((rtp_i->media.payload2 == 0 && curpayload == 8) || (rtp_i->media.payload2 == 8 && curpayload == 0)) {
+		rtp_i->media.changing_codec = true;
+		this->proc.changing_codec_in_stream = true;
+		goto read;
+	} else {
+		// check if the stream started with DTMF
+		if(rtp_i->media.payload2 >= 96 && rtp_i->media.payload2 <= 127) {
+			for(int pass_find_rtpmap = 0; pass_find_rtpmap < 2; pass_find_rtpmap++) {
+				RTPMAP *_rtpmap = rtp_i->get_rtpmap(this, c_branch, pass_find_rtpmap);
+				if(_rtpmap) {
+					for(int j = 0; j < MAX_RTPMAP; j++) {
+						if(_rtpmap[j].is_set() && rtp_i->media.payload2 == _rtpmap[j].payload) {
+							if(_rtpmap[j].codec == PAYLOAD_TELEVENT) {
+								// it is DTMF
+								rtp_i->media.payload2 = curpayload;
+								goto read;
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// codec changed, check if it is not DTMF
+		if(curpayload >= 96 && curpayload <= 127) {
+			bool found = false;
+			for(int pass_find_rtpmap = 0; pass_find_rtpmap < 2 && !found; pass_find_rtpmap++) {
+				RTPMAP *_rtpmap = rtp_i->get_rtpmap(this, c_branch, pass_find_rtpmap);
+				if(_rtpmap) {
+					for(int j = 0; j < MAX_RTPMAP; j++) {
+						if(_rtpmap[j].is_set() && curpayload == _rtpmap[j].payload) {
+							rtp_i->media.codec = _rtpmap[j].codec;
+							found = true;
+						}
+					}
+				}
+			}
+			if(!found) {
+				// dynamic type codec changed but was not negotiated - do not create new RTP stream
+				return(existing_rtp_handled_false);
+			}
+		} else {
+			rtp_i->media.codec = curpayload;
+		}
+		if(rtp_i->media.codec == PAYLOAD_TELEVENT) {
+read:
+			if(if_unlikely(srtp.exists)) {
+				_read_rtp_srtp(c_branch, packetS, rtp_i, iscaller, false);
+			}
+
+			if(if_unlikely(needFraudEvRtpStream()) && rtp_i->link.index_call_ip_port >= 0) {
+				evProcessRtpStream(rtp_i->link.c_branch_created ? rtp_i->link.c_branch_created : c_branch, rtp_i->link.index_call_ip_port, rtp_i->link.index_call_ip_port_by_dest,
+						   packet_saddr, packet_source, packet_daddr, packet_dest, packetS->header_pt->ts.tv_sec);
+			}
+			if(rtp_i->id.iscaller) {
+				if(if_unlikely(!rtp.last_active_caller ||
+				   (rtp.last_active_caller != rtp_i && rtp.last_active_caller->timing.last_packet_time_us + 500000 < rtp_i->timing.last_packet_time_us))) {
+					rtp.last_active_caller = rtp_i;
+				}
+			} else {
+				if(if_unlikely(!rtp.last_active_called ||
+				   (rtp.last_active_called != rtp_i && rtp.last_active_called->timing.last_packet_time_us + 500000 < rtp_i->timing.last_packet_time_us))) {
+					rtp.last_active_called = rtp_i;
+				}
+			}
+			u_int32_t datalen = pkt_datalen;
+			bool decrypt_ok = packetS->flags.s.decrypt_ok;
+			bool rtp_read_rslt = false;
+			if(rtp_i->read(c_branch,
+				       (u_char*)pkt_data, packetS->header_ip_(), &datalen, packetS->header_pt, packet_saddr, packet_daddr, packet_source, packet_dest,
+				       packetS->sensor_id_(), packetS->sensor_ip, ifname, &decrypt_ok, &packetS->decrypt_sync)) {
+				rtp_read_rslt = true;
+				if(if_unlikely(stream_in_multiple_calls)) {
+					rtp_i->link.stream_in_multiple_calls = true;
+				}
+				if(if_unlikely(decrypt_ok != (bool)packetS->flags.s.decrypt_ok)) {
+					packetS->flags.s.decrypt_ok = decrypt_ok;
+				}
+			}
+			if(if_unlikely(rtp_stream_analysis_data)) {
+				rtp_i->rtp_stream_analysis_output();
+			}
+			if(if_unlikely(datalen != pkt_datalen)) {
+				packetS->set_datalen_(datalen);
+			}
+			if(rtp_i->id.iscaller) {
+				if(if_unlikely(rtp.last_caller != rtp_i)) {
+					rtp.last_caller = rtp_i;
+				}
+			} else {
+				if(if_unlikely(rtp.last_called != rtp_i)) {
+					rtp.last_called = rtp_i;
+				}
+			}
+			return(rtp_read_rslt ? existing_rtp_handled_true : existing_rtp_handled_false);
+		} else if(oldcodec != rtp_i->media.codec) {
+			rtp_i->media.changing_codec = true;
+			this->proc.changing_codec_in_stream = true;
+			if((oldcodec == 0 && rtp_i->media.codec == 8) || (oldcodec == 8 && rtp_i->media.codec == 0)) {
+				goto read;
+			} else {
+				int fixed_count = rtp_size() < MAX_SSRC_PER_CALL_FIX ? rtp_size() : MAX_SSRC_PER_CALL_FIX;
+				for(int j = 0; j < rtp_size(); j++) {
+					if(j < fixed_count && rtp.fix[j].ssrc != curSSRC) {
+						continue;
+					}
+					RTP *rtp_j = rtp_stream_by_index(j);
+					if(rtp_j->id.ssrc2 == curSSRC &&
+					   rtp_j->eqAddrPort(packet_saddr, packet_daddr, packet_source, packet_dest) &&
+					   rtp_j->media.payload2 == curpayload) {
+						rtp_i = rtp_j;
+						goto read;
+					}
+				}
+			}
+		}
+	}
+	return(existing_rtp_not_handled);
+}
+
+bool Call::_read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscaller, s_sdp_flags_base sdp_flags, bool find_by_dest, bool stream_in_multiple_calls, char *ifname, bool *record_dtmf, bool *disable_save, RTP *hint_rtp) {
  
-	removeRTP_ifSetFlag();
+	if(if_unlikely(removeRTP_ifSetFlag())) {
+		hint_rtp = NULL;
+	}
  
 	vmIP packet_saddr = packetS->saddr_();
 	vmIP packet_daddr = packetS->daddr_();
 	vmPort packet_source = packetS->source_();
 	vmPort packet_dest = packetS->dest_();
-	if(iscaller < 0) {
+	if(if_unlikely(iscaller < 0)) {
 		if(this->is_sipcaller(c_branch, packet_saddr, packet_source, packet_daddr, packet_dest) ||
 		   this->is_sipcalled(c_branch, packet_daddr, packet_dest, packet_saddr, packet_source) ||
 		   this->is_sipcaller(c_branch, packet_saddr, packet_source, 0, 0) ||
@@ -2172,201 +2326,70 @@ bool Call::_read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int isca
 		return(false);
 	}
 
-	/* TODO:IPHDR ?
-	if(opt_dscp && packetS->header_ip_offset) {
-		packetS->header_ip_offset = packetS->dataoffset - sizeof(struct iphdr2) - sizeof(udphdr2);
+	bool check_televent_dtmf =
+		(opt_saverfc2833 || !enable_save_dtmf_pcap(this)) &&
+		(unsigned)curpayload < 128 &&
+		((c_branch->rtpmap_televent_mask[curpayload >> 6] >> (curpayload & 63)) & 1ULL);
+
+	if(if_likely(hint_rtp && !check_televent_dtmf &&
+		     hint_rtp->id.ssrc2 == curSSRC &&
+		     hint_rtp->eqAddrPort(packet_saddr, packet_daddr, packet_source, packet_dest))) {
+		eExistingRtpStreamResult existing_res =
+			_read_rtp_existing_stream(c_branch, packetS, hint_rtp, iscaller, stream_in_multiple_calls, ifname,
+						  packet_saddr, packet_daddr, packet_source, packet_dest,
+						  pkt_data, pkt_datalen, curSSRC, curpayload, udptl, disable_save);
+		if(if_likely(existing_res != existing_rtp_not_handled)) {
+			return(existing_res == existing_rtp_handled_true);
+		}
 	}
-	*/
 
-	/*
-	static int _rtp_c;
-	++_rtp_c;
-	cout << "RTP " << _rtp_c << endl
-	     << " * " << hex << curSSRC << dec
-	     << " " << packetS->saddr_().getString() << ":" << packetS->source_().getString() << " -> "
-	     << packetS->daddr_().getString() << ":" << packetS->dest_().getString() << endl;
-	for(int i = 0; i < rtp_size(); i++) { RTP *rtp_i = rtp_stream_by_index(i);
-		cout << " - " << hex << rtp_i->id.ssrc2 << dec
-		     << " " << rtp_i->id.saddr.getString() << ":" << rtp_i->id.sport.getString() << " -> "
-		     << rtp_i->id.daddr.getString() << ":" << rtp_i->id.dport.getString() << endl;
-	}
-	*/
-	
-	for(int i = 0; i < rtp_size(); i++) { RTP *rtp_i = rtp_stream_by_index(i);
-		if(rtp_i->id.ssrc2 == curSSRC) {
-/*
-			if(rtp_i->pkt.last_seq == tmprtp.getSeqNum()) {
-				//ignore duplicated RTP with the same sequence
-				//if(verbosity > 1) printf("ignoring lastseq[%u] seq[%u] saddr[%u] dport[%u]\n", rtp_stream_by_index(i)->pkt.last_seq, tmprtp.getSeqNum(), packetS->saddr_(), packetS->dest_());
-				if(rtp_locked) rtp_unlock();
-				return(false);
+	int stream_count = rtp_size();
+	int fixed_count = stream_count < MAX_SSRC_PER_CALL_FIX ? stream_count : MAX_SSRC_PER_CALL_FIX;
+	u_int16_t packet_sport_num = packet_source.getPort();
+	u_int16_t packet_dport_num = packet_dest.getPort();
+	for(int i = 0; i < stream_count; i++) {
+		RTP *rtp_i;
+		if(if_likely(i < fixed_count)) {
+			if(rtp.fix[i].ssrc != curSSRC) {
+				continue;
 			}
-*/
-
-			if (if_unlikely((opt_saverfc2833 || !enable_save_dtmf_pcap(this)) &&
-					(unsigned)curpayload < 128 &&
-					((c_branch->rtpmap_televent_mask[curpayload >> 6] >> (curpayload & 63)) & 1ULL))) { // DTMF in dynamic payload types (rfc4733)
-				RTPMAP *_rtpmap = rtp_i->get_rtpmap(this, c_branch);
-				if(_rtpmap) {
-					for(int j = 0; j < MAX_RTPMAP; j++) {
-						if(_rtpmap[j].is_set() && _rtpmap[j].codec == PAYLOAD_TELEVENT && _rtpmap[j].payload == curpayload) {
-							if (!enable_save_dtmf_pcap(this)) {
-								*disable_save = true;
-							}
-							if (opt_saverfc2833) {
-								*record_dtmf = true;
-							}
-							break;
+			if(if_likely(!check_televent_dtmf) &&
+			   (rtp.fix[i].sport != packet_sport_num || rtp.fix[i].dport != packet_dport_num)) {
+				continue;
+			}
+			rtp_i = rtp.fix[i].stream;
+			if(if_unlikely(rtp_i == hint_rtp && !check_televent_dtmf)) {
+				continue;
+			}
+		} else {
+			rtp_i = rtp_stream_by_index(i);
+			if(rtp_i->id.ssrc2 != curSSRC) {
+				continue;
+			}
+		}
+		if(if_unlikely(check_televent_dtmf)) {
+			RTPMAP *_rtpmap = rtp_i->get_rtpmap(this, c_branch);
+			if(_rtpmap) {
+				for(int j = 0; j < MAX_RTPMAP; j++) {
+					if(_rtpmap[j].is_set() && _rtpmap[j].codec == PAYLOAD_TELEVENT && _rtpmap[j].payload == curpayload) {
+						if(!enable_save_dtmf_pcap(this)) {
+							*disable_save = true;
 						}
+						if(opt_saverfc2833) {
+							*record_dtmf = true;
+						}
+						break;
 					}
 				}
 			}
-			if(rtp_i->eqAddrPort(packet_saddr, packet_daddr, packet_source, packet_dest)) {
-				//if(verbosity > 1) printf("found seq[%u] saddr[%u] dport[%u]\n", tmprtp.getSeqNum(), packetS->saddr_(), packetS->dest_());
-				// found 
-			 
-				if(rtp_i->id.iscaller) {
-					timing.last_rtp_a_packet_time_us = packetS->getTimeUS();
-				} else {
-					timing.last_rtp_b_packet_time_us = packetS->getTimeUS();
-				}
-
-				if(rtp_i->link.stopReadProcessing && opt_rtp_check_both_sides_by_sdp == 1) {
-					*disable_save = true;
-					return(false);
-				}
-			 
-				if(opt_dscp) {
-					rtp_i->sdp.dscp = packetS->header_ip_()->get_tos() >> 2;
-					if(sverb.dscp) {
-						cout << "rtpdscp " << (int)(packetS->header_ip_()->get_tos()>>2) << endl;
-					}
-				}
-				
-				if(udptl) {
-					++rtp_i->s.received;
-					++rtp_i->stats.received;
-					return(true);
-				}
-				
-				// check if codec did not changed but ignore payload 13 and 19 which is CNG and 101 which is DTMF
-				int oldcodec = rtp_i->media.codec;
-				if(curpayload == 13 or curpayload == 19 or rtp_i->media.codec == PAYLOAD_TELEVENT or rtp_i->media.payload2 == curpayload) {
-					goto read;
-				} else if((rtp_i->media.payload2 == 0 && curpayload == 8) || (rtp_i->media.payload2 == 8 && curpayload == 0)) {
-					rtp_i->media.changing_codec = true;
-					this->proc.changing_codec_in_stream = true;
-					goto read;
-				} else {
-					// check if the stream started with DTMF
-					if(rtp_i->media.payload2 >= 96 && rtp_i->media.payload2 <= 127) {
-						for(int pass_find_rtpmap = 0; pass_find_rtpmap < 2; pass_find_rtpmap++) {
-							RTPMAP *_rtpmap = rtp_i->get_rtpmap(this, c_branch, pass_find_rtpmap);
-							if(_rtpmap) {
-								for(int j = 0; j < MAX_RTPMAP; j++) {
-									if(_rtpmap[j].is_set() && rtp_i->media.payload2 == _rtpmap[j].payload) {
-										if(_rtpmap[j].codec == PAYLOAD_TELEVENT) {
-											//it is DTMF 
-											rtp_i->media.payload2 = curpayload;
-											goto read;
-										}
-									}
-								}
-							}
-						}
-					}
-
-					//codec changed, check if it is not DTMF 
-					if(curpayload >= 96 && curpayload <= 127) {
-						bool found = false;
-						for(int pass_find_rtpmap = 0; pass_find_rtpmap < 2 && !found; pass_find_rtpmap++) {
-							RTPMAP *_rtpmap = rtp_i->get_rtpmap(this, c_branch, pass_find_rtpmap);
-							if(_rtpmap) {
-								for(int j = 0; j < MAX_RTPMAP; j++) {
-									if(_rtpmap[j].is_set() && curpayload == _rtpmap[j].payload) {
-										rtp_i->media.codec = _rtpmap[j].codec;
-										found = true;
-									}
-								}
-							}
-						}
-						if(!found) {
-							// dynamic type codec changed but was not negotiated - do not create new RTP stream
-							return(rtp_read_rslt);
-						}
-					} else {
-						rtp_i->media.codec = curpayload;
-					}
-					if(rtp_i->media.codec == PAYLOAD_TELEVENT) {
-read:
-
-						if(if_unlikely(srtp.exists)) {
-							_read_rtp_srtp(c_branch, packetS, rtp_i, iscaller, false);
-						}
-						
-						if(rtp_i->link.index_call_ip_port >= 0) {
-							evProcessRtpStream(rtp_i->link.c_branch_created ? rtp_i->link.c_branch_created : c_branch, rtp_i->link.index_call_ip_port, rtp_i->link.index_call_ip_port_by_dest,
-									   packet_saddr, packet_source, packet_daddr, packet_dest, packetS->header_pt->ts.tv_sec);
-						}
-						if(rtp_i->id.iscaller) {
-							if(if_unlikely(!rtp.last_active_caller || 
-							   (rtp.last_active_caller != rtp_i && rtp.last_active_caller->timing.last_packet_time_us + 500000 < rtp_i->timing.last_packet_time_us))) {
-								rtp.last_active_caller = rtp_i;
-							}
-						} else {
-							if(if_unlikely(!rtp.last_active_called || 
-							   (rtp.last_active_called != rtp_i && rtp.last_active_called->timing.last_packet_time_us + 500000 < rtp_i->timing.last_packet_time_us))) {
-								rtp.last_active_called = rtp_i;
-							}
-						}
-						u_int32_t datalen = pkt_datalen;
-						bool decrypt_ok = packetS->flags.s.decrypt_ok;
-						if(rtp_i->read(c_branch,
-							       (u_char*)pkt_data, packetS->header_ip_(), &datalen, packetS->header_pt, packet_saddr, packet_daddr, packet_source, packet_dest,
-							       packetS->sensor_id_(), packetS->sensor_ip, ifname, &decrypt_ok, &packetS->decrypt_sync)) {
-							rtp_read_rslt = true;
-							if(if_unlikely(stream_in_multiple_calls)) {
-								rtp_i->link.stream_in_multiple_calls = true;
-							}
-							packetS->flags.s.decrypt_ok = decrypt_ok;
-						}
-						if(if_unlikely(rtp_stream_analysis_data)) {
-							rtp_i->rtp_stream_analysis_output();
-						}
-						if(if_unlikely(datalen != pkt_datalen)) {
-							packetS->set_datalen_(datalen);
-						}
-						if(rtp_i->id.iscaller) {
-							rtp.last_caller = rtp_i;
-						} else {
-							rtp.last_called = rtp_i;
-						}
-						return(rtp_read_rslt);
-					} else if(oldcodec != rtp_i->media.codec){
-						rtp_i->media.changing_codec = true;
-						this->proc.changing_codec_in_stream = true;
-						if((oldcodec == 0 && rtp_i->media.codec == 8) || (oldcodec == 8 && rtp_i->media.codec == 0)) {
-							goto read;
-						} else {
-							for(int j = 0; j < rtp_size(); j++) { RTP *rtp_j = rtp_stream_by_index(j);
-								if(rtp_j->id.ssrc2 == curSSRC &&
-								   rtp_j->eqAddrPort(packet_saddr, packet_daddr, packet_source, packet_dest) &&
-								   rtp_j->media.payload2 == curpayload) {
-									 i = j;
-									 rtp_i = rtp_j;
-									 goto read;
-								}
-							}
-						}
-						/*
-						//codec changed and it is not DTMF, reset ssrc so the stream will not match and new one is used
-						if(verbosity > 1) printf("mchange [%d] [%d]?\n", rtp_i->media.codec, oldcodec);
-						rtp_i->id.ssrc2 = 0;
-						*/
-					} else {
-						//if(verbosity > 1) printf("wtf lastseq[%u] seq[%u] saddr[%u] dport[%u] oldcodec[%u] rtp_stream_by_index(i)->codec[%u] rtp_stream_by_index(i)->payload2[%u] curpayload[%u]\n", rtp_stream_by_index(i)->pkt.last_seq, tmprtp.getSeqNum(), packetS->saddr_(), packetS->dest_(), oldcodec, rtp_stream_by_index(i)->media.codec, rtp_stream_by_index(i)->media.payload2, curpayload);
-					}
-				}
+		}
+		if(rtp_i->eqAddrPort(packet_saddr, packet_daddr, packet_source, packet_dest)) {
+			eExistingRtpStreamResult existing_res =
+				_read_rtp_existing_stream(c_branch, packetS, rtp_i, iscaller, stream_in_multiple_calls, ifname,
+							  packet_saddr, packet_daddr, packet_source, packet_dest,
+							  pkt_data, pkt_datalen, curSSRC, curpayload, udptl, disable_save);
+			if(existing_res != existing_rtp_not_handled) {
+				return(existing_res == existing_rtp_handled_true);
 			}
 		}
 	}
@@ -2556,7 +2579,7 @@ read:
 		rtp_new->files.basefilename[1023] = 0;
 		#endif
 
-		if(rtp_new->link.index_call_ip_port >= 0) {
+		if(if_unlikely(needFraudEvRtpStream()) && rtp_new->link.index_call_ip_port >= 0) {
 			evProcessRtpStream(c_branch, rtp_new->link.index_call_ip_port, rtp_new->link.index_call_ip_port_by_dest, 
 					   packetS->saddr_(), packetS->source_(), packetS->daddr_(), packetS->dest_(), packetS->header_pt->ts.tv_sec);
 		}
@@ -2621,7 +2644,12 @@ read:
 			rtp_new->rtp_stream_analysis_output();
 		}
 		packetS->set_datalen_(datalen);
-		for(int i = 0; i < rtp_size(); i++) { RTP *rtp_i = rtp_stream_by_index(i);
+		int port_check_fixed_count = rtp_size() < MAX_SSRC_PER_CALL_FIX ? rtp_size() : MAX_SSRC_PER_CALL_FIX;
+		for(int i = 0; i < rtp_size(); i++) {
+			if(i < port_check_fixed_count && rtp.fix[i].ssrc != curSSRC) {
+				continue;
+			}
+			RTP *rtp_i = rtp_stream_by_index(i);
 			if(rtp_i->id.ssrc2 == curSSRC &&
 			   rtp_i->id.saddr == packetS->saddr_() && rtp_i->id.daddr == packetS->daddr_() &&
 			   (find_by_dest ?
@@ -11630,11 +11658,13 @@ void Call::createListeningBuffers() {
 			}
 		}
 	}
+	VM_ATOMIC_STORE_RELEASE(proc.has_listening_audio, true);
 	pthread_mutex_unlock(&audio.listening_worker_run_lock);
 }
 
 void Call::destroyListeningBuffers() {
 	pthread_mutex_lock(&audio.listening_worker_run_lock);
+	VM_ATOMIC_STORE_RELEASE(proc.has_listening_audio, false);
 	for(int i = 0; i < 2; i++) {
 		if(audio.buffer_data[i].audiobuffer) {
 			delete audio.buffer_data[i].audiobuffer;
@@ -15379,7 +15409,7 @@ string Call::get_rtp_streams_info_json() {
 	#if not EXPERIMENTAL_LITE_RTP_MOD
 	unsigned counter = 0;
 	for(int i = 0; i < min(rtp.ssrc_n, MAX_SSRC_PER_CALL_FIX); i++) {
-		RTP *rtp = this->rtp.fix[i];
+		RTP *rtp = this->rtp.fix[i].stream;
 		if(rtp) {
 			if(counter) {
 				rslt += ",";
