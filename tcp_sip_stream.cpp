@@ -25,7 +25,7 @@ extern bool opt_sip_tcp_reassembly_ext;
 
 // --- SIP start-line classifier & resync scanner ---
 
-int TcpSipStreamEngine::classifySipStart(const u_char *p, u_int32_t len) {
+int TcpSipStreamEngine::checkSipStart(const u_char *p, u_int32_t len) {
 	return(check_sip_start(p, len));
 }
 
@@ -45,7 +45,7 @@ int TcpSipStreamEngine::findNextSipStart(const u_char *p, u_int32_t len) {
 		if(cand >= len) {
 			return -1;
 		}
-		if(classifySipStart(p + cand, len - cand) >= 0) {
+		if(checkSipStart(p + cand, len - cand) >= 0) {
 			return (int)cand;
 		}
 		pos = cand;
@@ -56,7 +56,7 @@ int TcpSipStreamEngine::findNextSipStart(const u_char *p, u_int32_t len) {
 		const u_char *h1 = (const u_char*)memmem(p + 1, scan_len - 1, "INVITE ", 7);
 		const u_char *h2 = (const u_char*)memmem(p + 1, scan_len - 1, "SIP/2.0 ", 8);
 		const u_char *best = (h1 && h2) ? (h1 < h2 ? h1 : h2) : (h1 ? h1 : h2);
-		if(best && classifySipStart(best, len - (u_int32_t)(best - p)) >= 0) {
+		if(best && checkSipStart(best, len - (u_int32_t)(best - p)) >= 0) {
 			return (int)(best - p);
 		}
 	}
@@ -374,7 +374,7 @@ u_int32_t TcpSipStreamEngine::DirStream::frameBuffer(const u_char *data, u_int32
 			break;
 		}
 		if(scan > skip_start) {
-			bool valid_after = is_websocket_candidate_byte(data[scan]) || classifySipStart(data + scan, len - scan) >= 0;
+			bool valid_after = is_websocket_candidate_byte(data[scan]) || checkSipStart(data + scan, len - scan) >= 0;
 			if(!valid_after && !synced && !saw_syn && !has_seq_bound && !pre && len <= PRE_TAIL_MAX_BYTES &&
 			   findNextSipStart(data + scan, len - scan) < 0) {
 				break;
@@ -431,7 +431,7 @@ u_int32_t TcpSipStreamEngine::DirStream::frameBuffer(const u_char *data, u_int32
 		}
 
 		// Check SIP start-line
-		int sip_start = classifySipStart(p, rem);
+		int sip_start = checkSipStart(p, rem);
 		if(sip_start == 0) {
 			// Valid prefix of a SIP method/status split across TCP segment boundary
 			break;
@@ -729,6 +729,116 @@ void TcpSipStreamEngine::DirStream::pushPreFirstSeq(u_int32_t seq, u_int32_t ack
 	maybeRetirePre(pkt_ms, out);
 }
 
+static bool isValidSyntheticWebSocket(const u_char *p, u_int32_t rem) {
+	if(!rem || !is_websocket_candidate_byte(p[0])) {
+		return(false);
+	}
+	cWebSocketHeader ws(const_cast<u_char*>(p), rem);
+	if(!ws.isHeaderSizeOk()) {
+		return(false);
+	}
+	u_int64_t hdr_len = ws.getHeaderLength();
+	u_int64_t data_len = ws.getDataLength();
+	if(data_len > TcpSipStreamEngine::MAX_WS_FRAME_BYTES) {
+		return(false);
+	}
+	u_int64_t flen64 = hdr_len + data_len;
+	if(flen64 < 2 || flen64 > TcpSipStreamEngine::MAX_WS_FRAME_BYTES) {
+		return(false);
+	}
+	if(p[0] >= 0x88 && p[0] <= 0x8A) {
+		return(data_len <= 125 && (u_int64_t)rem >= flen64);
+	}
+	if(p[0] == 0xC1) {
+		return(ws.isCompressed() && data_len > 0 && (u_int64_t)rem >= flen64);
+	}
+	if(data_len == 0) {
+		return((u_int64_t)rem == flen64);
+	}
+	if((u_int64_t)rem <= hdr_len) {
+		return(false);
+	}
+	u_int64_t avail64 = (u_int64_t)rem - hdr_len;
+	if(avail64 > data_len) {
+		avail64 = data_len;
+	}
+	u_int32_t sample_len = avail64 > 64 ? 64u : (u_int32_t)avail64;
+	u_char sample[64];
+	const u_char *payload = p + hdr_len;
+	if(ws.isMask()) {
+		const u_char *mask = ws.getMask();
+		for(u_int32_t i = 0; i < sample_len; ++i) {
+			sample[i] = payload[i] ^ mask[i & 3];
+		}
+		payload = sample;
+	}
+	u_int32_t skip = 0;
+	while(skip < sample_len && (payload[skip] == '\r' || payload[skip] == '\n' || payload[skip] == '\0')) {
+		++skip;
+	}
+	if(skip >= sample_len) {
+		return(data_len <= 4 && (u_int64_t)rem >= flen64);
+	}
+	return(TcpSipStreamEngine::checkSipStart(payload + skip, sample_len - skip) > 0);
+}
+
+static bool isValidSyntheticSipMsg(const u_char *buf_ptr, u_int32_t buf_len,
+				   int hdr_total_len, bool hdr_has_cl, u_int32_t hdr_cl,
+				   const u_char *data, u_int32_t datalen, u_int32_t datacaplen) {
+	u_int32_t check_off = 0;
+	u_int32_t check_len = datacaplen < datalen ? datacaplen : datalen;
+	while(check_off < check_len && (data[check_off] == '\r' || data[check_off] == '\n' || data[check_off] == '\0')) {
+		++check_off;
+	}
+	if(check_off >= check_len) {
+		return(false);
+	}
+	const u_char *p = data + check_off;
+	u_int32_t rem = check_len - check_off;
+	if(isValidSyntheticWebSocket(p, rem)) {
+		return(true);
+	}
+	if(TcpSipStreamEngine::checkSipStart(p, rem) <= 0) {
+		return(false);
+	}
+	bool buf_has_cl = hdr_has_cl;
+	u_int32_t buf_cl = hdr_cl;
+	int buf_hdr_tot = hdr_total_len;
+	if(buf_hdr_tot == 0 && buf_ptr && buf_len > 0) {
+		u_int32_t buf_off = 0;
+		while(buf_off < buf_len && (buf_ptr[buf_off] == '\r' || buf_ptr[buf_off] == '\n' || buf_ptr[buf_off] == '\0')) {
+			++buf_off;
+		}
+		if(buf_off < buf_len) {
+			bool parsed_has_cl = false;
+			u_int32_t parsed_cl = 0;
+			int parsed_hdr_tot = 0;
+			if(TcpReassemblySip::parseSipHeader(buf_ptr + buf_off, (int)(buf_len - buf_off), parsed_has_cl, parsed_cl, parsed_hdr_tot, 0, NULL) > 0) {
+				buf_has_cl = parsed_has_cl;
+				buf_cl = parsed_cl;
+				buf_hdr_tot = (int)buf_off + parsed_hdr_tot;
+			}
+		}
+	}
+	if(buf_hdr_tot > 0 && buf_has_cl && (u_int64_t)buf_len + datalen == (u_int64_t)buf_hdr_tot + buf_cl) {
+		bool new_has_cl = false;
+		u_int32_t new_cl = 0;
+		int new_hdr_tot = 0;
+		if(TcpReassemblySip::parseSipHeader(p, (int)rem, new_has_cl, new_cl, new_hdr_tot, 0, NULL) <= 0) {
+			return(false);
+		}
+		const u_char *first_nl = (const u_char*)memchr(p, '\n', (size_t)new_hdr_tot);
+		if(!first_nl) {
+			return(false);
+		}
+		size_t hdr_rest = (size_t)new_hdr_tot - (size_t)(first_nl + 1 - p);
+		if(!memchr(first_nl + 1, ':', hdr_rest)) {
+			return(false);
+		}
+	}
+	return(true);
+}
+
 void TcpSipStreamEngine::DirStream::pushSegment(u_int32_t seq, u_int32_t ack, u_int8_t tcp_flags,
 						timeval ts, u_int64_t pkt_ms,
 						const u_char *data, u_int32_t datalen, u_int32_t datacaplen,
@@ -768,6 +878,21 @@ void TcpSipStreamEngine::DirStream::pushSegment(u_int32_t seq, u_int32_t ack, u_
 		first_seq = seq;
 		rcv_nxt = seq;
 		created_ms = pkt_ms;
+	} else if(seq == 0 && ack == 0 && !has_seq_bound && !ooo_head &&
+		  ((!saw_syn && first_seq == 0) || (saw_syn && first_seq == 1))) {
+		saw_syn = false;
+		first_seq = 0;
+		if(bufLen() > 0) {
+			if(isValidSyntheticSipMsg(buf + buf_head, bufLen(), hdr_total_len, hdr_has_cl, hdr_cl, data, datalen, datacaplen)) {
+				clearBuffer();
+				clearPre();
+				rcv_nxt = 0;
+			} else {
+				seq = rcv_nxt;
+			}
+		} else {
+			rcv_nxt = 0;
+		}
 	}
 
 	if(pre || pre_tail) {

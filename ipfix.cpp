@@ -449,7 +449,7 @@ int cIPFixConnection::process(SimpleBuffer *data) {
 		offset += length;
 		++counter;
 	} while(offset < data->size() &&
-		data->size() - offset > sizeof(sIPFixHeader));
+		data->size() - offset >= sizeof(sIPFixHeader));
 	if(offset == data->size()) {
 		data->clear();
 	} else {
@@ -720,6 +720,9 @@ void cIPFixConnection::push_packet(vmIPport src, vmIPport dst,
 		header_plus.header_ip_offset = sizeof(ether_header);
 		header_plus.dlink = dlink;
 		header_plus.pid.clear();
+		if(tcp) {
+			header_plus.pid.flags |= FLAG_TCP_NO_REASSEMBLY;
+		}
 		if(!block_store->add_hp_ext(&header_plus, packet)) {
 			extern PcapQueue_readFromFifo *pcapQueueQ;
 			if(pcapQueueQ) {
@@ -855,7 +858,7 @@ int checkIPFixData(SimpleBuffer *data, bool strict) {
 		offset += length;
 		++counter;
 	} while(offset < data->size() &&
-		data->size() - offset > sizeof(sIPFixHeader));
+		data->size() - offset >= sizeof(sIPFixHeader));
 	return(strict ? offset == data->size() : counter > 0);
 }
 

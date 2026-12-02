@@ -170,6 +170,9 @@ void cRibbonSbc_ProcessData::pushPacket(pcap_pkthdr *header, u_char *packet, uns
 		header_plus.header_ip_offset = sizeof(ether_header);
 		header_plus.dlink = dlink;
 		header_plus.pid.clear();
+		if(tcp) {
+			header_plus.pid.flags |= FLAG_TCP_NO_REASSEMBLY;
+		}
 		if(!block_store->add_hp_ext(&header_plus, packet)) {
 			extern PcapQueue_readFromFifo *pcapQueueQ;
 			if(pcapQueueQ) {

@@ -10144,7 +10144,7 @@ bool PcapQueue_readFromFifo::processPacket_analysis(sHeaderPacketPQout* hp) {
 		} else if(header_ip_protocol == IPPROTO_TCP) {
 			tcphdr2 *header_tcp = (tcphdr2*)((char*)header_ip + header_ip->get_hdr_size());
 			datalen = get_tcp_data_len(header_ip, header_tcp, &data, hp->packet, header->caplen);
-			pflags.set_tcp(1);
+			pflags.set_tcp((hp->header->pid.flags & FLAG_TCP_NO_REASSEMBLY) ? 2 : 1);
 			sport = header_tcp->get_source();
 			dport = header_tcp->get_dest();
 			if(opt_enable_ss7 && (ss7portmatrix[sport] || ss7portmatrix[dport])) {
@@ -10259,7 +10259,7 @@ bool PcapQueue_readFromFifo::processPacket_push(sHeaderPacketPQout *hp) {
 		mirrorip->send((char *)header_ip, (int)(header->caplen - ((u_char*)header_ip - hp->packet)));
 	}
 	
-	if(hp->header_ip_protocol == IPPROTO_TCP) {
+	if(hp->header_ip_protocol == IPPROTO_TCP && hp->pflags.get_tcp() != 2) {
 		if(opt_enable_http && (httpportmatrix[hp->sport] || httpportmatrix[hp->dport]) && 
 		   tcpReassemblyHttp->check_ip(header_ip->get_saddr(), header_ip->get_daddr())) {
 			tcpReassemblyHttp->push_tcp(header, header_ip, hp->packet, !hp->block_store,

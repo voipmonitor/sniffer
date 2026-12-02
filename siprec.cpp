@@ -1578,11 +1578,14 @@ void cSipRecPacketSender::pushPacket(pcap_pkthdr *header, u_char *packet, unsign
 		header_plus.dlink = dlink;
 		header_plus.detect_headers = 1;
 		header_plus.eth_protocol = src_ip.is_v6() ? ETHERTYPE_IPV6 : ETHERTYPE_IP;
+		if(tcp) {
+			header_plus.pid.flags |= FLAG_TCP_NO_REASSEMBLY;
+		}
 		if(!block_store->add_hp_ext(&header_plus, packet)) {
 			extern PcapQueue_readFromFifo *pcapQueueQ;
 			if(pcapQueueQ) {
 				pcapQueueQ->addBlockStoreToPcapStoreQueue_ext(block_store);
-				block_store = new FILE_LINE(0) pcap_block_store;
+				block_store = new FILE_LINE(0) pcap_block_store(pcap_block_store::plus2);
 				block_store->add_hp_ext(&header_plus, packet);
 			} else {
 				delete block_store;

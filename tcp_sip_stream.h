@@ -245,7 +245,7 @@ public:
 	void getStats(u_int32_t &links, u_int32_t &buffered_dirs, u_int32_t &ooo_segs) const;
 	size_t getLinkCount() const;
 
-	static int classifySipStart(const u_char *p, u_int32_t len);
+	static int checkSipStart(const u_char *p, u_int32_t len);
 	static int findNextSipStart(const u_char *p, u_int32_t len);
 	static u_int64_t hashLinkKey(const LinkKey &k);
 	static inline void makeCanonicalKey(const vmIP &saddr, u_int16_t sport,
