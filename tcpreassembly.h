@@ -273,7 +273,8 @@ public:
 				    u_char *data, u_int32_t datalen, u_int32_t *rslt_datalen,
 				    bool skipRetransmission = false, u_int32_t seq = 0);
 	bool existsWebSocketInflateContext(vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst);
-	void destroyWebSocketInflate(vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst);
+	virtual void destroyWebSocketInflate(vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst);
+	virtual void flushBatch() {}
 private:
 	void lock_websocket_inflate() {
 		extern int opt_sip_tcp_reassembly_ext_usleep;
@@ -785,6 +786,7 @@ public:
 		this->remainDataFailCounter[0] = 0;
 		this->remainDataFailCounter[1] = 0;
 		this->skip_websocket_inflate_link_timeout_due_to_fin_rst = false;
+		this->has_unencrypted_sip_state = false;
 	}
 	~TcpReassemblyLink();
 	bool push(TcpReassemblyStream::eDirection direction,
@@ -983,6 +985,12 @@ public:
 	void joinSipOffsets();
 	void clearCompleteStreamsData();
 	bool checkDuplicitySeq(u_int32_t newSeq);
+	bool getHasUnencryptedSipState() {
+		return(has_unencrypted_sip_state);
+	}
+	void setHasUnencryptedSipState(bool value) {
+		has_unencrypted_sip_state = value;
+	}
 private:
 	void lock_queue() {
 		extern int opt_sip_tcp_reassembly_ext_usleep;
@@ -1050,6 +1058,7 @@ private:
 	list<d_u_int32_t> sip_offsets;
 	u_int64_t counter;
 	bool exists_sip;
+	bool has_unencrypted_sip_state;
 friend class TcpReassembly;
 friend class TcpReassemblyStream;
 };
@@ -1165,6 +1174,11 @@ public:
 	void setEnablePacketThread(bool enablePacketThread = true) {
 		this->enablePacketThread = enablePacketThread;
 		this->createPacketThread();
+	}
+	void flushDataCallbackBatch() {
+		if(!this->enablePacketThread && this->dataCallback) {
+			this->dataCallback->flushBatch();
+		}
 	}
 	void setDataCallback(TcpReassemblyProcessData *dataCallback) {
 		this->dataCallback = dataCallback;

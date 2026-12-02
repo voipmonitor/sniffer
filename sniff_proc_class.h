@@ -246,15 +246,13 @@ public:
 				return(false);
 			}
 		}
-		extern int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp);
 		if(data_len < 10 ||
-		   !check_sip20((char*)data, data_len, NULL, true)) {
+		   !check_sip((char*)data, data_len, NULL, true)) {
 			return(false);
 		}
 		return(_checkSip(data, data_len, strict_mode, offsets, data_len_used));
 	}
 	static int _checkSip(u_char *data, int data_len, int8_t strict_mode, list<d_u_int32_t> *offsets = NULL, int *data_len_used = NULL) {
-		extern int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp);
 		int count_ok = 0;
 		u_int32_t offset = 0;
 		int data_len_orig = data_len;
@@ -331,7 +329,7 @@ public:
 					}
 					return(count_ok + 1);
 				}
-				if(!check_sip20((char*)(data + next_skip), data_len - next_skip, NULL, true)) {
+				if(!check_sip((char*)(data + next_skip), data_len - next_skip, NULL, true)) {
 					if(data_len_used) {
 						*data_len_used = (strict_mode & _chssm_strict) ? 0 : offset + next_skip;
 					}
@@ -760,6 +758,7 @@ public:
 		#endif
 		bool need_sip_process = (!pflags.other_processing() &&
 					 (pflags.is_ssl() ||
+					  pflags.is_ssl_redir_unencr_sip() ||
 					  sipportmatrix[source] || sipportmatrix[dest] ||
 					  pflags.is_skinny() ||
 					  pflags.is_mgcp() ||
@@ -1689,6 +1688,7 @@ private:
 		#endif
 		bool need_sip_process = (!packet_data->pflags.other_processing() &&
 					 (packet_data->pflags.is_ssl() ||
+					  packet_data->pflags.is_ssl_redir_unencr_sip() ||
 					  sipportmatrix[packet_data->source] || sipportmatrix[packet_data->dest] ||
 					  packet_data->pflags.is_skinny() ||
 					  packet_data->pflags.is_mgcp() ||
@@ -1720,8 +1720,7 @@ private:
 					   min(packet_data->datalen, (u_int32_t)(header->caplen - packet_data->data_offset)))))) :
 			       false;
 		if(need_sip_process && is_rtp && opt_t2_boost_direct_rtp) {
-			extern bool check_sip_method(u_char *data, unsigned long len);
-			if(check_sip_method(packet + packet_data->data_offset, packet_data->datalen)) {
+			if(check_sip_start(packet + packet_data->data_offset, packet_data->datalen) == 1) {
 				is_rtp = false;
 			} else {
 				need_sip_process = false;
@@ -1894,6 +1893,9 @@ private:
 			       const u_char *data, int datalen,
 			       vmIP saddr, vmIP daddr,
 			       vmPort source, vmPort dest) {
+		if(pflags.is_ssl() || pflags.is_ssl_redir_unencr_sip()) {
+			return;
+		}
 		extern int opt_skinny;
 		extern int opt_mgcp;
 		extern bool opt_enable_diameter;

@@ -16,8 +16,7 @@ using namespace std;
 
 extern int opt_enable_ssl;
 extern bool opt_ssl_enable_redirection_unencrypted_sip_content;
-
-extern int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp);
+extern unsigned int opt_ssl_link_timeout;
 
 #if defined(HAVE_SSL_WS)
 extern void decrypt_ssl(vector<string> *rslt_decrypt, char *data, unsigned int datalen, unsigned int saddr, unsigned int daddr, int sport, int dport);
@@ -33,12 +32,43 @@ extern char *ssl_portmatrix;
 static volatile int ssl_ipport_sync = 0;
 
 
+static inline bool canStartUnencryptedSipNoState(u_char *data, u_int32_t datalen) {
+	u_int32_t pos = 0;
+	while(pos < datalen && (data[pos] == '\r' || data[pos] == '\n')) {
+		++pos;
+	}
+	if(pos == datalen) {
+		return(true);
+	}
+	u_char *cur = data + pos;
+	u_int32_t cur_len = datalen - pos;
+	u_char b0 = cur[0];
+	if(is_websocket_candidate_byte(b0)) {
+		return(cur_len >= 2);
+	}
+	if(cur_len < 4) {
+		return(false);
+	}
+	if((b0 == 'G' && cur_len >= 16 && memcmp(cur, "GET ", 4) == 0) ||
+	   (b0 == 'H' && cur_len >= 16 && memcmp(cur, "HTTP/1.1 101", 12) == 0)) {
+		return(true);
+	}
+	int sip_r = check_sip_start(cur, cur_len);
+	return(sip_r == 1 || (sip_r == 0 && cur_len >= 8 && b0 == 'S' && cur[1] == 'I'));
+}
+
+
 SslData::SslData() {
 	this->counterProcessData = 0;
 	this->counterDecryptData = 0;
+	this->last_cleanup_unencrypted_sip_remain = 0;
+	this->pushed_packet = false;
 }
 
 SslData::~SslData() {
+	for(map<sStreamId, sUnencryptedWsInflate>::iterator iter = unencrypted_ws_inflate.begin(); iter != unencrypted_ws_inflate.end(); ++iter) {
+		delete iter->second.inflate;
+	}
 }
 
 void SslData::processData(vmIP ip_src, vmIP ip_dst,
@@ -54,59 +84,44 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 	}
 	for(size_t i_data = 0; i_data < data->data.size(); i_data++) {
 		TcpReassemblyDataItem *dataItem = &data->data[i_data];
-		if(!dataItem->getData()) {
+		if(!dataItem->getData() || !dataItem->getDatalen()) {
 			continue;
 		}
 		vmIP _ip_src = dataItem->getDirection() == TcpReassemblyDataItem::DIRECTION_TO_DEST ? ip_src : ip_dst;
 		vmIP _ip_dst = dataItem->getDirection() == TcpReassemblyDataItem::DIRECTION_TO_DEST ? ip_dst : ip_src;
 		vmPort _port_src = dataItem->getDirection() == TcpReassemblyDataItem::DIRECTION_TO_DEST ? port_src : port_dst;
 		vmPort _port_dst = dataItem->getDirection() == TcpReassemblyDataItem::DIRECTION_TO_DEST ? port_dst : port_src;
+		bool try_unencrypted_sip_after_ssl = false;
 		if(opt_ssl_enable_redirection_unencrypted_sip_content) {
-			u_char *_data = dataItem->getData();
-			unsigned int _datalen = dataItem->getDatalen();
-			while(_datalen >= 1 && (_data[0] == '\r' || _data[0] == '\n')) {
-				_data += 1;
-				_datalen -= 1;
-			}
-			if(_datalen > 0 &&
-			   TcpReassemblySip::checkSip(_data, _datalen, TcpReassemblySip::_chssm_na)) {
-				pcap_pkthdr *tcpHeader;
-				u_char *tcpPacket;
-				createSimpleTcpDataPacket(ethHeaderLength, &tcpHeader,  &tcpPacket,
-							  ethHeader, _data, _datalen, 0,
-							  _ip_src, _ip_dst, _port_src, _port_dst,
-							  dataItem->getSeq(), dataItem->getAck(), 0,
-							  dataItem->getTime().tv_sec, dataItem->getTime().tv_usec, dlt);
-				unsigned iphdrSize = ((iphdr2*)(tcpPacket + ethHeaderLength))->get_hdr_size();
-				unsigned dataOffset = ethHeaderLength + 
-						      iphdrSize +
-						      ((tcphdr2*)(tcpPacket + ethHeaderLength + iphdrSize))->doff * 4;
-				packet_flags pflags;
-				pflags.init();
-				pflags.set_tcp(2);
-				if(opt_t2_boost_direct_rtp) {
-					sHeaderPacketPQout hp(tcpHeader, tcpPacket,
-							      dlt, sensor_id, sensor_ip);
-					preProcessPacket[PreProcessPacket::ppt_detach_x]->push_packet(
-							ethHeaderLength, 0xFFFF,
-							dataOffset, _datalen,
-							_port_src, _port_dst,
-							pflags,
-							&hp,
-							handle_index);
-				} else {
-					preProcessPacket[PreProcessPacket::ppt_detach]->push_packet(
-							#if USE_PACKET_NUMBER
-							0, 
-							#endif
-							_ip_src, _port_src, _ip_dst, _port_dst, 
-							_datalen, dataOffset,
-							handle_index, tcpHeader, tcpPacket, _t_packet_alloc_header_std, 
-							pflags, (iphdr2*)(tcpPacket + ethHeaderLength), NULL,
-							NULL, 0, dlt, sensor_id, sensor_ip, pid,
-							false);
+			maybeCleanupUnencryptedSipRemain(dataItem->getTime().tv_sec);
+			if(reassemblyLink->getHasUnencryptedSipState()) {
+				if(processUnencryptedSip(_ip_src, _ip_dst, _port_src, _port_dst,
+							 dataItem,
+							 ethHeader, ethHeaderLength,
+							 handle_index, dlt, sensor_id, sensor_ip, pid,
+							 reassemblyLink)) {
+					continue;
 				}
-				continue;
+			} else if(canStartUnencryptedSipNoState(dataItem->getData(), dataItem->getDatalen())) {
+				if(reassemblyLink->existsRemainData(dataItem->getDirection())) {
+					if(reassemblyLink->getRemainDataFailCounter(dataItem->getDirection()) < REMAIN_DATA_FAIL_LIMIT) {
+						try_unencrypted_sip_after_ssl = true;
+					} else if(processUnencryptedSip(_ip_src, _ip_dst, _port_src, _port_dst,
+									dataItem,
+									ethHeader, ethHeaderLength,
+									handle_index, dlt, sensor_id, sensor_ip, pid,
+									reassemblyLink)) {
+						reassemblyLink->clearRemainData(dataItem->getDirection());
+						reassemblyLink->resetRemainDataFailCounter(dataItem->getDirection());
+						continue;
+					}
+				} else if(processUnencryptedSip(_ip_src, _ip_dst, _port_src, _port_dst,
+								dataItem,
+								ethHeader, ethHeaderLength,
+								handle_index, dlt, sensor_id, sensor_ip, pid,
+								reassemblyLink)) {
+					continue;
+				}
 			}
 		}
 		if(reassemblyLink->checkDuplicitySeq(dataItem->getSeq())) {
@@ -262,6 +277,19 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				}
 			}
 		} else {
+			if(try_unencrypted_sip_after_ssl &&
+			   processUnencryptedSip(_ip_src, _ip_dst, _port_src, _port_dst,
+						 dataItem,
+						 ethHeader, ethHeaderLength,
+						 handle_index, dlt, sensor_id, sensor_ip, pid,
+						 reassemblyLink)) {
+				reassemblyLink->clearRemainData(dataItem->getDirection());
+				reassemblyLink->resetRemainDataFailCounter(dataItem->getDirection());
+				if(alloc_ssl_data) {
+					delete [] ssl_data;
+				}
+				continue;
+			}
 			reassemblyLink->addRemainData(dataItem->getDirection(), dataItem->getAck(), dataItem->getSeq(), ssl_data, ssl_datalen, dataItem->getTime().tv_sec);
 			reassemblyLink->incRemainDataFailCounter(dataItem->getDirection());
 			if(debugStream) {
@@ -373,7 +401,7 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 			int dataCombUse = 0;
 			if(i < rslt_decrypt.size() - 1 && rslt_decrypt[i].length() == 1) {
 				dataComb = rslt_decrypt[i] + rslt_decrypt[i + 1];
-				if(check_sip20((char*)dataComb.c_str(), dataComb.length(), NULL, true) ||
+				if(check_sip((char*)dataComb.c_str(), dataComb.length(), NULL, true) ||
 				   check_websocket((char*)dataComb.c_str(), dataComb.length(), cWebSocketHeader::_chdst_na, true)) {
 					dataCombUse = true;
 				}
@@ -382,7 +410,7 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				map<sStreamId, string>::iterator iter = incomplete_prev_rslt_decrypt.find(sid);
 				if(iter != incomplete_prev_rslt_decrypt.end()) {
 					dataComb = iter->second + rslt_decrypt[0];
-					if(check_sip20((char*)dataComb.c_str(), dataComb.length(), NULL, true) ||
+					if(check_sip((char*)dataComb.c_str(), dataComb.length(), NULL, true) ||
 					   check_websocket((char*)dataComb.c_str(), dataComb.length(), cWebSocketHeader::_chdst_na, true)) {
 						dataCombUse = 2;
 					}
@@ -413,7 +441,7 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 			} else if(check_websocket(data, dataLength, cWebSocketHeader::_chdst_na, true) || 
 				  (dataLength < websocket_header_length((char*)data, dataLength) && check_websocket_first_byte(data, dataLength, true))) {
 				dataType = ReassemblyBuffer::_websocket_incomplete;
-			} else if(check_sip20((char*)data, dataLength, NULL, false)) {
+			} else if(check_sip((char*)data, dataLength, NULL, false)) {
 				if(TcpReassemblySip::_checkSip(data, dataLength, TcpReassemblySip::_chssm_na)) {
 					dataType = ReassemblyBuffer::_sip;
 				} else {
@@ -460,6 +488,23 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 }
  
 void SslData::printContentSummary() {
+}
+
+void SslData::destroyWebSocketInflate(vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst) {
+	TcpReassemblyProcessData::destroyWebSocketInflate(ip_src, ip_dst, port_src, port_dst);
+	clearUnencryptedSipState(ip_src, port_src, ip_dst, port_dst);
+}
+
+void SslData::flushBatch() {
+	if(this->pushed_packet) {
+		this->pushed_packet = false;
+		PreProcessPacket *dst = preProcessPacket[opt_t2_boost_direct_rtp ?
+							 PreProcessPacket::ppt_sip :
+							 PreProcessPacket::ppt_detach];
+		if(dst) {
+			dst->push_batch();
+		}
+	}
 }
 
 void SslData::processPacket(u_char *ethHeader, unsigned ethHeaderLength, bool ethHeaderAlloc,
@@ -513,33 +558,12 @@ void SslData::processPacket(u_char *ethHeader, unsigned ethHeaderLength, bool et
 	}
 	#endif
 	if(dataType == ReassemblyBuffer::_websocket) {
-		pcap_pkthdr *tcpHeader;
-		u_char *tcpPacket;
-		createSimpleTcpDataPacket(ethHeaderLength, &tcpHeader,  &tcpPacket,
-					  ethHeader, data, dataLength, 0,
-					  ip_src, ip_dst, port_src, port_dst,
-					  seq, ack, 0,
-					  time.tv_sec, time.tv_usec, dlt);
-		unsigned iphdrSize = ((iphdr2*)(tcpPacket + ethHeaderLength))->get_hdr_size();
-		unsigned dataOffset = ethHeaderLength + 
-				      iphdrSize +
-				      ((tcphdr2*)(tcpPacket + ethHeaderLength + iphdrSize))->doff * 4;
-		packet_flags pflags;
-		pflags.init();
-		pflags.set_tcp(2);
-		pflags.set_ssl(true);
-		preProcessPacket[opt_t2_boost_direct_rtp ?
-				  PreProcessPacket::ppt_sip :
-				  PreProcessPacket::ppt_detach]->push_packet(
-			#if USE_PACKET_NUMBER
-			0, 
-			#endif
-			ip_src, port_src, ip_dst, port_dst, 
-			dataLength, dataOffset,
-			handle_index, tcpHeader, tcpPacket, _t_packet_alloc_header_std, 
-			pflags, (iphdr2*)(tcpPacket + ethHeaderLength), (iphdr2*)(tcpPacket + ethHeaderLength),
-			NULL, 0, dlt, sensor_id, sensor_ip, pid,
-			false);
+		pushTcpPacket(ethHeader, ethHeaderLength,
+			      data, dataLength,
+			      ip_src, ip_dst, port_src, port_dst,
+			      time, ack, seq,
+			      handle_index, dlt, sensor_id, sensor_ip, pid,
+			      true);
 	} else {
 		pcap_pkthdr *udpHeader;
 		u_char *udpPacket;
@@ -566,6 +590,7 @@ void SslData::processPacket(u_char *ethHeader, unsigned ethHeaderLength, bool et
 			pflags, (iphdr2*)(udpPacket + ethHeaderLength), (iphdr2*)(udpPacket + ethHeaderLength),
 			NULL, 0, dlt, sensor_id, sensor_ip, pid,
 			false);
+		this->pushed_packet = true;
 	}
 	if(sverb.ssl_stats) {
 		ssl_stats_add_delay_processPacket(getTimeUS(time));
@@ -575,6 +600,689 @@ void SslData::processPacket(u_char *ethHeader, unsigned ethHeaderLength, bool et
 	}
 	if(dataAlloc) {
 		delete [] data;
+	}
+}
+
+static bool isWebSocketControlFrame(u_char *data, u_int32_t datalen, u_int32_t *frame_len) {
+	if(!data || datalen < sizeof(cWebSocketHeader::sFixHeader)) {
+		return(false);
+	}
+	cWebSocketHeader ws(data, datalen);
+	if(!ws.isHeaderSizeOk() || !ws.isDataSizeOk(cWebSocketHeader::_chdst_ge_unlimited)) {
+		return(false);
+	}
+	if(!ws.getFixHeader()->fin || ws.getFixHeader()->res ||
+	   ws.getFixHeader()->opcode < 0x08 || ws.getFixHeader()->opcode > 0x0A ||
+	   ws.getDataLength() > 125) {
+		return(false);
+	}
+	u_int32_t len = ws.getHeaderLength() + (u_int32_t)ws.getDataLength();
+	if(!len || len > datalen) {
+		return(false);
+	}
+	if(frame_len) {
+		*frame_len = len;
+	}
+	return(true);
+}
+
+static bool isWebSocketCrlfKeepalive(u_char *data, u_int32_t frame_len) {
+	cWebSocketHeader ws(data, frame_len);
+	if(!ws.isHeaderSizeOk() || !ws.isDataSizeOk(cWebSocketHeader::_chdst_ge_unlimited)) {
+		return(false);
+	}
+	u_int64_t payload_len = ws.getDataLength();
+	if(!payload_len || payload_len > 64) {
+		return(false);
+	}
+	bool alloc_ws = false;
+	u_char *ws_data = ws.decodeData(&alloc_ws);
+	if(!ws_data) {
+		return(false);
+	}
+	bool only_crlf = true;
+	for(u_int64_t i = 0; i < payload_len; i++) {
+		if(ws_data[i] != '\r' && ws_data[i] != '\n') {
+			only_crlf = false;
+			break;
+		}
+	}
+	if(alloc_ws) {
+		delete [] ws_data;
+	}
+	return(only_crlf);
+}
+
+static bool checkHttpWebSocketUpgrade(u_char *data, u_int32_t datalen, u_int32_t *http_len) {
+	if(!data || datalen < 16) {
+		return(false);
+	}
+	if(memcmp(data, "GET ", 4) != 0 &&
+	   memcmp(data, "HTTP/1.1 101", 12) != 0) {
+		return(false);
+	}
+	u_char *end_hdr = (u_char*)memmem(data, min(datalen, 8192u), "\r\n\r\n", 4);
+	if(!end_hdr) {
+		return(false);
+	}
+	u_int32_t hdr_len = (u_int32_t)(end_hdr - data) + 4;
+	if(!strncasestr((char*)data, "upgrade:", hdr_len) ||
+	   !strncasestr((char*)data, "websocket", hdr_len)) {
+		return(false);
+	}
+	if(http_len) {
+		*http_len = hdr_len;
+	}
+	return(true);
+}
+
+static bool isSipStartPrefix(u_char *data, u_int32_t len, bool require_full_prefix) {
+	if(!data || !len) {
+		return(false);
+	}
+	int sip_r = check_sip_start(data, len);
+	if(sip_r < 0) {
+		return(false);
+	}
+	if(sip_r == 0) {
+		return(!require_full_prefix || (len >= 8 && data[0] == 'S' && data[1] == 'I'));
+	}
+	for(u_int32_t i = 0; i < len; i++) {
+		if(data[i] < 0x20 || data[i] > 0x7E) {
+			return(false);
+		}
+	}
+	return(true);
+}
+
+static bool hasFollowingValidWsDataFrame(u_char *data, u_int32_t datalen, u_int32_t start_off, bool has_ws_ctx) {
+	u_int32_t look = start_off;
+	u_int32_t next_ctrl = 0;
+	while(look < datalen && isWebSocketControlFrame(data + look, datalen - look, &next_ctrl)) {
+		look += next_ctrl;
+	}
+	if(look >= datalen) {
+		return(false);
+	}
+	u_char *next = data + look;
+	u_int32_t next_len = datalen - look;
+	if(next[0] == 0x81 && check_websocket(next, next_len, cWebSocketHeader::_chdst_ge_unlimited, false)) {
+		cWebSocketHeader ws(next, next_len);
+		u_int32_t flen = ws.getHeaderLength() + (u_int32_t)ws.getDataLength();
+		return(flen > 0 && flen <= next_len &&
+		       (TcpReassemblySip::checkSip(next, (int)flen, TcpReassemblySip::_chssm_na) > 0 ||
+			isWebSocketCrlfKeepalive(next, flen)));
+	}
+	if(next[0] == 0xC1 && check_websocket(next, next_len, cWebSocketHeader::_chdst_ge_unlimited, true)) {
+		cWebSocketHeader ws(next, next_len);
+		u_int32_t flen = ws.getHeaderLength() + (u_int32_t)ws.getDataLength();
+		if(flen > 0 && flen <= next_len) {
+			if(has_ws_ctx) {
+				return(true);
+			}
+			cWebSocketInflate test_inflate;
+			u_int32_t test_len = 0;
+			u_char *test_dec = test_inflate.decompressFrame(next, flen, &test_len);
+			if(test_dec) {
+				bool ok = (TcpReassemblySip::checkSip(test_dec, (int)test_len, TcpReassemblySip::_chssm_na) > 0) ||
+					  isWebSocketCrlfKeepalive(test_dec, test_len);
+				delete [] test_dec;
+				return(ok);
+			}
+		}
+	}
+	return(false);
+}
+
+void SslData::pushTcpPacket(u_char *ethHeader, unsigned ethHeaderLength,
+			    u_char *data, unsigned dataLength,
+			    vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
+			    timeval time, u_int32_t ack, u_int32_t seq,
+			    u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
+			    bool is_ssl) {
+	if(!ethHeader || !ethHeaderLength) {
+		if(dlt == DLT_RAW) {
+			ethHeader = NULL;
+			ethHeaderLength = 0;
+		} else {
+			return;
+		}
+	}
+	pcap_pkthdr *tcpHeader;
+	u_char *tcpPacket;
+	createSimpleTcpDataPacket(ethHeaderLength, &tcpHeader, &tcpPacket,
+				  ethHeader, data, dataLength, 0,
+				  ip_src, ip_dst, port_src, port_dst,
+				  seq, ack, 0,
+				  time.tv_sec, time.tv_usec, dlt);
+	unsigned iphdrSize = ((iphdr2*)(tcpPacket + ethHeaderLength))->get_hdr_size();
+	unsigned dataOffset = ethHeaderLength +
+			      iphdrSize +
+			      ((tcphdr2*)(tcpPacket + ethHeaderLength + iphdrSize))->doff * 4;
+	packet_flags pflags;
+	pflags.init();
+	pflags.set_tcp(2);
+	if(is_ssl) {
+		pflags.set_ssl(true);
+	} else {
+		pflags.set_ssl_redir_unencr_sip(true);
+	}
+	preProcessPacket[opt_t2_boost_direct_rtp ?
+			  PreProcessPacket::ppt_sip :
+			  PreProcessPacket::ppt_detach]->push_packet(
+		#if USE_PACKET_NUMBER
+		0,
+		#endif
+		ip_src, port_src, ip_dst, port_dst,
+		dataLength, dataOffset,
+		handle_index, tcpHeader, tcpPacket, _t_packet_alloc_header_std,
+		pflags, (iphdr2*)(tcpPacket + ethHeaderLength), (iphdr2*)(tcpPacket + ethHeaderLength),
+		NULL, 0, dlt, sensor_id, sensor_ip, pid,
+		false);
+	this->pushed_packet = true;
+}
+
+void SslData::pushUnencryptedSipPacket(u_char *data, u_int32_t dataLength, u_int32_t msg_pos,
+				       vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
+				       const sUnencryptedSipRemain *remain, size_t orig_remain_len,
+				       u_int32_t base_seq, TcpReassemblyDataItem *dataItem,
+				       u_char *ethHeader, u_int32_t ethHeaderLength,
+				       u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid) {
+	if(remain && msg_pos < orig_remain_len) {
+		pushTcpPacket(remain->ethHeader.empty() ? NULL : (u_char*)remain->ethHeader.data(),
+			      remain->ethHeader.size(),
+			      data, dataLength,
+			      ip_src, ip_dst, port_src, port_dst,
+			      remain->time, remain->ack, (u_int32_t)(base_seq + msg_pos),
+			      remain->handle_index, remain->dlt, remain->sensor_id, remain->sensor_ip, remain->pid,
+			      false);
+	} else {
+		pushTcpPacket(ethHeader, ethHeaderLength,
+			      data, dataLength,
+			      ip_src, ip_dst, port_src, port_dst,
+			      dataItem->getTime(), dataItem->getAck(), (u_int32_t)(base_seq + msg_pos),
+			      handle_index, dlt, sensor_id, sensor_ip, pid,
+			      false);
+	}
+}
+
+bool SslData::isUnencryptedWsStream(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst) {
+	return(!unencrypted_ws_streams.empty() &&
+	       unencrypted_ws_streams.find(sStreamId(ip_src, port_src, ip_dst, port_dst)) != unencrypted_ws_streams.end());
+}
+
+void SslData::markUnencryptedWsStream(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst, time_t now_sec, TcpReassemblyLink *reassemblyLink) {
+	sStreamId id_fwd(ip_src, port_src, ip_dst, port_dst);
+	sStreamId id_rev(ip_dst, port_dst, ip_src, port_src);
+	unencrypted_ws_streams[id_fwd] = now_sec;
+	unencrypted_ws_streams[id_rev] = now_sec;
+	reassemblyLink->setHasUnencryptedSipState(true);
+	if(!unencrypted_ws_inflate.empty()) {
+		map<sStreamId, sUnencryptedWsInflate>::iterator iter = unencrypted_ws_inflate.find(id_fwd);
+		if(iter != unencrypted_ws_inflate.end()) {
+			iter->second.last_sec = now_sec;
+		}
+		iter = unencrypted_ws_inflate.find(id_rev);
+		if(iter != unencrypted_ws_inflate.end()) {
+			iter->second.last_sec = now_sec;
+		}
+	}
+}
+
+bool SslData::existsUnencryptedWsInflate(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst) {
+	if(unencrypted_ws_inflate.empty()) {
+		return(false);
+	}
+	for(int i = 0; i < 2; i++) {
+		sStreamId id = i == 0 ?
+			sStreamId(ip_src, port_src, ip_dst, port_dst) :
+			sStreamId(ip_dst, port_dst, ip_src, port_src);
+		map<sStreamId, sUnencryptedWsInflate>::iterator iter = unencrypted_ws_inflate.find(id);
+		if(iter != unencrypted_ws_inflate.end() &&
+		   iter->second.inflate &&
+		   iter->second.inflate->existsContext()) {
+			return(true);
+		}
+	}
+	return(false);
+}
+
+u_char *SslData::decompressUnencryptedWebSocket(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst,
+						u_char *data, u_int32_t datalen, u_int32_t *rslt_datalen,
+						u_int32_t seq, time_t now_sec, TcpReassemblyLink *reassemblyLink) {
+	if(!check_websocket(data, datalen, cWebSocketHeader::_chdst_ge_unlimited, true) ||
+	   !cWebSocketHeader(data, datalen).isCompressed()) {
+		return(NULL);
+	}
+	sStreamId id(ip_src, port_src, ip_dst, port_dst);
+	sUnencryptedWsInflate *inflateStream;
+	map<sStreamId, sUnencryptedWsInflate>::iterator iter = unencrypted_ws_inflate.find(id);
+	if(iter == unencrypted_ws_inflate.end()) {
+		inflateStream = &unencrypted_ws_inflate[id];
+		inflateStream->inflate = new FILE_LINE(0) cWebSocketInflate;
+		inflateStream->next_seq = 0;
+		inflateStream->has_next_seq = false;
+		inflateStream->last_sec = now_sec;
+		reassemblyLink->setHasUnencryptedSipState(true);
+	} else {
+		inflateStream = &iter->second;
+		if(inflateStream->has_next_seq &&
+		   seq != inflateStream->next_seq &&
+		   (u_int32_t)(inflateStream->next_seq - seq) <= WEBSOCKET_INFLATE_RETRANSMISSION_MAX_DISTANCE) {
+			return(NULL);
+		}
+	}
+	inflateStream->next_seq = (u_int32_t)(seq + datalen);
+	inflateStream->has_next_seq = true;
+	inflateStream->last_sec = now_sec;
+	return(inflateStream->inflate->decompressFrame(data, datalen, rslt_datalen));
+}
+
+void SslData::eraseUnencryptedWsInflate(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst) {
+	if(unencrypted_ws_inflate.empty()) {
+		return;
+	}
+	for(int i = 0; i < 2; i++) {
+		sStreamId id = i == 0 ?
+			sStreamId(ip_src, port_src, ip_dst, port_dst) :
+			sStreamId(ip_dst, port_dst, ip_src, port_src);
+		map<sStreamId, sUnencryptedWsInflate>::iterator iter = unencrypted_ws_inflate.find(id);
+		if(iter != unencrypted_ws_inflate.end()) {
+			delete iter->second.inflate;
+			unencrypted_ws_inflate.erase(iter);
+		}
+	}
+}
+
+void SslData::clearUnencryptedSipState(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst) {
+	if(unencrypted_sip_remain.empty() && unencrypted_ws_streams.empty() && unencrypted_ws_inflate.empty()) {
+		return;
+	}
+	sStreamId id_fwd(ip_src, port_src, ip_dst, port_dst);
+	sStreamId id_rev(ip_dst, port_dst, ip_src, port_src);
+	if(!unencrypted_sip_remain.empty()) {
+		unencrypted_sip_remain.erase(id_fwd);
+		unencrypted_sip_remain.erase(id_rev);
+	}
+	if(!unencrypted_ws_streams.empty()) {
+		unencrypted_ws_streams.erase(id_fwd);
+		unencrypted_ws_streams.erase(id_rev);
+	}
+	eraseUnencryptedWsInflate(ip_src, port_src, ip_dst, port_dst);
+}
+
+bool SslData::canBeIncompleteUnencryptedSip(u_char *cur, u_int32_t rem_len, bool is_ws_stream, bool has_ws_ctx, bool allow_short_prefix, int known_sip) {
+	static const u_int64_t UNENCRYPTED_SIP_REMAIN_MAX_LEN = 65536;
+	if(!cur || !rem_len || rem_len > UNENCRYPTED_SIP_REMAIN_MAX_LEN) {
+		return(false);
+	}
+	if(cur[0] == 0xC1) {
+		if(!is_ws_stream && !has_ws_ctx) {
+			return(false);
+		}
+		if(rem_len < websocket_header_length((char*)cur, rem_len)) {
+			return(true);
+		}
+		cWebSocketHeader ws(cur, rem_len);
+		if(ws.isHeaderSizeOk()) {
+			u_int64_t data_len = ws.getDataLength();
+			if(data_len <= UNENCRYPTED_SIP_REMAIN_MAX_LEN) {
+				u_int64_t total_len = (u_int64_t)ws.getHeaderLength() + data_len;
+				return(total_len > rem_len && total_len <= UNENCRYPTED_SIP_REMAIN_MAX_LEN);
+			}
+		}
+		return(false);
+	}
+	if(cur[0] == 0x81) {
+		if(rem_len < websocket_header_length((char*)cur, rem_len)) {
+			return(is_ws_stream);
+		}
+		cWebSocketHeader ws(cur, rem_len);
+		if(ws.isHeaderSizeOk()) {
+			u_int64_t data_len = ws.getDataLength();
+			if(data_len <= UNENCRYPTED_SIP_REMAIN_MAX_LEN) {
+				u_int64_t total_len = (u_int64_t)ws.getHeaderLength() + data_len;
+				if(total_len > rem_len && total_len <= UNENCRYPTED_SIP_REMAIN_MAX_LEN) {
+					return(is_ws_stream || (rem_len >= 11 && check_sip((char*)cur, rem_len, NULL, true)));
+				}
+			}
+		}
+		return(false);
+	}
+	if(is_ws_stream && cur[0] >= 0x88 && cur[0] <= 0x8A) {
+		if(rem_len < websocket_header_length((char*)cur, rem_len)) {
+			return(true);
+		}
+		cWebSocketHeader ws(cur, rem_len);
+		if(ws.isHeaderSizeOk() && ws.getDataLength() <= 125) {
+			u_int64_t total_len = (u_int64_t)ws.getHeaderLength() + ws.getDataLength();
+			return(total_len > rem_len);
+		}
+		return(false);
+	}
+	if(rem_len >= 11 &&
+	   (known_sip == 1 || (known_sip < 0 && check_sip((char*)cur, rem_len, NULL, true)))) {
+		bool existsContentLength = false;
+		u_int32_t contentLength = 0;
+		int hdrTotalLen = 0;
+		int hdrRslt = TcpReassemblySip::parseSipHeader(cur, (int)rem_len, existsContentLength, contentLength, hdrTotalLen);
+		if(hdrRslt == 0) {
+			return(true);
+		}
+		if(hdrRslt > 0) {
+			u_int64_t sip_total = (u_int64_t)hdrTotalLen + (u_int64_t)contentLength;
+			return(sip_total > (u_int64_t)rem_len && sip_total <= UNENCRYPTED_SIP_REMAIN_MAX_LEN);
+		}
+		return(false);
+	}
+	if(rem_len < 11 && isSipStartPrefix(cur, rem_len, !allow_short_prefix)) {
+		return(true);
+	}
+	return(false);
+}
+
+bool SslData::processUnencryptedSip(vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
+				    TcpReassemblyDataItem *dataItem,
+				    u_char *ethHeader, u_int32_t ethHeaderLength,
+				    u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
+				    TcpReassemblyLink *reassemblyLink) {
+	static const size_t UNENCRYPTED_SIP_REMAIN_MAX_LEN = 65536;
+	time_t now_sec = dataItem->getTime().tv_sec;
+	bool has_link_state = reassemblyLink->getHasUnencryptedSipState();
+	sStreamId stream_id(ip_src, port_src, ip_dst, port_dst);
+	map<sStreamId, sUnencryptedSipRemain>::iterator remain_iter = unencrypted_sip_remain.end();
+	bool has_remain = false;
+	if(has_link_state && !unencrypted_sip_remain.empty()) {
+		remain_iter = unencrypted_sip_remain.find(stream_id);
+		has_remain = (remain_iter != unencrypted_sip_remain.end());
+	}
+	u_char *append_data = dataItem->getData();
+	u_int32_t append_len = dataItem->getDatalen();
+	if(has_remain) {
+		if(now_sec > remain_iter->second.time.tv_sec + 10) {
+			unencrypted_sip_remain.erase(remain_iter);
+			has_remain = false;
+		} else {
+			u_int32_t expected_seq = (u_int32_t)(remain_iter->second.seq + remain_iter->second.data.size());
+			if(dataItem->getSeq() != expected_seq) {
+				u_int32_t behind = (u_int32_t)(expected_seq - dataItem->getSeq());
+				if(behind > 0 && behind <= UNENCRYPTED_SIP_REMAIN_MAX_LEN) {
+					if(append_len <= behind) {
+						return(true);
+					}
+					append_data += behind;
+					append_len -= behind;
+					if(remain_iter->second.data.size() + append_len > UNENCRYPTED_SIP_REMAIN_MAX_LEN) {
+						unencrypted_sip_remain.erase(remain_iter);
+						has_remain = false;
+						append_data = dataItem->getData();
+						append_len = dataItem->getDatalen();
+					}
+				} else {
+					unencrypted_sip_remain.erase(remain_iter);
+					has_remain = false;
+				}
+			} else if(remain_iter->second.data.size() + append_len > UNENCRYPTED_SIP_REMAIN_MAX_LEN) {
+				unencrypted_sip_remain.erase(remain_iter);
+				has_remain = false;
+			}
+		}
+	}
+	if(!has_remain && SslHeader(dataItem->getData(), dataItem->getDatalen()).header_version == 1) {
+		if(has_link_state) {
+			clearUnencryptedSipState(ip_src, port_src, ip_dst, port_dst);
+			reassemblyLink->setHasUnencryptedSipState(false);
+		}
+		return(false);
+	}
+	size_t orig_remain_len = 0;
+	u_int32_t base_seq = dataItem->getSeq();
+	u_char *work_data = dataItem->getData();
+	u_int32_t work_len = dataItem->getDatalen();
+	const sUnencryptedSipRemain *remain_ptr = NULL;
+	if(has_remain) {
+		orig_remain_len = remain_iter->second.data.size();
+		base_seq = remain_iter->second.seq;
+		remain_iter->second.data.append((char*)append_data, append_len);
+		work_data = (u_char*)remain_iter->second.data.data();
+		work_len = remain_iter->second.data.size();
+		remain_ptr = &remain_iter->second;
+	}
+	bool is_ws_stream = has_link_state && isUnencryptedWsStream(ip_src, port_src, ip_dst, port_dst);
+	bool has_ws_ctx = has_link_state && existsUnencryptedWsInflate(ip_src, port_src, ip_dst, port_dst);
+	u_int32_t pos = 0;
+	unsigned dispatched = 0;
+	unsigned consumed_meta = 0;
+	int cur_sip = -1;
+	while(pos < work_len) {
+		while(pos < work_len && (work_data[pos] == '\r' || work_data[pos] == '\n')) {
+			++pos;
+		}
+		if(pos == work_len) {
+			break;
+		}
+		cur_sip = -1;
+		u_char *cur = work_data + pos;
+		u_int32_t cur_len = work_len - pos;
+		if(cur_len > (u_int32_t)INT_MAX) {
+			break;
+		}
+		u_int32_t http_len = 0;
+		u_int32_t ctrl_len = 0;
+		if(checkHttpWebSocketUpgrade(cur, cur_len, &http_len)) {
+			if(memcmp(cur, "GET ", 4) == 0) {
+				eraseUnencryptedWsInflate(ip_src, port_src, ip_dst, port_dst);
+				has_ws_ctx = false;
+			}
+			markUnencryptedWsStream(ip_src, port_src, ip_dst, port_dst, now_sec, reassemblyLink);
+			is_ws_stream = true;
+			++consumed_meta;
+			pos += http_len;
+			continue;
+		} else if(cur[0] == 0xC1 &&
+			  check_websocket(cur, cur_len, cWebSocketHeader::_chdst_ge_unlimited, true)) {
+			cWebSocketHeader ws(cur, cur_len);
+			u_int32_t frame_len = ws.getHeaderLength() + (u_int32_t)ws.getDataLength();
+			if(frame_len > 0 && frame_len <= cur_len) {
+				bool should_decompress = has_ws_ctx || is_ws_stream;
+				if(!should_decompress) {
+					cWebSocketInflate test_inflate;
+					u_int32_t test_len = 0;
+					u_char *test_dec = test_inflate.decompressFrame(cur, frame_len, &test_len);
+					if(test_dec) {
+						should_decompress = (TcpReassemblySip::checkSip(test_dec, (int)test_len, TcpReassemblySip::_chssm_na) > 0) ||
+								    isWebSocketCrlfKeepalive(test_dec, test_len);
+						delete [] test_dec;
+					}
+				}
+				if(should_decompress) {
+					u_int32_t dec_len = 0;
+					u_char *dec_data = decompressUnencryptedWebSocket(ip_src, port_src, ip_dst, port_dst, cur, frame_len, &dec_len, (u_int32_t)(base_seq + pos), now_sec, reassemblyLink);
+					markUnencryptedWsStream(ip_src, port_src, ip_dst, port_dst, now_sec, reassemblyLink);
+					is_ws_stream = true;
+					has_ws_ctx = existsUnencryptedWsInflate(ip_src, port_src, ip_dst, port_dst);
+					if(dec_data) {
+						if(dec_len &&
+						   !isWebSocketCrlfKeepalive(dec_data, dec_len) &&
+						   TcpReassemblySip::checkSip(dec_data, (int)dec_len, TcpReassemblySip::_chssm_na) > 0) {
+							pushUnencryptedSipPacket(dec_data, dec_len, pos,
+										 ip_src, ip_dst, port_src, port_dst,
+										 remain_ptr, orig_remain_len,
+										 base_seq, dataItem,
+										 ethHeader, ethHeaderLength,
+										 handle_index, dlt, sensor_id, sensor_ip, pid);
+							++dispatched;
+						} else {
+							++consumed_meta;
+						}
+						delete [] dec_data;
+					} else {
+						++consumed_meta;
+					}
+					pos += frame_len;
+					continue;
+				}
+			}
+			break;
+		} else if(cur[0] == 0x81 &&
+			  check_websocket(cur, cur_len, cWebSocketHeader::_chdst_ge_unlimited, false)) {
+			cWebSocketHeader ws(cur, cur_len);
+			u_int32_t frame_len = ws.getHeaderLength() + (u_int32_t)ws.getDataLength();
+			if(frame_len > 0 && frame_len <= cur_len) {
+				if(isWebSocketCrlfKeepalive(cur, frame_len)) {
+					if(is_ws_stream || has_remain || dispatched > 0 || consumed_meta > 0 ||
+					   !reassemblyLink->existsRemainData(dataItem->getDirection())) {
+						if(is_ws_stream) {
+							markUnencryptedWsStream(ip_src, port_src, ip_dst, port_dst, now_sec, reassemblyLink);
+						}
+						++consumed_meta;
+						pos += frame_len;
+						continue;
+					}
+				} else if(TcpReassemblySip::checkSip(cur, (int)frame_len, TcpReassemblySip::_chssm_na) > 0) {
+					markUnencryptedWsStream(ip_src, port_src, ip_dst, port_dst, now_sec, reassemblyLink);
+					is_ws_stream = true;
+					pushUnencryptedSipPacket(cur, frame_len, pos,
+								 ip_src, ip_dst, port_src, port_dst,
+								 remain_ptr, orig_remain_len,
+								 base_seq, dataItem,
+								 ethHeader, ethHeaderLength,
+								 handle_index, dlt, sensor_id, sensor_ip, pid);
+					++dispatched;
+					pos += frame_len;
+					continue;
+				} else if(is_ws_stream) {
+					markUnencryptedWsStream(ip_src, port_src, ip_dst, port_dst, now_sec, reassemblyLink);
+					++consumed_meta;
+					pos += frame_len;
+					continue;
+				}
+			}
+			break;
+		} else if(isWebSocketControlFrame(cur, cur_len, &ctrl_len) &&
+			  (is_ws_stream || has_remain || dispatched > 0 || consumed_meta > 0 ||
+			   hasFollowingValidWsDataFrame(cur, cur_len, ctrl_len, has_ws_ctx))) {
+			if(is_ws_stream && (cur[0] == 0x89 || cur[0] == 0x8A)) {
+				markUnencryptedWsStream(ip_src, port_src, ip_dst, port_dst, now_sec, reassemblyLink);
+			}
+			++consumed_meta;
+			pos += ctrl_len;
+			continue;
+		} else if(cur_len >= 11 &&
+			  !check_websocket_first_byte(cur, cur_len, true)) {
+			cur_sip = check_sip((char*)cur, cur_len, NULL, true) ? 1 : 0;
+			if(cur_sip) {
+				list<d_u_int32_t> offsets;
+				int sip_used = 0;
+				if(TcpReassemblySip::checkSip(cur, (int)cur_len, TcpReassemblySip::_chssm_na, &offsets, &sip_used) &&
+				   !offsets.empty() && sip_used > 0 && (u_int32_t)sip_used <= cur_len) {
+					for(list<d_u_int32_t>::iterator iter = offsets.begin(); iter != offsets.end(); ++iter) {
+						if(iter->val[1] > 0 && iter->val[0] + iter->val[1] <= cur_len) {
+							pushUnencryptedSipPacket(cur + iter->val[0], iter->val[1], pos + iter->val[0],
+										 ip_src, ip_dst, port_src, port_dst,
+										 remain_ptr, orig_remain_len,
+										 base_seq, dataItem,
+										 ethHeader, ethHeaderLength,
+										 handle_index, dlt, sensor_id, sensor_ip, pid);
+							++dispatched;
+						}
+					}
+					pos += (u_int32_t)sip_used;
+					continue;
+				}
+			}
+			break;
+		} else {
+			break;
+		}
+	}
+	while(pos < work_len && (work_data[pos] == '\r' || work_data[pos] == '\n')) {
+		++pos;
+		cur_sip = -1;
+	}
+	bool handled_any = (dispatched > 0 || consumed_meta > 0);
+	if(pos == work_len) {
+		if(has_remain) {
+			unencrypted_sip_remain.erase(remain_iter);
+		}
+		if(handled_any || has_remain || is_ws_stream || !reassemblyLink->existsRemainData(dataItem->getDirection())) {
+			return(true);
+		}
+		return(false);
+	}
+	u_char *cur = work_data + pos;
+	u_int32_t rem_len = work_len - pos;
+	bool keep_remain = (rem_len <= UNENCRYPTED_SIP_REMAIN_MAX_LEN) &&
+			   canBeIncompleteUnencryptedSip(cur, rem_len, is_ws_stream, has_ws_ctx, handled_any || has_remain, cur_sip);
+	if(keep_remain) {
+		if(has_remain && !handled_any) {
+			if(pos > 0) {
+				remain_iter->second.data.erase(0, pos);
+				remain_iter->second.seq = (u_int32_t)(base_seq + pos);
+			}
+		} else {
+			string next_rem((char*)cur, rem_len);
+			sUnencryptedSipRemain &rem = has_remain ? remain_iter->second : unencrypted_sip_remain[stream_id];
+			reassemblyLink->setHasUnencryptedSipState(true);
+			rem.data = next_rem;
+			if(!has_remain || pos >= orig_remain_len) {
+				rem.time = dataItem->getTime();
+				rem.ack = dataItem->getAck();
+				rem.seq = (u_int32_t)(base_seq + pos);
+				if(ethHeader && ethHeaderLength) {
+					rem.ethHeader.assign((char*)ethHeader, ethHeaderLength);
+				} else {
+					rem.ethHeader.clear();
+				}
+				rem.handle_index = handle_index;
+				rem.dlt = dlt;
+				rem.sensor_id = sensor_id;
+				rem.sensor_ip = sensor_ip;
+				rem.pid = pid;
+			} else {
+				rem.seq = (u_int32_t)(base_seq + pos);
+			}
+		}
+		return(true);
+	}
+	if(has_remain) {
+		unencrypted_sip_remain.erase(remain_iter);
+	}
+	return(handled_any);
+}
+
+void SslData::cleanupUnencryptedSipRemain(time_t now_sec) {
+	if(now_sec <= 0 ||
+	   (unencrypted_sip_remain.empty() && unencrypted_ws_streams.empty() && unencrypted_ws_inflate.empty())) {
+		return;
+	}
+	if(last_cleanup_unencrypted_sip_remain &&
+	   now_sec < last_cleanup_unencrypted_sip_remain + 5) {
+		return;
+	}
+	last_cleanup_unencrypted_sip_remain = now_sec;
+	for(map<sStreamId, sUnencryptedSipRemain>::iterator iter = unencrypted_sip_remain.begin(); iter != unencrypted_sip_remain.end(); ) {
+		if(now_sec > iter->second.time.tv_sec + 10) {
+			unencrypted_sip_remain.erase(iter++);
+		} else {
+			++iter;
+		}
+	}
+	time_t ws_stream_timeout = max((time_t)opt_ssl_link_timeout, (time_t)WEBSOCKET_INFLATE_LINK_TIMEOUT);
+	for(map<sStreamId, time_t>::iterator iter = unencrypted_ws_streams.begin(); iter != unencrypted_ws_streams.end(); ) {
+		if(now_sec > iter->second + ws_stream_timeout) {
+			unencrypted_ws_streams.erase(iter++);
+		} else {
+			++iter;
+		}
+	}
+	for(map<sStreamId, sUnencryptedWsInflate>::iterator iter = unencrypted_ws_inflate.begin(); iter != unencrypted_ws_inflate.end(); ) {
+		if(now_sec > iter->second.last_sec + ws_stream_timeout) {
+			delete iter->second.inflate;
+			unencrypted_ws_inflate.erase(iter++);
+		} else {
+			++iter;
+		}
 	}
 }
 
@@ -610,6 +1318,66 @@ bool checkOkSslHeader(u_char *data, u_int32_t datalen) {
 	}
 	SslData::SslHeader header(data, datalen);
 	return(header.isOk());
+}
+
+bool checkOkSslUnencryptedSipData(u_char *data, u_int32_t datalen, int8_t strict_mode) {
+	if(!data || !datalen || datalen > (u_int32_t)INT_MAX) {
+		return(false);
+	}
+	while(datalen >= 1 && (data[0] == '\r' || data[0] == '\n')) {
+		data += 1;
+		datalen -= 1;
+	}
+	if(!datalen || !canStartUnencryptedSipNoState(data, datalen)) {
+		return(false);
+	}
+	u_int32_t offset = 0;
+	bool has_valid = false;
+	u_int32_t http_len = 0;
+	if(checkHttpWebSocketUpgrade(data, datalen, &http_len)) {
+		offset = http_len;
+		has_valid = true;
+		if(offset == datalen) {
+			return(true);
+		}
+	}
+	if(is_websocket_candidate_byte(data[offset])) {
+		while(offset < datalen) {
+			u_char *p = data + offset;
+			u_int32_t rem = datalen - offset;
+			u_int32_t flen = 0;
+			if(p[0] == 0x81 &&
+			   check_websocket(p, rem, cWebSocketHeader::_chdst_ge_unlimited, false)) {
+				cWebSocketHeader ws(p, rem);
+				flen = ws.getHeaderLength() + (u_int32_t)ws.getDataLength();
+				if(flen > 0 && flen <= rem &&
+				   (TcpReassemblySip::checkSip(p, (int)flen, strict_mode) > 0 ||
+				    isWebSocketCrlfKeepalive(p, flen))) {
+					has_valid = true;
+					offset += flen;
+					continue;
+				}
+				break;
+			} else if(p[0] == 0xC1 &&
+				  check_websocket(p, rem, cWebSocketHeader::_chdst_ge_unlimited, true)) {
+				cWebSocketHeader ws(p, rem);
+				flen = ws.getHeaderLength() + (u_int32_t)ws.getDataLength();
+				if(flen > 0 && flen <= rem) {
+					has_valid = true;
+					offset += flen;
+					continue;
+				}
+				break;
+			} else if(isWebSocketControlFrame(p, rem, &flen)) {
+				offset += flen;
+				continue;
+			} else {
+				break;
+			}
+		}
+		return(has_valid && offset == datalen);
+	}
+	return(TcpReassemblySip::checkSip(data + offset, (int)(datalen - offset), strict_mode) > 0);
 }
 
 

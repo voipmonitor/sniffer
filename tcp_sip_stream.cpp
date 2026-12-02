@@ -25,70 +25,8 @@ extern bool opt_sip_tcp_reassembly_ext;
 
 // --- SIP start-line classifier & resync scanner ---
 
-static inline int checkTokenOrPrefix(const u_char *p, u_int32_t len, const char *tok, u_int32_t tok_len) {
-	u_int32_t n = len < tok_len ? len : tok_len;
-	if(memcmp(p, tok, n) != 0) {
-		return -1;
-	}
-	return len >= tok_len ? 1 : 0;
-}
-
 int TcpSipStreamEngine::classifySipStart(const u_char *p, u_int32_t len) {
-	if(!p || !len) {
-		return 0;
-	}
-	switch(p[0]) {
-	case 'I': {
-		int r1 = checkTokenOrPrefix(p, len, "INVITE ", 7);
-		if(r1 >= 0) return r1;
-		return checkTokenOrPrefix(p, len, "INFO ", 5);
-	}
-	case 'S': {
-		if(len == 1) return 0;
-		if(p[1] == 'I') {
-			int r = checkTokenOrPrefix(p, len, "SIP/2.0 ", 8);
-			if(r <= 0) return r;
-			if(len < 11) return 0;
-			if(p[8] >= '1' && p[8] <= '6' &&
-			   p[9] >= '0' && p[9] <= '9' &&
-			   p[10] >= '0' && p[10] <= '9') {
-				return 1;
-			}
-			return -1;
-		}
-		return checkTokenOrPrefix(p, len, "SUBSCRIBE ", 10);
-	}
-	case 'A':
-		return checkTokenOrPrefix(p, len, "ACK ", 4);
-	case 'B':
-		return checkTokenOrPrefix(p, len, "BYE ", 4);
-	case 'C':
-		return checkTokenOrPrefix(p, len, "CANCEL ", 7);
-	case 'O':
-		return checkTokenOrPrefix(p, len, "OPTIONS ", 8);
-	case 'R': {
-		int r1 = checkTokenOrPrefix(p, len, "REGISTER ", 9);
-		if(r1 >= 0) return r1;
-		return checkTokenOrPrefix(p, len, "REFER ", 6);
-	}
-	case 'P': {
-		int r1 = checkTokenOrPrefix(p, len, "PRACK ", 6);
-		if(r1 >= 0) return r1;
-		return checkTokenOrPrefix(p, len, "PUBLISH ", 8);
-	}
-	case 'U':
-		return checkTokenOrPrefix(p, len, "UPDATE ", 7);
-	case 'N':
-		return checkTokenOrPrefix(p, len, "NOTIFY ", 7);
-	case 'M':
-		return checkTokenOrPrefix(p, len, "MESSAGE ", 8);
-	default:
-		return -1;
-	}
-}
-
-static inline bool isWsCandidateByte(u_char b) {
-	return b == 0x81 || b == 0xC1 || (b >= 0x88 && b <= 0x8A);
+	return(check_sip_start(p, len));
 }
 
 int TcpSipStreamEngine::findNextSipStart(const u_char *p, u_int32_t len) {
@@ -436,7 +374,7 @@ u_int32_t TcpSipStreamEngine::DirStream::frameBuffer(const u_char *data, u_int32
 			break;
 		}
 		if(scan > skip_start) {
-			bool valid_after = isWsCandidateByte(data[scan]) || classifySipStart(data + scan, len - scan) >= 0;
+			bool valid_after = is_websocket_candidate_byte(data[scan]) || classifySipStart(data + scan, len - scan) >= 0;
 			if(!valid_after && !synced && !saw_syn && !has_seq_bound && !pre && len <= PRE_TAIL_MAX_BYTES &&
 			   findNextSipStart(data + scan, len - scan) < 0) {
 				break;
@@ -455,7 +393,7 @@ u_int32_t TcpSipStreamEngine::DirStream::frameBuffer(const u_char *data, u_int32
 		u_int32_t rem = len - off;
 
 		// Check WebSocket frame first (FIN=1 bytes >= 0x80 never collide with ASCII SIP methods)
-		if(isWsCandidateByte(p[0])) {
+		if(is_websocket_candidate_byte(p[0])) {
 			cWebSocketHeader ws(const_cast<u_char*>(p), rem);
 			if(!ws.isHeaderSizeOk()) {
 				break;

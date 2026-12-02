@@ -8724,6 +8724,7 @@ void parse_command_line_arguments(int argc, char *argv[]) {
 	    {"ssl-master-secret-file", 1, 0, _param_ssl_master_secret_file},
 	    {"t2_boost", 0, 0, _param_t2_boost},
 	    {"json_config", 1, 0, _param_json_config},
+	    {"json-config", 1, 0, _param_json_config},
 	    {"help_log", 0, 0, _param_help_log},
 	    {"sip-msg-save", 0, 0, _param_sip_msg_save},
 	    {"dedup-pcap", 1, 0, _param_dedup_pcap},

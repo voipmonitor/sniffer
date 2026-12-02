@@ -1922,12 +1922,11 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 							headers_alloc[packets_alloc_counter] = header;
 							++packets_alloc_counter;
 							createdVirtualUdpPacket = true;
-							extern int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp);
 							extern bool opt_check_sip_complete_in_virtual_packet;
 							extern char *sipportmatrix;
 							if(opt_check_sip_complete_in_virtual_packet && data && datalen > 0 &&
 							   (sipportmatrix[source] || sipportmatrix[dest]) &&
-							   check_sip20((char*)data, datalen, NULL, istcp) &&
+							   check_sip((char*)data, datalen, NULL, istcp) &&
 							   !TcpReassemblySip::_checkSip(data, datalen, TcpReassemblySip::_chssm_strict)) {
 								syslog(LOG_NOTICE, "pcapdumper: pcap file %s contains incomplete sip packet (datalen %u, %s:%u -> %s:%u)",
 								       fileName.c_str(), datalen,
@@ -6768,11 +6767,17 @@ void createSimpleTcpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 	u_int32_t packet_length = ether_header_length + iphdr_size + tcp_doff * 4 + datalen;
 	u_int32_t packet_length_hdr = ether_header_length + iphdr_size + tcp_doff * 4 + hdrs_datalen;
 	*packet = new FILE_LINE(38024) u_char[packet_length];
-	memcpy(*packet, source_packet, ether_header_length);
-	ether_header *header_eth = (ether_header*)*packet;
+	if(ether_header_length) {
+		if(source_packet) {
+			memcpy(*packet, source_packet, ether_header_length);
+		} else {
+			memset(*packet, 0, ether_header_length);
+		}
+	}
+	ether_header *header_eth = ether_header_length >= sizeof(ether_header) ? (ether_header*)*packet : NULL;
 	#if VM_IPV6
 	if(saddr.is_v6()) {
-		if(header_eth->ether_type == htons(ETHERTYPE_IP)) {
+		if(header_eth && header_eth->ether_type == htons(ETHERTYPE_IP)) {
 			header_eth->ether_type = htons(ETHERTYPE_IPV6);
 		}
 		ip6hdr2 iphdr;
@@ -6781,11 +6786,11 @@ void createSimpleTcpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		iphdr.nxt = IPPROTO_TCP;
 		iphdr.set_saddr(saddr);
 		iphdr.set_daddr(daddr);
-		iphdr.set_tot_len(iphdr_size + tcp_doff * 4 + hdrs_datalen);
+		iphdr.set_tot_len(min(iphdr_size + tcp_doff * 4 + hdrs_datalen, iphdr_size + 0xFFFFu));
 		memcpy(*packet + ether_header_length, &iphdr, iphdr_size);
 	} else {
 	#endif
-		if(header_eth->ether_type == htons(ETHERTYPE_IPV6)) {
+		if(header_eth && header_eth->ether_type == htons(ETHERTYPE_IPV6)) {
 			header_eth->ether_type = htons(ETHERTYPE_IP);
 		}
 		iphdr2 iphdr;
@@ -6795,7 +6800,7 @@ void createSimpleTcpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		iphdr._protocol = IPPROTO_TCP;
 		iphdr.set_saddr(saddr);
 		iphdr.set_daddr(daddr);
-		iphdr.set_tot_len(iphdr_size + tcp_doff * 4 + hdrs_datalen);
+		iphdr.set_tot_len(min(iphdr_size + tcp_doff * 4 + hdrs_datalen, 0xFFFFu));
 		iphdr._ttl = 50;
 		memcpy(*packet + ether_header_length, &iphdr, iphdr_size);
 	#if VM_IPV6
@@ -6879,9 +6884,8 @@ void convertAnonymousInPacket(sHeaderPacket *header_packet, pcapProcessData *ppd
 		payload_tcp_udp = new FILE_LINE(0) u_char[payload_tcp_udp_length + 1];
 		memcpy(payload_tcp_udp, (u_char*)header_ip + header_ip->get_hdr_size() + header_tcp_udp_length, payload_tcp_udp_length);
 		payload_tcp_udp[payload_tcp_udp_length] = 0;
-		extern int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp);
 		bool do_convert_sip = false;
-		if(check_sip20((char*)payload_tcp_udp, payload_tcp_udp_length, NULL, ppd->flags.get_tcp())) {
+		if(check_sip((char*)payload_tcp_udp, payload_tcp_udp_length, NULL, ppd->flags.get_tcp())) {
 			if(check_websocket(payload_tcp_udp, payload_tcp_udp_length, ppd->flags.get_tcp() ? cWebSocketHeader::_chdst_na : cWebSocketHeader::_chdst_ge_limit)) {
 				cWebSocketHeader ws(payload_tcp_udp, payload_tcp_udp_length);
 				if(payload_tcp_udp_length > ws.getHeaderLength()) {
@@ -13267,7 +13271,6 @@ void cWsCalls::load(const char *filename) {
 			     << "Info: " << row["Info"] << endl;
 			continue;
 		}
-		extern int process_packet__parse_sip_method_ext(char *data, unsigned int datalen, bool check_end_space, bool *sip_response);
 		//cout << row["Call-ID"] << endl;
 		//cout << row["Request-Line"] << endl;
 		//cout << row["Status-Line"] << endl;
@@ -13284,7 +13287,7 @@ void cWsCalls::load(const char *filename) {
 			sip.info = Info[i];
 			sip.request = !row["Request-Line"].empty();
 			sip.str = !row["Request-Line"].empty() ? Request_Line[i] : Status_Line[i];
-			if(!process_packet__parse_sip_method_ext((char*)sip.str.c_str(), sip.str.length(), true, NULL)) {
+			if(!parse_sip_method(sip.str.c_str(), sip.str.length(), true, NULL)) {
 				cout << " * bad csv row (err 3) with Call-ID: " << row["Call-ID"] 
 				     << " / " 
 				     << "sip.str: " << sip.str << endl;

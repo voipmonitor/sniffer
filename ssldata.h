@@ -70,7 +70,27 @@ public:
 			 void *uData, void *uData2, void *uData2_last, TcpReassemblyLink *reassemblyLink,
 			 std::ostream *debugStream);
 	void printContentSummary();
+	void destroyWebSocketInflate(vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst);
+	void flushBatch();
 private:
+	struct sUnencryptedSipRemain {
+		string data;
+		string ethHeader;
+		timeval time;
+		u_int32_t ack;
+		u_int32_t seq;
+		u_int16_t handle_index;
+		int dlt;
+		int sensor_id;
+		vmIP sensor_ip;
+		sPacketInfoData pid;
+	};
+	struct sUnencryptedWsInflate {
+		class cWebSocketInflate *inflate;
+		u_int32_t next_seq;
+		bool has_next_seq;
+		time_t last_sec;
+	};
 	void processPacket(ReassemblyBuffer::sDataRslt *dataRslt) {
 		processPacket(dataRslt->ethHeader, dataRslt->ethHeaderLength, dataRslt->ethHeaderAlloc,
 			      dataRslt->data, dataRslt->dataLength, dataRslt->type, dataRslt->dataAlloc,
@@ -83,17 +103,60 @@ private:
 			   vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
 			   timeval time, u_int32_t ack, u_int32_t seq,
 			   u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid);
+	void pushTcpPacket(u_char *ethHeader, unsigned ethHeaderLength,
+			   u_char *data, unsigned dataLength,
+			   vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
+			   timeval time, u_int32_t ack, u_int32_t seq,
+			   u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
+			   bool is_ssl);
+	void pushUnencryptedSipPacket(u_char *data, u_int32_t dataLength, u_int32_t msg_pos,
+				      vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
+				      const sUnencryptedSipRemain *remain, size_t orig_remain_len,
+				      u_int32_t base_seq, TcpReassemblyDataItem *dataItem,
+				      u_char *ethHeader, u_int32_t ethHeaderLength,
+				      u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid);
+	bool processUnencryptedSip(vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
+				   TcpReassemblyDataItem *dataItem,
+				   u_char *ethHeader, u_int32_t ethHeaderLength,
+				   u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
+				   TcpReassemblyLink *reassemblyLink);
+	bool isUnencryptedWsStream(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst);
+	void markUnencryptedWsStream(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst, time_t now_sec, TcpReassemblyLink *reassemblyLink);
+	bool existsUnencryptedWsInflate(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst);
+	u_char *decompressUnencryptedWebSocket(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst,
+					       u_char *data, u_int32_t datalen, u_int32_t *rslt_datalen,
+					       u_int32_t seq, time_t now_sec, TcpReassemblyLink *reassemblyLink);
+	void eraseUnencryptedWsInflate(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst);
+	void clearUnencryptedSipState(vmIP ip_src, vmPort port_src, vmIP ip_dst, vmPort port_dst);
+	bool canBeIncompleteUnencryptedSip(u_char *cur, u_int32_t rem_len, bool is_ws_stream, bool has_ws_ctx, bool allow_short_prefix, int known_sip);
+	void maybeCleanupUnencryptedSipRemain(time_t now_sec) {
+		if(now_sec > 0 &&
+		   (!unencrypted_sip_remain.empty() || !unencrypted_ws_streams.empty() || !unencrypted_ws_inflate.empty())) {
+			if(!last_cleanup_unencrypted_sip_remain) {
+				last_cleanup_unencrypted_sip_remain = now_sec;
+			} else if(now_sec >= last_cleanup_unencrypted_sip_remain + 5) {
+				cleanupUnencryptedSipRemain(now_sec);
+			}
+		}
+	}
+	void cleanupUnencryptedSipRemain(time_t now_sec);
 private:
 	unsigned int counterProcessData;
 	unsigned int counterDecryptData;
 	ReassemblyBuffer reassemblyBuffer;
 	map<sStreamId, string> incomplete_prev_rslt_decrypt;
+	map<sStreamId, sUnencryptedSipRemain> unencrypted_sip_remain;
+	map<sStreamId, time_t> unencrypted_ws_streams;
+	map<sStreamId, sUnencryptedWsInflate> unencrypted_ws_inflate;
+	time_t last_cleanup_unencrypted_sip_remain;
+	bool pushed_packet;
 };
 
 
 bool checkOkSslData(u_char *data, u_int32_t datalen);
 u_int32_t _checkOkSslData(u_char *data, u_int32_t datalen);
 bool checkOkSslHeader(u_char *data, u_int32_t datalen);
+bool checkOkSslUnencryptedSipData(u_char *data, u_int32_t datalen, int8_t strict_mode);
 int isSslIpPort(vmIP sip, vmPort sport, vmIP dip, vmPort dport);
 
 void ssl_ipport_lock();

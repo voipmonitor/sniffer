@@ -78,7 +78,6 @@
 
 using namespace std;
 
-extern int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp);
 void daemonizeOutput(string error);
 
 extern int verbosity;
@@ -3219,7 +3218,7 @@ void PcapQueue::processBeforeAddToPacketBuffer(pcap_pkthdr* header,u_char* packe
 	
 	if(sipSendSocket && sport.isSet() && dport.isSet() &&
 	   (sipportmatrix[sport] || sipportmatrix[dport]) &&
-	   check_sip20(data, datalen, NULL, isTcp)) {
+	   check_sip(data, datalen, NULL, isTcp)) {
 		u_int16_t header_length = datalen;
 		sipSendSocket->addData(&header_length, 2,
 				       data, datalen);
@@ -10361,6 +10360,9 @@ void PcapQueue_readFromFifo::pushBatchProcessPacket() {
 				preProcessPacket[PreProcessPacket::ppt_detach]->push_batch();
 			}
 		}
+		if(tcpReassemblySsl) {
+			tcpReassemblySsl->flushDataCallbackBatch();
+		}
 	}
 }
 
@@ -11239,6 +11241,9 @@ void PcapQueue_outputThread::flushDownstream() {
 			if(preProcessPacket[PreProcessPacket::ppt_detach]) {
 				preProcessPacket[PreProcessPacket::ppt_detach]->push_batch();
 			}
+		}
+		if(tcpReassemblySsl) {
+			tcpReassemblySsl->flushDataCallbackBatch();
 		}
 		break;
 	}

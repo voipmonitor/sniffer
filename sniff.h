@@ -1911,5 +1911,261 @@ inline u_int32_t get_pcap_snaplen() {
 	       (opt_enable_http || opt_enable_webrtc || opt_enable_ssl ? 6000 : 3200)));
 }
 
+inline int _check_sip_token(const u_char *p, u_int32_t len, const char *tok, u_int32_t tok_len, int method, int *prefix_match, const char **method_tok = NULL) {
+	if(prefix_match) {
+		u_int32_t n = len < tok_len ? len : tok_len;
+		if(memcmp(p, tok, n) != 0) {
+			return(0);
+		}
+		if(len >= tok_len) {
+			*prefix_match = 1;
+			return(method);
+		}
+		*prefix_match = 0;
+		return(0);
+	}
+	if(len >= tok_len && memcmp(p, tok, tok_len) == 0) {
+		if(method_tok) {
+			*method_tok = tok;
+		}
+		return(method);
+	}
+	return(0);
+}
+
+inline int _parse_sip_request_method(const u_char *p, u_int32_t len, bool check_end_space, int *prefix_match = NULL, const char **method_tok = NULL) {
+	if(prefix_match) {
+		*prefix_match = -1;
+	}
+	if(!p || !len) {
+		if(prefix_match) {
+			*prefix_match = 0;
+		}
+		return(0);
+	}
+	u_int32_t end_space_length = check_end_space ? 1 : 0;
+	switch(p[0]) {
+	case 'I': {
+		int m = _check_sip_token(p, len, "INVITE ", 6 + end_space_length, INVITE, prefix_match, method_tok);
+		if(m || (prefix_match && *prefix_match >= 0)) {
+			return(m);
+		}
+		return(_check_sip_token(p, len, "INFO ", 4 + end_space_length, INFO, prefix_match, method_tok));
+	}
+	case 'M':
+		return(_check_sip_token(p, len, "MESSAGE ", 7 + end_space_length, MESSAGE, prefix_match, method_tok));
+	case 'R': {
+		int m = _check_sip_token(p, len, "REGISTER ", 8 + end_space_length, REGISTER, prefix_match, method_tok);
+		if(m || (prefix_match && *prefix_match >= 0)) {
+			return(m);
+		}
+		return(_check_sip_token(p, len, "REFER ", 5 + end_space_length, REFER, prefix_match, method_tok));
+	}
+	case 'B':
+		return(_check_sip_token(p, len, "BYE ", 3 + end_space_length, BYE, prefix_match, method_tok));
+	case 'C':
+		return(_check_sip_token(p, len, "CANCEL ", 6 + end_space_length, CANCEL, prefix_match, method_tok));
+	case 'O':
+		return(_check_sip_token(p, len, "OPTIONS ", 7 + end_space_length, OPTIONS, prefix_match, method_tok));
+	case 'S':
+		return(_check_sip_token(p, len, "SUBSCRIBE ", 9 + end_space_length, SUBSCRIBE, prefix_match, method_tok));
+	case 'N':
+		return(_check_sip_token(p, len, "NOTIFY ", 6 + end_space_length, NOTIFY, prefix_match, method_tok));
+	case 'A':
+		return(_check_sip_token(p, len, "ACK ", 3 + end_space_length, ACK, prefix_match, method_tok));
+	case 'P': {
+		int m = _check_sip_token(p, len, "PRACK ", 5 + end_space_length, PRACK, prefix_match, method_tok);
+		if(m || (prefix_match && *prefix_match >= 0)) {
+			return(m);
+		}
+		return(_check_sip_token(p, len, "PUBLISH ", 7 + end_space_length, PUBLISH, prefix_match, method_tok));
+	}
+	case 'U':
+		return(_check_sip_token(p, len, "UPDATE ", 6 + end_space_length, UPDATE, prefix_match, method_tok));
+	}
+	return(0);
+}
+
+inline int check_sip_start(const u_char *p, u_int32_t len) {
+	if(!p || !len) {
+		return(0);
+	}
+	if(p[0] == 'S') {
+		if(len == 1) {
+			return(0);
+		}
+		if(p[1] == 'I') {
+			int r = -1;
+			_check_sip_token(p, len, "SIP/2.0 ", 8, 1, &r);
+			if(r <= 0) {
+				return(r);
+			}
+			if(len > 8 && (p[8] < '1' || p[8] > '6')) {
+				return(-1);
+			}
+			if(len > 9 && (p[9] < '0' || p[9] > '9')) {
+				return(-1);
+			}
+			if(len < 11) {
+				return(0);
+			}
+			return(p[10] >= '0' && p[10] <= '9' ? 1 : -1);
+		}
+	}
+	int prefix_match = -1;
+	_parse_sip_request_method(p, len, true, &prefix_match);
+	return(prefix_match);
+}
+
+inline int parse_sip_method(const char *data, unsigned int datalen, bool check_end_space = true, bool *sip_response = NULL) {
+	#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+	extern int verbosity;
+	#endif
+	if(sip_response) {
+		*sip_response = false;
+	}
+	if(!data || datalen < 1) {
+		return(0);
+	}
+	#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+	const char *method_tok = NULL;
+	int method = _parse_sip_request_method((const u_char*)data, datalen, check_end_space, NULL, &method_tok);
+	#else
+	int method = _parse_sip_request_method((const u_char*)data, datalen, check_end_space, NULL);
+	#endif
+	if(method) {
+		#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+		if(verbosity > 2 && method_tok) {
+			syslog(LOG_NOTICE, "SIP msg: %.*s\n", (int)(strlen(method_tok) - 1), method_tok);
+		}
+		#endif
+		return(method);
+	}
+	if(data[0] == 'S' && datalen >= 9 && data[1] == 'I' && !memcmp(data, "SIP/2.0 ", 8)) {
+		if(sip_response) {
+			*sip_response = true;
+		}
+		switch(data[8]) {
+		case '1':
+			if(datalen >= 10) {
+				switch(data[9]) {
+				case '0':
+					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+					if(verbosity > 2) {
+						syslog(LOG_NOTICE, "SIP msg: 10X\n");
+					}
+					#endif
+					return(RES10X);
+				case '8':
+					if(datalen >= 11 && data[10] == '2') {
+						#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+						if(verbosity > 2) {
+							syslog(LOG_NOTICE, "SIP msg: 182\n");
+						}
+						#endif
+						return(RES182);
+					}
+					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+					if(verbosity > 2) {
+						syslog(LOG_NOTICE, "SIP msg: 18X\n");
+					}
+					#endif
+					return(RES18X);
+				}
+			}
+			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+			if(verbosity > 2) {
+				syslog(LOG_NOTICE, "SIP msg: 10X\n");
+			}
+			#endif
+			return(RES10X);
+		case '2':
+			if(datalen >= 23 && (data[12] == 'A' || data[12] == 'a') && !memcmp(data, "SIP/2.0 200 Auth failed", 23)) {
+				#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+				if(verbosity > 2) {
+					syslog(LOG_NOTICE, "SIP msg: 4XX (simulate 4XX response when auth failed received)\n");
+				}
+				#endif
+				return(RES4XX);
+			}
+			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+			if(verbosity > 2) {
+				syslog(LOG_NOTICE, "SIP msg: 2XX\n");
+			}
+			#endif
+			return(RES2XX);
+		case '3':
+			if(datalen >= 11 && data[9] == '0' && data[10] == '0') {
+				#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+				if(verbosity > 2) {
+					syslog(LOG_NOTICE, "SIP msg: 300\n");
+				}
+				#endif
+				return(RES300);
+			}
+			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+			if(verbosity > 2) {
+				syslog(LOG_NOTICE, "SIP msg: 3XX\n");
+			}
+			#endif
+			return(RES3XX);
+		case '4':
+			if(datalen >= 11 && data[9] == '0') {
+				switch(data[10]) {
+				case '1':
+					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+					if(verbosity > 2) {
+						syslog(LOG_NOTICE, "SIP msg: 401\n");
+					}
+					#endif
+					return(RES401);
+				case '3':
+					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+					if(verbosity > 2) {
+						syslog(LOG_NOTICE, "SIP msg: 403\n");
+					}
+					#endif
+					return(RES403);
+				case '4':
+					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+					if(verbosity > 2) {
+						syslog(LOG_NOTICE, "SIP msg: 404\n");
+					}
+					#endif
+					return(RES404);
+				}
+			}
+			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+			if(verbosity > 2) {
+				syslog(LOG_NOTICE, "SIP msg: 4XX\n");
+			}
+			#endif
+			return(RES4XX);
+		case '5':
+			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+			if(verbosity > 2) {
+				syslog(LOG_NOTICE, "SIP msg: 5XX\n");
+			}
+			#endif
+			return(RES5XX);
+		case '6':
+			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+			if(verbosity > 2) {
+				syslog(LOG_NOTICE, "SIP msg: 6XX\n");
+			}
+			#endif
+			return(RES6XX);
+		}
+	}
+	#if ENABLE_VERBOSE_PARSE_SIP_METHOD
+	if(verbosity > 2) {
+		syslog(LOG_NOTICE, "SIP msg: 1XX or Unknown msg \n");
+	}
+	#endif
+	return(0);
+}
+
+int check_sip(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp);
+
 
 #endif

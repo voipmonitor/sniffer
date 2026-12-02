@@ -149,6 +149,9 @@ bool check_websocket_header(char *data, unsigned len, cWebSocketHeader::eCheckDa
 unsigned websocket_header_length(char *data, unsigned len);
 void print_websocket_check(char *data, unsigned len);
 
+inline bool is_websocket_candidate_byte(u_char b) {
+	return(b == 0x81 || b == 0xC1 || (b >= 0x88 && b <= 0x8A));
+}
 inline bool check_websocket_first_byte(char *data, unsigned len, bool enableCompressed = false) {
 	return(len > 0 && ((u_char)data[0] == 0x81 || (enableCompressed && (u_char)data[0] == 0xC1)));
 }

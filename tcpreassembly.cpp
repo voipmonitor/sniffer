@@ -24,8 +24,6 @@ using namespace std;
 #define USE_PACKET_DATALEN true
 #define PACKET_DATALEN(datalen, datacaplen) (USE_PACKET_DATALEN ? datalen : datacaplen)
 
-extern int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp);
-
 extern char opt_tcpreassembly_http_log[1024];
 extern char opt_tcpreassembly_webrtc_log[1024];
 extern char opt_tcpreassembly_ssl_log[1024];
@@ -34,6 +32,7 @@ extern char opt_tcpreassembly_diameter_log[1024];
 extern char opt_pb_read_from_file[256];
 extern int verbosity;
 extern bool opt_ssl_reassembly_ipport_reverse_enable;
+extern bool opt_ssl_enable_redirection_unencrypted_sip_content;
 
 #define ENABLE_DEBUG(type, subEnable) (_ENABLE_DEBUG(type, subEnable) && _debug_stream)
 #define _ENABLE_DEBUG(type, subEnable) ((type == TcpReassembly::http ? sverb.tcpreassembly_http : \
@@ -1079,12 +1078,15 @@ bool TcpReassemblyLink::push_normal(
 			u_char *data, u_int32_t datalen, u_int32_t datacaplen,
 			pcap_block_store *block_store, int block_store_index,
 			bool isSip) {
+	if(header_tcp.flags_bit.syn && !header_tcp.flags_bit.ack) {
+		if(reassembly->dataCallback) {
+			reassembly->dataCallback->destroyWebSocketInflate(ip_src, ip_dst, port_src, port_dst);
+		}
+		this->has_unencrypted_sip_state = false;
+	}
 	if(reassembly->simpleByAck) {
 		if(header_tcp.flags_bit.syn) {
 			this->skip_websocket_inflate_link_timeout_due_to_fin_rst = false;
-			if(!header_tcp.flags_bit.ack && reassembly->dataCallback) {
-				reassembly->dataCallback->destroyWebSocketInflate(ip_src, ip_dst, port_src, port_dst);
-			}
 		} else if(header_tcp.flags_bit.fin || header_tcp.flags_bit.rst) {
 			this->skip_websocket_inflate_link_timeout_due_to_fin_rst = true;
 		}
@@ -1799,8 +1801,7 @@ int TcpReassemblyLink::okQueue_simple_by_ack(u_int32_t seq, u_int32_t next_seq, 
 											}
 											if(!ok) {
 												TcpReassemblyStream_packet *packet = streams[streams.size() - 1]->getPacket(streams[streams.size() - 1]->ok_packets[0][0], streams[streams.size() - 1]->ok_packets[0][1]);
-												extern int process_packet__parse_sip_method_ext(char *data, unsigned int datalen, bool check_end_space, bool *sip_response);
-												if(packet && !process_packet__parse_sip_method_ext((char*)packet->data, packet->datacaplen, true, NULL)) {
+												if(packet && !parse_sip_method((const char*)packet->data, packet->datacaplen, true, NULL)) {
 													ok = true;
 												}
 											}
@@ -1892,13 +1893,13 @@ int TcpReassemblyLink::okQueue_simple_by_ack(u_int32_t seq, u_int32_t next_seq, 
 											if(!offset_packet) {
 												okBeginSip = packet->flags.flags_bit.is_sip;
 											} else if(packet->datacaplen - offset_packet >= 11) {
-												okBeginSip = check_sip20((char*)packet->data + offset_packet,
-															 packet->datacaplen - offset_packet,
-															 NULL, true);
+												okBeginSip = check_sip((char*)packet->data + offset_packet,
+														       packet->datacaplen - offset_packet,
+														       NULL, true);
 											} else {
-												okBeginSip = check_sip20((char*)lastStream->complete_data.getData(), 
-															 lastStream->complete_data.getDatalen(),
-															 NULL, true);
+												okBeginSip = check_sip((char*)lastStream->complete_data.getData(),
+														       lastStream->complete_data.getDatalen(),
+														       NULL, true);
 											}
 										}
 									}
@@ -1915,18 +1916,18 @@ int TcpReassemblyLink::okQueue_simple_by_ack(u_int32_t seq, u_int32_t next_seq, 
 														needRefreshCompleteData = true;
 													}
 												} else if(packet->datacaplen - offset_packet >= 11) {
-													okBeginSip = check_sip20((char*)packet->data + offset_packet,
-																 packet->datacaplen - offset_packet,
-																 NULL, true);
+													okBeginSip = check_sip((char*)packet->data + offset_packet,
+															       packet->datacaplen - offset_packet,
+															       NULL, true);
 													if(okBeginSip) {
 														needRefreshCompleteData = true;
 													}
 												} else {
 													lastStream->clearCompleteData();
 													lastStream->saveCompleteData();
-													okBeginSip = check_sip20((char*)lastStream->complete_data.getData(), 
-																 lastStream->complete_data.getDatalen(),
-																 NULL, true);
+													okBeginSip = check_sip((char*)lastStream->complete_data.getData(),
+															       lastStream->complete_data.getDatalen(),
+															       NULL, true);
 												}
 												if(needRefreshCompleteData) {
 													lastStream->clearCompleteData();
@@ -2054,9 +2055,9 @@ int TcpReassemblyLink::okQueue_simple_by_ack(u_int32_t seq, u_int32_t next_seq, 
 						TcpReassemblyStream_packet *packet = stream->getPacket(stream->ok_packets[0][0], stream->ok_packets[0][1]);
 						u_int32_t offset = last_ok_seq_direction[stream->direction == TcpReassemblyStream::DIRECTION_TO_DEST] - stream->ok_packets[0][0];
 						if(packet && packet->datacaplen > offset) {
-							possibleStartSipInLastOkSeqPos = check_sip20((char*)packet->data + offset, 
-												     packet->datacaplen - offset,
-												     NULL, true);
+							possibleStartSipInLastOkSeqPos = check_sip((char*)packet->data + offset,
+												   packet->datacaplen - offset,
+												   NULL, true);
 						}
 					}
 					if(possibleStartSipInLastOkSeqPos) {
@@ -2103,9 +2104,9 @@ int TcpReassemblyLink::okQueue_simple_by_ack(u_int32_t seq, u_int32_t next_seq, 
 							for(unsigned i = 1; i < stream->complete_data_index.size(); i++) {
 								u_int32_t offset_packet = stream->getPacketOffset(stream->complete_data_index[i].seq);
 								if(offset + offset_packet < stream->complete_data.getDatalen() &&
-								   check_sip20((char*)(stream->complete_data.getData() + offset + offset_packet), 
-									       stream->complete_data.getDatalen() - offset - offset_packet,
-									       NULL, true)) {
+								   check_sip((char*)(stream->complete_data.getData() + offset + offset_packet),
+									     stream->complete_data.getDatalen() - offset - offset_packet,
+									     NULL, true)) {
 									possibleStartSipInNextPacket = true;
 									break;
 								}
@@ -2162,8 +2163,8 @@ int TcpReassemblyLink::okQueue_simple_by_ack(u_int32_t seq, u_int32_t next_seq, 
 				if(reassembly->getType() == TcpReassembly::sip &&
 				   !okStreams && seq && !useSeq) {
 					TcpReassemblyStream_packet *packet = stream->getPacket(seq);
-					if(packet && packet->datacaplen > 0 && 
-					   check_sip20((char*)packet->data, packet->datacaplen, NULL, true)) {
+					if(packet && packet->datacaplen > 0 &&
+					   check_sip((char*)packet->data, packet->datacaplen, NULL, true)) {
 						stream->ok_packets.clear();
 						stream->ok_packets.push_back(d_u_int32_t(packet->header_tcp.seq, packet->next_seq));
 						stream->clearCompleteData();
@@ -3290,7 +3291,10 @@ TcpReassembly::~TcpReassembly() {
 		} else {
 			this->cleanup_simple(true);
 		}
-		this->dataCallback->writeToDb(true);
+		if(this->dataCallback) {
+			this->dataCallback->flushBatch();
+			this->dataCallback->writeToDb(true);
+		}
 	}
 	TcpReassembly::tcp_links_map_t::iterator iter;
 	for(iter = this->links.begin(); iter != this->links.end();) {
@@ -3521,6 +3525,9 @@ void* TcpReassembly::packetThreadFunction(void*) {
 				packet.block_store->unlock_packet(packet.block_store_index);
 			}
 		} else {
+			if(this->dataCallback) {
+				this->dataCallback->flushBatch();
+			}
 			USLEEP(1000);
 		}
 	}
@@ -3682,7 +3689,9 @@ bool TcpReassembly::checkOkData(u_char * data, u_int32_t datalen, int8_t strict_
 		}
 		break;
 	case ssl:
-		if(checkOkSslData(data, datalen)) {
+		if(checkOkSslData(data, datalen) ||
+		   (opt_ssl_enable_redirection_unencrypted_sip_content &&
+		    checkOkSslUnencryptedSipData(data, datalen, TcpReassemblySip::_chssm_strict))) {
 			if(datalen_used) {
 				*datalen_used = datalen;
 			}

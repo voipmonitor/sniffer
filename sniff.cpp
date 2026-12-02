@@ -1446,238 +1446,29 @@ void save_packet(Call *call, packet_s *packetS, int type, u_int8_t forceVirtualU
 
 ParsePacket _parse_packet_global_process_packet;
 
-inline int process_packet__parse_sip_method(char *data, unsigned int datalen, bool check_end_space, bool *sip_response) {
-	if(sip_response) {
-		*sip_response =  false;
-	}
-	if(datalen < 1) {
-		return(0);
-	}
-	unsigned end_space_length = check_end_space ? 1 : 0;
-	switch(data[0]) {
-	case 'I':
-		if(datalen >= (6 + end_space_length) && data[2] == 'V' && !memcmp(data, "INVITE ", 6 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: INVITE\n");
-			#endif
-			return(INVITE);
-		} else if(datalen >= (4 + end_space_length) && data[2] == 'F' && !memcmp(data, "INFO ", 4 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: INFO\n");
-			#endif
-			return(INFO);
-		}
-		break;
-	case 'M':
-		if(datalen >= (7 + end_space_length) && !memcmp(data, "MESSAGE ", 7 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: MESSAGE\n");
-			#endif
-			return(MESSAGE);
-		}
-		break;
-	case 'R':
-		if(datalen >= (8 + end_space_length) && data[2] == 'G' && !memcmp(data, "REGISTER ", 8 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: REGISTER\n");
-			#endif
-			return(REGISTER);
-		} else if(datalen >= (5 + end_space_length) && data[2] == 'F' && !memcmp(data, "REFER ", 5 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: REFER\n");
-			#endif
-			return(REFER);
-		}
-		break;
-	case 'B':
-		if(datalen >= (3 + end_space_length) && !memcmp(data, "BYE ", 3 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: BYE\n");
-			#endif
-			return(BYE);
-		}
-		break;
-	case 'C':
-		if(datalen >= (6 + end_space_length) && !memcmp(data, "CANCEL ", 6 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: CANCEL\n");
-			#endif
-			return(CANCEL);
-		}
-		break;
-	case 'O':
-		if(datalen >= (7 + end_space_length) && !memcmp(data, "OPTIONS ", 7 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: OPTIONS\n");
-			#endif
-			return(OPTIONS);
-		}
-		break;
-	case 'S':
-		if(datalen >= (9 + end_space_length) && data[1] == 'U' && !memcmp(data, "SUBSCRIBE ", 9 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: SUBSCRIBE\n");
-			#endif
-			return(SUBSCRIBE);
-		}
-		break;
-	case 'N':
-		if(datalen >= (6 + end_space_length) && !memcmp(data, "NOTIFY ", 6 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: NOTIFY\n");
-			#endif
-			return(NOTIFY);
-		}
-		break;
-	case 'A':
-		if(datalen >= (3 + end_space_length) && !memcmp(data, "ACK ", 3 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: ACK\n");
-			#endif
-			return(ACK);
-		}
-		break;
-	case 'P':
-		if(datalen >= (5 + end_space_length) && data[1] == 'R' && !memcmp(data, "PRACK ", 5 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: PRACK\n");
-			#endif
-			return(PRACK);
-		} else if(datalen >= (7 + end_space_length) && data[1] == 'U' && !memcmp(data, "PUBLISH ", 7 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: PUBLISH\n");
-			#endif
-			return(PUBLISH);
-		}
-		break;
-	case 'U':
-		if(datalen >= (6 + end_space_length) && !memcmp(data, "UPDATE ", 6 + end_space_length)) {
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: UPDATE\n");
-			#endif
-			return(UPDATE);
-		}
-		break;
-	}
-	if(data[0] == 'S' && datalen >= 9 && data[1] == 'I' && !memcmp(data, "SIP/2.0 ", 8)){
-		if(sip_response) {
-			*sip_response = true;
-		}
-		switch(data[8]) {
-		case '1':
-			if(datalen >= 10) {
-				switch(data[9]) {
-				case '0':
-					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-					if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 10X\n");
-					#endif
-					return(RES10X);
-				case '8': 
-					if(datalen >= 11 && data[10] == '2') {
-						#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-						if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 182\n");
-						#endif
-						return(RES182);
-					}
-					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-					if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 18X\n");
-					#endif
-					return(RES18X);
-				}
-			}
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 10X\n");
-			#endif
-			return(RES10X);
-		case '2':
-			if(datalen >= 23 && (data[12] == 'A' || data[12] == 'a') && !memcmp(data, "SIP/2.0 200 Auth failed", 23)) {
-				#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-				if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 4XX (simulate 4XX response when auth failed received)\n");
-				#endif
-				return(RES4XX);
-			}
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 2XX\n");
-			#endif
-			return(RES2XX);
-		case '3':
-			if(datalen >= 11 && data[9] == '0' && data[10] == '0') {
-				#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-				if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 300\n");
-				#endif
-				return(RES300);
-			}
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 3XX\n");
-			#endif
-			return(RES3XX);
-		case '4':
-			if(datalen >= 11 && data[9] == '0') {
-				switch(data[10]) {
-				case '1':
-					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-					if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 401\n");
-					#endif
-					return(RES401);
-				case '3':
-					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-					if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 403\n");
-					#endif
-					return(RES403);
-				case '4':
-					#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-					if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 404\n");
-					#endif
-					return(RES404);
-				}
-			}
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 4XX\n");
-			#endif
-			return(RES4XX);
-		case '5':
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 5XX\n");
-			#endif
-			return(RES5XX);
-		case '6':
-			#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-			if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 6XX\n");
-			#endif
-			return(RES6XX);
-		}
-	}
-	#if ENABLE_VERBOSE_PARSE_SIP_METHOD
-	if(verbosity > 2) syslog(LOG_NOTICE,"SIP msg: 1XX or Unknown msg \n");
-	#endif
-	return(0);
-}
-
-int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp) {
- 
+int check_sip(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp) {
 	if(check_websocket(data, len, isTcp ? cWebSocketHeader::_chdst_na : cWebSocketHeader::_chdst_ge_limit)) {
 		cWebSocketHeader ws((u_char*)data, len);
 		if(len > ws.getHeaderLength()) {
 			bool allocData;
 			u_char *ws_data = ws.decodeData(&allocData, len);
 			if(!ws_data) {
-				return 0;
+				return(0);
 			}
-			int rslt = check_sip20((char*)ws_data,
-					       isTcp ?
-						min((u_int64_t)(len - ws.getHeaderLength()),
-						    ws.getDataLength()) :
-						ws.getDataLength(), 
-					       parseContents, isTcp);
+			int rslt = check_sip((char*)ws_data,
+					     isTcp ?
+					      min((u_int64_t)(len - ws.getHeaderLength()),
+						  ws.getDataLength()) :
+					      ws.getDataLength(),
+					     parseContents, isTcp);
 			if(allocData) {
 				delete [] ws_data;
 			}
 			return(rslt);
 		} else {
-			return 0;
+			return(0);
 		}
 	}
- 
 	while(isTcp && len >= 13) {
 		if(data[0] == CR_CHAR && data[1] == LF_CHAR) {
 			data += 2;
@@ -1689,20 +1480,13 @@ int check_sip20(char *data, unsigned long len, ParsePacket::ppContentsX *parseCo
 			break;
 		}
 	}
- 
 	if(len < 11) {
-		return 0;
+		return(0);
 	}
-	
 	if(parseContents && parseContents->getParseData() == data) {
 		return(parseContents->isSip());
 	}
-	
-	return(process_packet__parse_sip_method(data, len, true, NULL) > 0);
-}
-
-bool check_sip_method(u_char *data, unsigned long len) {
-	return(process_packet__parse_sip_method((char*)data, len, true, NULL) > 0);
+	return(parse_sip_method(data, len, true, NULL) > 0);
 }
 
 inline char * _gettag(const void *ptr, unsigned long len,
@@ -8950,12 +8734,8 @@ void reset_cleanup_variables() {
 	ss7_parser.clearStreams();
 }
 
-int process_packet__parse_sip_method_ext(char *data, unsigned int datalen, bool check_end_space, bool *sip_response) {
-	return(process_packet__parse_sip_method(data, datalen, check_end_space, sip_response));
-}
-
 inline int process_packet__parse_sip_method(packet_s_process *packetS, bool check_end_space, bool *sip_response) {
-	return(process_packet__parse_sip_method(packetS->data_()+ packetS->sipDataOffset, packetS->sipDataLen, check_end_space, sip_response));
+	return(parse_sip_method(packetS->data_() + packetS->sipDataOffset, packetS->sipDataLen, check_end_space, sip_response));
 }
 
 inline bool process_packet__parse_cseq(sCseq *cseq, char *cseqstr, unsigned int cseqlen) {
@@ -8964,7 +8744,7 @@ inline bool process_packet__parse_cseq(sCseq *cseq, char *cseqstr, unsigned int 
 		++cseq_pos_method;
 	}
 	if(cseq_pos_method < cseqlen) {
-		cseq->method = process_packet__parse_sip_method(cseqstr + cseq_pos_method, cseqlen - cseq_pos_method, false, NULL);
+		cseq->method = parse_sip_method(cseqstr + cseq_pos_method, cseqlen - cseq_pos_method, false, NULL);
 		cseq->number = atol(cseqstr);
 		return(true);
 	}
@@ -11059,10 +10839,8 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 	this->needLockPush = false;
 	switch(typePreProcessThread) {
 	case ppt_detach_x:
-		extern bool opt_ssl_enable_redirection_unencrypted_sip_content;
 		if(opt_t2_boost_direct_rtp &&
-		   ((opt_enable_ssl && opt_ssl_enable_redirection_unencrypted_sip_content) || 
-		    (opt_ipfix && !opt_ipfix_via_pb) ||
+		   ((opt_ipfix && !opt_ipfix_via_pb) ||
 		    (opt_hep && !opt_hep_via_pb) ||
 		    (opt_ribbonsbc_listen && !opt_ribbonsbc_via_pb) ||
 		    (!opt_siprec_bind_ip.empty() && !opt_siprec_via_pb))) {
@@ -11717,7 +11495,8 @@ void *PreProcessPacket::outThreadFunction() {
 	const bool periodic_flush = (this->typePreProcessThread == ppt_pp_process_call ||
 				     this->typePreProcessThread == ppt_pp_register ||
 				     this->typePreProcessThread == ppt_pp_other ||
-				     (this->typePreProcessThread == ppt_pp_rtp && this->rtp_delay_queue__use));
+				     (this->typePreProcessThread == ppt_pp_rtp && this->rtp_delay_queue__use) ||
+				     (opt_enable_ssl && opt_t2_boost_direct_rtp && this->typePreProcessThread == ppt_detach));
 	u_int64_t last_periodic_flush_ms = getTimeMS_rdtsc();
 	while(!this->term_preProcess) {
 		if(this->next_threads_count_mod &&
@@ -13334,7 +13113,7 @@ void PreProcessPacket::process_SIP(packet_s_process *packetS, bool parallel_thre
 	 
 		packetS->init2();
 		packetS->next_action = parallel_threads ? _ppna_set : _ppna_na;
-		if(check_sip20(packetS->data_(), packetS->datalen_(), NULL, packetS->pflags.get_tcp())) {
+		if(check_sip(packetS->data_(), packetS->datalen_(), NULL, packetS->pflags.get_tcp())) {
 			packetS->blockstore_addflag(12 /*pb lock flag*/);
 			isSip = true;
 		} else if(packetS->pflags.is_mgcp() && check_mgcp(packetS->data_(), packetS->datalen_())) {
@@ -13949,9 +13728,9 @@ void PreProcessPacket::process_parseSipData(packet_s_process **packetS_ref, pack
 			bool nextSip = false;
 			u_int32_t nextSipDataOffset = 0;
 			if((packetS->sipDataOffset + packetS->sipDataLen + 11) < packetS->datalen_()) {
-				if(check_sip20(packetS->data_()+ packetS->sipDataOffset + packetS->sipDataLen,
-					       packetS->datalen_() - packetS->sipDataOffset - packetS->sipDataLen,
-					       NULL, packetS->pflags.get_tcp())) {
+				if(check_sip(packetS->data_() + packetS->sipDataOffset + packetS->sipDataLen,
+					     packetS->datalen_() - packetS->sipDataOffset - packetS->sipDataLen,
+					     NULL, packetS->pflags.get_tcp())) {
 					nextSip = true;
 					multipleSip = true;
 				} else {
@@ -13969,9 +13748,9 @@ void PreProcessPacket::process_parseSipData(packet_s_process **packetS_ref, pack
 					if(pointToDoubleEndLine) {
 						u_int32_t offsetAfterDoubleEndLine = pointToDoubleEndLine - packetS->data_() + doubleEndLineSize;
 						if(offsetAfterDoubleEndLine < (unsigned)packetS->datalen_() - 11) {
-							if(check_sip20(packetS->data_()+ offsetAfterDoubleEndLine, 
-								       packetS->datalen_() - offsetAfterDoubleEndLine, 
-								       NULL, packetS->pflags.get_tcp())) {
+							if(check_sip(packetS->data_() + offsetAfterDoubleEndLine,
+								     packetS->datalen_() - offsetAfterDoubleEndLine,
+								     NULL, packetS->pflags.get_tcp())) {
 								nextSip = true;
 								multipleSip = true;
 								nextSipDataOffset = offsetAfterDoubleEndLine;
