@@ -3005,7 +3005,7 @@ double cCallFilter::getField_float(void *rec, unsigned registerFieldIndex, bool 
 		}
 		break;
 	case cf_progress_time:
-		if(call->timing.progress_time_us) {
+		if(call->timing.progress_time_us && call->timing.progress_time_us >= call->first_packet_time_us) {
 			rslt = durationValue(call->timing.progress_time_us - call->first_packet_time_us, existsColumns.cdr_progress_time_ms);
 		} else {
 			_null = true;

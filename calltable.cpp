@@ -5746,7 +5746,7 @@ void Call::getChartCacheValue(int type, double *value, string *value_str, bool *
 		}
 		break;
 	case _chartType_pdd:
-		if(timing.progress_time_us) {
+		if(timing.progress_time_us && timing.progress_time_us >= first_packet_time_us) {
 			v = storedDurationS(timing.progress_time_us - first_packet_time_us, existsColumns.cdr_progress_time_ms);
 		} else {
 			setNull = true;
@@ -6167,7 +6167,7 @@ void Call::getChartCacheValue(cDbTablesContent *tablesContent,
 		v_str = tablesContent->getValue_string(_t_cdr, "sipcallerip");
 		break;
 	case _chartType_IP_dst:
-		v_str = tablesContent->getValue_string(_t_cdr, "sipcallerip");
+		v_str = tablesContent->getValue_string(_t_cdr, "sipcalledip");
 		break;
 	case _chartType_RTP_IP_src:
 		v_str = tablesContent->getValue_string(_t_cdr, "a_saddr");
@@ -7876,13 +7876,13 @@ Call::saveToDb(bool enableBatchIfPossible) {
 	}
 	
 	cdr_store.cdr.add_duration(duration_us(), "duration", existsColumns.cdr_duration_ms);
-	if(timing.progress_time_us) {
+	if(timing.progress_time_us && timing.progress_time_us >= first_packet_time_us) {
 		cdr_store.cdr.add_duration(timing.progress_time_us - first_packet_time_us, "progress_time", existsColumns.cdr_progress_time_ms);
 	} else {
 		cdr_store.cdr.add(0, "progress_time", true);
 	}
-	if(timing.first_rtp_time_us) {
-		cdr_store.cdr.add_duration(timing.first_rtp_time_us  - first_packet_time_us, "first_rtp_time", existsColumns.cdr_first_rtp_time_ms);
+	if(timing.first_rtp_time_us && timing.first_rtp_time_us >= first_packet_time_us) {
+		cdr_store.cdr.add_duration(timing.first_rtp_time_us - first_packet_time_us, "first_rtp_time", existsColumns.cdr_first_rtp_time_ms);
 	} else {
 		cdr_store.cdr.add(0, "first_rtp_time", true);
 	}
@@ -7923,11 +7923,11 @@ Call::saveToDb(bool enableBatchIfPossible) {
 			if(existsColumns.cdr_b_last_rtp_from_end_unsigned) {
 				cdr_store.cdr.add_duration((typeIs(MGCP) ? mgcp.last_connect_packet_time_us : timing.last_signal_packet_time_us) - timing.last_rtp_b_packet_time_us,
 						 "b_last_rtp_from_end", existsColumns.cdr_b_last_rtp_from_end_time_ms,
-						 false, existsColumns.cdr_a_last_rtp_from_end_time_ms ? 999999 : 65535);
+						 false, existsColumns.cdr_b_last_rtp_from_end_time_ms ? 999999 : 65535);
 			} else {
-				cdr_store.cdr.add_duration((int64_t)(typeIs(MGCP) ? mgcp.last_connect_packet_time_us : timing.last_signal_packet_time_us) - timing.last_rtp_b_packet_time_us,
+				cdr_store.cdr.add_duration((int64_t)((typeIs(MGCP) ? mgcp.last_connect_packet_time_us : timing.last_signal_packet_time_us) - timing.last_rtp_b_packet_time_us),
 						 "b_last_rtp_from_end", existsColumns.cdr_b_last_rtp_from_end_time_ms,
-						 false, existsColumns.cdr_a_last_rtp_from_end_time_ms ? 999999 : 32767);
+						 false, existsColumns.cdr_b_last_rtp_from_end_time_ms ? 999999 : 32767);
 			}
 		}
 	}

@@ -1118,7 +1118,7 @@ private:
 		return(value.empty() || value == "0");
 	}
 	double durationValue(u_int64_t duration_us, bool use_ms) {
-		return(use_ms ? round(TIME_US_TO_SF(duration_us) * 1000) / 1000 : TIME_US_TO_S(duration_us));
+		return(storedDurationS(duration_us, use_ms));
 	}
 private:
 	string unsupportedKeys;

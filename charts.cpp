@@ -155,6 +155,19 @@ static u_int64_t storedCallTimeUs(u_int64_t time_us, bool use_ms) {
 		TIME_S_TO_US(TIME_US_TO_S(time_us)));
 }
 
+static void getCallTimeRangeUs(sChartsCallData *call, u_int64_t *callbegin_us, u_int64_t *callend_us) {
+	if(call->type == sChartsCallData::_call) {
+		*callbegin_us = storedCallTimeUs(call->call()->calltime_us(), existsColumns.cdr_calldate_ms);
+		*callend_us = storedCallTimeUs(call->call()->callend_us(), existsColumns.cdr_callend_ms);
+	} else {
+		*callbegin_us = call->tables_content()->getValue_int(_t_cdr, "calldate");
+		*callend_us = call->tables_content()->getValue_int(_t_cdr, "callend");
+	}
+	if(*callend_us < *callbegin_us) {
+		*callend_us = *callbegin_us;
+	}
+}
+
 
 cChartDataItem::cChartDataItem() {
 	this->max = 0;
@@ -506,24 +519,36 @@ double cChartDataItem::getValue(class cChartSeries *series, eChartValueType type
 		case _chartType_acd_avg:
 		case _chartType_acd:
 			if(this->countConected) {
+				if(null) {
+					*null = false;
+				}
 				return((double)this->sumDuration / this->countConected);
 			}
 			break;
 		case _chartType_asr_avg:
 		case _chartType_asr:
 			if(this->countAll) {
+				if(null) {
+					*null = false;
+				}
 				return((double)this->countConected / this->countAll * 100);
 			}
 			break;
 		case _chartType_ner_avg:
 		case _chartType_ner:
 			if(this->countAll) {
+				if(null) {
+					*null = false;
+				}
 				return((double)this->count / this->countAll * 100);
 			}
 			break;
 		case _chartType_seer_avg:
 		case _chartType_seer:
 			if(this->count2) {
+				if(null) {
+					*null = false;
+				}
 				return((double)this->count / this->count2 * 100);
 			}
 			break;
@@ -714,7 +739,7 @@ void cChartDataPool::add_us(sChartsCallData *call, unsigned call_interval, bool 
 		}
 		u_int32_t calldate_from_s = TIME_US_TO_S(calldate_from_us);
 		u_int32_t calldate_to_s = TIME_US_TO_S(calldate_to_us);
-		double duration = calldate_to_s - calldate_from_s;
+		double duration = calldate_to_s > calldate_from_s ? calldate_to_s - calldate_from_s : 0;
 		double calldate_from_connected = calldate_from_s + (duration - connect_duration);
 		double from_f = ::max(calldate_from_connected, (double)interval->timeFrom);
 		double to_f = ::min((double)calldate_to_s, (double)interval->timeTo);
@@ -814,7 +839,7 @@ string cChartDataPool::json(class cChartSeries *series, cChartInterval *interval
 
 double cChartDataPool::getValue(class cChartSeries *series, cChartInterval *interval, eChartValueType typeValue, bool *null) {
 	if(null) {
-		*null = this->all ? false : true;
+		*null = (this->all || this->all_float) ? false : true;
 	}
 	switch(series->def.chartType) {
 	case _chartType_total:
@@ -2867,13 +2892,7 @@ void cCharts::add(sChartsCallData *call, void *callData, cFiltersCache *filtersC
 	}
 	u_int64_t calltime_us;
 	u_int64_t callend_us;
-	if(call->type == sChartsCallData::_call) {
-		calltime_us = storedCallTimeUs(call->call()->calltime_us(), existsColumns.cdr_calldate_ms);
-		callend_us = storedCallTimeUs(call->call()->callend_us(), existsColumns.cdr_callend_ms);
-	} else {
-		calltime_us = call->tables_content()->getValue_int(_t_cdr, "calldate");
-		callend_us = call->tables_content()->getValue_int(_t_cdr, "callend");
-	}
+	getCallTimeRangeUs(call, &calltime_us, &callend_us);
 	u_int32_t calltime_s = TIME_US_TO_S(calltime_us);
 	u_int32_t callend_s = TIME_US_TO_S(callend_us);
 	u_int64_t calltime_min_s = calltime_s / 60 * 60;
@@ -3278,6 +3297,7 @@ void cCdrStat::add(sChartsCallData *call) {
 	*/
 	u_int64_t callbegin_us;
 	u_int64_t callend_us;
+	getCallTimeRangeUs(call, &callbegin_us, &callend_us);
 	int sensor_id;
 	vmIP ip_src;
 	vmIP ip_dst;
@@ -3285,8 +3305,6 @@ void cCdrStat::add(sChartsCallData *call) {
 		Call *_call = call->call();
 		CallBranch *_branch = _call->branch_main();
 		sensor_id = _call->useSensorId;
-		callbegin_us = storedCallTimeUs(_call->calltime_us(), existsColumns.cdr_calldate_ms);
-		callend_us = storedCallTimeUs(_call->callend_us(), existsColumns.cdr_callend_ms);
 		if(cCdrStat::enableBySrc()) {
 			ip_src = _call->getSipcallerip(_branch);
 		}
@@ -3295,8 +3313,6 @@ void cCdrStat::add(sChartsCallData *call) {
 		}
 	} else {
 		sensor_id = call->tables_content()->getValue_int(_t_cdr, "id_sensor");
-		callbegin_us = call->tables_content()->getValue_int(_t_cdr, "calldate");
-		callend_us = call->tables_content()->getValue_int(_t_cdr, "callend");
 		if(cCdrStat::enableBySrc()) {
 			ip_src = call->tables_content()->getValue_ip(_t_cdr, "sipcallerip");
 		}
@@ -3997,6 +4013,7 @@ void cCdrSummary::add(sChartsCallData *call) {
 	*/
 	u_int64_t callbegin_us;
 	u_int64_t callend_us;
+	getCallTimeRangeUs(call, &callbegin_us, &callend_us);
 	int sensor_id;
 	vmIP src_ip;
 	vmIP dst_ip;
@@ -4011,8 +4028,6 @@ void cCdrSummary::add(sChartsCallData *call) {
 		Call *_call = call->call();
 		CallBranch *_branch = _call->branch_main();
 		sensor_id = _call->useSensorId;
-		callbegin_us = storedCallTimeUs(_call->calltime_us(), existsColumns.cdr_calldate_ms);
-		callend_us = storedCallTimeUs(_call->callend_us(), existsColumns.cdr_callend_ms);
 		src_ip = _call->getSipcallerip(_branch);
 		dst_ip = _call->getSipcalledip(_branch);
 		src_number = _branch->caller;
@@ -4027,8 +4042,6 @@ void cCdrSummary::add(sChartsCallData *call) {
 		lsr_str = _branch->lastSIPresponse;
 	} else {
 		sensor_id = call->tables_content()->getValue_int(_t_cdr, "id_sensor");
-		callbegin_us = call->tables_content()->getValue_int(_t_cdr, "calldate");
-		callend_us = call->tables_content()->getValue_int(_t_cdr, "callend");
 		src_ip = call->tables_content()->getValue_ip(_t_cdr, "sipcallerip");
 		dst_ip = call->tables_content()->getValue_ip(_t_cdr, "sipcalledip");
 		src_number = call->tables_content()->getValue_string(_t_cdr, "caller");

@@ -3017,8 +3017,18 @@ public:
 			extern bool opt_ignore_duration_after_bye_confirmed;
 			if(opt_ignore_duration_after_bye_confirmed) {
 				CallBranch *c_branch = this->branch_main();
-				if(c_branch->seenbye_and_ok_time_usec && c_branch->seenbye_and_ok_time_usec > first_packet_time_us) {
-					return(c_branch->seenbye_and_ok_time_usec);
+				u_int64_t bye_ok_time_us = c_branch->seenbye_and_ok ? c_branch->seenbye_and_ok_time_usec : 0;
+				if(bye_ok_time_us && merge.has_second_merged_leg && isSetCallidMergeHeader(true)) {
+					u_int64_t merged_bye_ok_time_us = getSeenByeAndOkTimeUS(c_branch);
+					if(!merged_bye_ok_time_us) {
+						bye_ok_time_us = 0;
+					} else if(merged_bye_ok_time_us > bye_ok_time_us) {
+						bye_ok_time_us = merged_bye_ok_time_us;
+					}
+				}
+				if(bye_ok_time_us && bye_ok_time_us > first_packet_time_us &&
+				   (!timing.connect_time_us || bye_ok_time_us >= timing.connect_time_us)) {
+					return(bye_ok_time_us);
 				}
 			}
 		}
@@ -3071,19 +3081,36 @@ public:
 	 * @return lenght of the call in seconds
 	*/
 	u_int64_t duration_us() {
-		return(get_last_time_us() - first_packet_time_us);
+		u_int64_t last_time_us = get_last_time_us();
+		return(TIME_DIFF_FIX_OVERFLOW(last_time_us, first_packet_time_us));
 	};
 	double duration_sf() { return(TIME_US_TO_SF(duration_us())); };
 	u_int32_t duration_s() { return(TIME_US_TO_S(duration_us())); };
-	u_int64_t connect_duration_us() { return(timing.connect_time_us ? duration_us() - (timing.connect_time_us - first_packet_time_us) : 0); };
+	u_int64_t connect_duration_us() {
+		if(!timing.connect_time_us) {
+			return(0);
+		}
+		u_int64_t last_time_us = get_last_time_us();
+		u_int64_t connect_start_us = max(timing.connect_time_us, first_packet_time_us);
+		return(TIME_DIFF_FIX_OVERFLOW(last_time_us, connect_start_us));
+	};
 	u_int32_t connect_duration_s() { return(TIME_US_TO_S(connect_duration_us())); };
 	double connect_duration_sf() { return(TIME_US_TO_SF(connect_duration_us())); };
-	u_int64_t callend_us() { return calltime_us() + duration_us(); };
-	u_int32_t callend_s() { return TIME_US_TO_S(callend_us()); };
-	
-	u_int64_t duration_active_us() { return(unshiftSystemTime_ms(getTimeMS_rdtsc()) * 1000 - first_packet_time_us); };
+	u_int64_t callend_us() { return(calltime_us() + duration_us()); };
+	u_int32_t callend_s() { return(TIME_US_TO_S(callend_us())); };
+	u_int64_t duration_active_us() {
+		u_int64_t now_us = unshiftSystemTime_ms(getTimeMS_rdtsc()) * 1000;
+		return(TIME_DIFF_FIX_OVERFLOW(now_us, first_packet_time_us));
+	};
 	u_int32_t duration_active_s() { return(TIME_US_TO_S(duration_active_us())); };
-	u_int64_t connect_duration_active_us() { return(timing.connect_time_us ? duration_active_us() - (timing.connect_time_us - first_packet_time_us) : 0); };
+	u_int64_t connect_duration_active_us() {
+		if(!timing.connect_time_us) {
+			return(0);
+		}
+		u_int64_t now_us = unshiftSystemTime_ms(getTimeMS_rdtsc()) * 1000;
+		u_int64_t connect_start_us = max(timing.connect_time_us, first_packet_time_us);
+		return(TIME_DIFF_FIX_OVERFLOW(now_us, connect_start_us));
+	};
 	u_int32_t connect_duration_active_s() { return(TIME_US_TO_S(connect_duration_active_us())); };
 	
 	/**
