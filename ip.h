@@ -390,7 +390,12 @@ struct vmIP {
 		#if VM_IPV6
 		if(v6) {
 			const u_int32_t *p = ip.v6.__in6_u.__u6_addr32;
+			#if SIZEOF_POINTER_IS_8
 			return((size_t)p[0] ^ ((size_t)p[1] << 13) ^ ((size_t)p[2] << 27) ^ ((size_t)p[3] << 41));
+			#else
+			u_int64_t h = (u_int64_t)p[0] ^ ((u_int64_t)p[1] << 13) ^ ((u_int64_t)p[2] << 27) ^ ((u_int64_t)p[3] << 41);
+			return((size_t)(h ^ (h >> 32)));
+			#endif
 		}
 		#endif
 		return((size_t)ip.v4.n);

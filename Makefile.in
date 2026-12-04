@@ -379,8 +379,8 @@ targz32: core2cust
 	mkdir -p voipmonitor-i686-${version}-static/usr/local/sbin
 	cp voipmonitor voipmonitor-i686-${version}-static/usr/local/sbin/
 	chmod +x voipmonitor-i686-${version}-static/usr/local/sbin/voipmonitor
-	mkdir -p voipmonitor-amd64-${version}-static/usr/local/share/voipmonitor/audio
-	cp samples/audio/* voipmonitor-amd64-${version}-static/usr/local/share/voipmonitor/audio/
+	mkdir -p voipmonitor-i686-${version}-static/usr/local/share/voipmonitor/audio
+	cp samples/audio/* voipmonitor-i686-${version}-static/usr/local/share/voipmonitor/audio/
 	mkdir -p voipmonitor-i686-${version}-static/etc/init.d
 	cp config/voipmonitor.conf voipmonitor-i686-${version}-static/etc/
 	cp config/init.d/voipmonitor voipmonitor-i686-${version}-static/etc/init.d/

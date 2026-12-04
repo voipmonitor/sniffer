@@ -9,6 +9,8 @@
 #include <math.h>
 #include <sstream>
 
+#include "sync.h"
+
 #ifdef CLOUD_ROUTER_CLIENT
 #include "common.h"
 #endif
@@ -58,14 +60,14 @@ public:
 		return(cal);
 	}
 
-	static inline volatile bool &calLock() {
-		static volatile bool lock = false;
+	static inline volatile unsigned char &calLock() {
+		static volatile unsigned char lock = 0;
 		return(lock);
 	}
 
 	static inline void lockCalibration() {
-		volatile bool &lock = calLock();
-		while(__atomic_test_and_set(&lock, __ATOMIC_ACQUIRE)) {
+		volatile unsigned char &lock = calLock();
+		while(VM_ATOMIC_TEST_AND_SET_ACQUIRE(lock)) {
 			#if defined(__x86_64__) || defined(__i386__)
 			__asm__ __volatile__ ("pause" ::: "memory");
 			#endif
@@ -73,7 +75,7 @@ public:
 	}
 
 	static inline void unlockCalibration() {
-		__atomic_clear(&calLock(), __ATOMIC_RELEASE);
+		VM_ATOMIC_CLEAR_RELEASE(calLock());
 	}
 
 	static inline void writeCalibrationLocked(sCalibration &cal, u_int64_t ticks_per_250ms) {
@@ -90,42 +92,42 @@ public:
 			new_ms_mul = 1ULL;
 			#endif
 		}
-		uint32_t cur_seq = __atomic_load_n(&cal.seq, __ATOMIC_RELAXED);
-		__atomic_store_n(&cal.seq, cur_seq + 1u, __ATOMIC_RELEASE);
-		__atomic_thread_fence(__ATOMIC_RELEASE);
-		__atomic_store_n(&cal.ticks_per_250ms, ticks_per_250ms, __ATOMIC_RELAXED);
-		__atomic_store_n(&cal.max_diff_10s, new_max_diff_10s, __ATOMIC_RELAXED);
-		__atomic_store_n(&cal.ms_mul, new_ms_mul, __ATOMIC_RELAXED);
-		__atomic_store_n(&cal.us_per_tick_bits, new_us_bits, __ATOMIC_RELAXED);
-		__atomic_store_n(&cal.seq, cur_seq + 2u, __ATOMIC_RELEASE);
+		uint32_t cur_seq = VM_ATOMIC_LOAD_RELAXED(cal.seq);
+		VM_ATOMIC_STORE_RELEASE(cal.seq, cur_seq + 1u);
+		VM_ATOMIC_FENCE_RELEASE();
+		VM_ATOMIC_STORE_RELAXED(cal.ticks_per_250ms, ticks_per_250ms);
+		VM_ATOMIC_STORE_RELAXED(cal.max_diff_10s, new_max_diff_10s);
+		VM_ATOMIC_STORE_RELAXED(cal.ms_mul, new_ms_mul);
+		VM_ATOMIC_STORE_RELAXED(cal.us_per_tick_bits, new_us_bits);
+		VM_ATOMIC_STORE_RELEASE(cal.seq, cur_seq + 2u);
 	}
 
 	static inline void setCalibration(u_int64_t ticks_per_250ms) {
 		lockCalibration();
 		sCalibration &cal = calibration();
 		if(!ticks_per_250ms) {
-			__atomic_store_n(&rdtsc_by_250ms, (u_int64_t)0, __ATOMIC_RELEASE);
-			if(__atomic_load_n(&cal.ticks_per_250ms, __ATOMIC_RELAXED) != 0 ||
-			   __atomic_load_n(&cal.ms_mul, __ATOMIC_RELAXED) != 0) {
+			VM_ATOMIC_STORE_RELEASE(rdtsc_by_250ms, (u_int64_t)0);
+			if(VM_ATOMIC_LOAD_RELAXED(cal.ticks_per_250ms) != 0 ||
+			   VM_ATOMIC_LOAD_RELAXED(cal.ms_mul) != 0) {
 				writeCalibrationLocked(cal, 0);
 			}
 			unlockCalibration();
 			return;
 		}
-		if(__atomic_load_n(&cal.ticks_per_250ms, __ATOMIC_RELAXED) != ticks_per_250ms ||
-		   __atomic_load_n(&cal.ms_mul, __ATOMIC_RELAXED) == 0) {
+		if(VM_ATOMIC_LOAD_RELAXED(cal.ticks_per_250ms) != ticks_per_250ms ||
+		   VM_ATOMIC_LOAD_RELAXED(cal.ms_mul) == 0) {
 			writeCalibrationLocked(cal, ticks_per_250ms);
 		}
-		__atomic_store_n(&rdtsc_by_250ms, ticks_per_250ms, __ATOMIC_RELEASE);
+		VM_ATOMIC_STORE_RELEASE(rdtsc_by_250ms, ticks_per_250ms);
 		unlockCalibration();
 	}
 
 	static inline void syncFromGlobal() {
 		lockCalibration();
 		sCalibration &cal = calibration();
-		u_int64_t cur_ext = __atomic_load_n(&rdtsc_by_250ms, __ATOMIC_ACQUIRE);
-		if(cur_ext != __atomic_load_n(&cal.ticks_per_250ms, __ATOMIC_RELAXED) ||
-		   (cur_ext != 0 && __atomic_load_n(&cal.ms_mul, __ATOMIC_RELAXED) == 0)) {
+		u_int64_t cur_ext = VM_ATOMIC_LOAD_ACQUIRE(rdtsc_by_250ms);
+		if(cur_ext != VM_ATOMIC_LOAD_RELAXED(cal.ticks_per_250ms) ||
+		   (cur_ext != 0 && VM_ATOMIC_LOAD_RELAXED(cal.ms_mul) == 0)) {
 			writeCalibrationLocked(cal, cur_ext);
 		}
 		unlockCalibration();
@@ -173,8 +175,8 @@ public:
 					#ifdef CLOUD_ROUTER_CLIENT
 					if(sverb.rdtsc) {
 						std::ostringstream ostr;
-						ostr << __atomic_load_n(&rdtsc_by_250ms, __ATOMIC_RELAXED)
-						     << " (ms_mul=" << __atomic_load_n(&calibration().ms_mul, __ATOMIC_RELAXED) << ")";
+						ostr << VM_ATOMIC_LOAD_RELAXED(rdtsc_by_250ms)
+						     << " (ms_mul=" << VM_ATOMIC_LOAD_RELAXED(calibration().ms_mul) << ")";
 						syslog(LOG_NOTICE, "init_rdtsc_interval set: %s", ostr.str().c_str());
 					}
 					#endif
@@ -187,8 +189,8 @@ public:
 
 	#ifdef HAVE_RDTSC
 	static inline u_int64_t getTimeMSSlow(u_int64_t *last_time, u_int64_t *last_rdtsc) __attribute__((noinline, cold)) {
-		u_int64_t ext_ticks = __atomic_load_n(&rdtsc_by_250ms, __ATOMIC_ACQUIRE);
-		if(ext_ticks != __atomic_load_n(&calibration().ticks_per_250ms, __ATOMIC_ACQUIRE)) {
+		u_int64_t ext_ticks = VM_ATOMIC_LOAD_ACQUIRE(rdtsc_by_250ms);
+		if(ext_ticks != VM_ATOMIC_LOAD_ACQUIRE(calibration().ticks_per_250ms)) {
 			syncFromGlobal();
 		}
 		timespec time;
@@ -206,11 +208,11 @@ public:
 		static __thread u_int64_t last_rdtsc = 0;
 		#ifdef __SIZEOF_INT128__
 		const sCalibration &cal = calibration();
-		uint32_t seq1 = __atomic_load_n(&cal.seq, __ATOMIC_ACQUIRE);
-		u_int64_t ms_mul = __atomic_load_n(&cal.ms_mul, __ATOMIC_RELAXED);
-		u_int64_t max_diff_10s = __atomic_load_n(&cal.max_diff_10s, __ATOMIC_RELAXED);
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		uint32_t seq2 = __atomic_load_n(&cal.seq, __ATOMIC_RELAXED);
+		uint32_t seq1 = VM_ATOMIC_LOAD_ACQUIRE(cal.seq);
+		u_int64_t ms_mul = VM_ATOMIC_LOAD_RELAXED(cal.ms_mul);
+		u_int64_t max_diff_10s = VM_ATOMIC_LOAD_RELAXED(cal.max_diff_10s);
+		VM_ATOMIC_FENCE_ACQUIRE();
+		uint32_t seq2 = VM_ATOMIC_LOAD_RELAXED(cal.seq);
 		if(__builtin_expect(!(seq1 & 1u) && seq1 == seq2 && ms_mul && last_rdtsc, 1)) {
 			u_int64_t act_rdtsc = rdtsc();
 			u_int64_t diff_rdtsc = act_rdtsc - last_rdtsc;
@@ -219,7 +221,7 @@ public:
 			}
 		}
 		#else
-		u_int64_t ticks_250ms = __atomic_load_n(&rdtsc_by_250ms, __ATOMIC_ACQUIRE);
+		u_int64_t ticks_250ms = VM_ATOMIC_LOAD_ACQUIRE(rdtsc_by_250ms);
 		if(ticks_250ms && last_rdtsc) {
 			u_int64_t act_rdtsc = rdtsc();
 			u_int64_t diff_rdtsc = act_rdtsc - last_rdtsc;
@@ -243,17 +245,17 @@ public:
 	static inline double toUs(u_int64_t ticks) {
 		const sCalibration &cal = calibration();
 		for(unsigned retry = 0; retry < 4; ++retry) {
-			uint32_t seq1 = __atomic_load_n(&cal.seq, __ATOMIC_ACQUIRE);
+			uint32_t seq1 = VM_ATOMIC_LOAD_ACQUIRE(cal.seq);
 			if(__builtin_expect(seq1 & 1u, 0)) {
 				#if defined(__x86_64__) || defined(__i386__)
 				__asm__ __volatile__ ("pause" ::: "memory");
 				#endif
 				continue;
 			}
-			u_int64_t ms_mul = __atomic_load_n(&cal.ms_mul, __ATOMIC_RELAXED);
-			u_int64_t us_bits = __atomic_load_n(&cal.us_per_tick_bits, __ATOMIC_RELAXED);
-			__atomic_thread_fence(__ATOMIC_ACQUIRE);
-			uint32_t seq2 = __atomic_load_n(&cal.seq, __ATOMIC_RELAXED);
+			u_int64_t ms_mul = VM_ATOMIC_LOAD_RELAXED(cal.ms_mul);
+			u_int64_t us_bits = VM_ATOMIC_LOAD_RELAXED(cal.us_per_tick_bits);
+			VM_ATOMIC_FENCE_ACQUIRE();
+			uint32_t seq2 = VM_ATOMIC_LOAD_RELAXED(cal.seq);
 			if(__builtin_expect(seq1 == seq2, 1)) {
 				if(__builtin_expect(ms_mul != 0, 1)) {
 					double us_per_tick;
@@ -263,7 +265,7 @@ public:
 				break;
 			}
 		}
-		u_int64_t ticks_250ms = __atomic_load_n(&rdtsc_by_250ms, __ATOMIC_ACQUIRE);
+		u_int64_t ticks_250ms = VM_ATOMIC_LOAD_ACQUIRE(rdtsc_by_250ms);
 		return(ticks_250ms ? (double)ticks * 250000.0 / (double)ticks_250ms : 0.0);
 	}
 

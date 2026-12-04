@@ -16,11 +16,13 @@ extern bool opt_disable_sdp_multiplication_warning;
 // cCallsHashUtil
 // =============================================================================
 
+static size_t initCallsHashPageSize() {
+	long ps = sysconf(_SC_PAGESIZE);
+	return((ps > 0 && (ps & (ps - 1)) == 0) ? (size_t)ps : 4096u);
+}
+
 size_t cCallsHashUtil::getPageSize() {
-	static const size_t page_sz = []() -> size_t {
-		long ps = sysconf(_SC_PAGESIZE);
-		return((ps > 0 && (ps & (ps - 1)) == 0) ? (size_t)ps : 4096u);
-	}();
+	static const size_t page_sz = initCallsHashPageSize();
 	return(page_sz);
 }
 

@@ -1520,23 +1520,23 @@ public:
 	}
 
 	inline unsigned int size() const {
-		return((unsigned int)(__atomic_load_n(&write_pos, __ATOMIC_ACQUIRE) -
-				      __atomic_load_n(&read_pos, __ATOMIC_ACQUIRE)));
+		return((unsigned int)(VM_ATOMIC_LOAD_ACQUIRE(write_pos) -
+				      VM_ATOMIC_LOAD_ACQUIRE(read_pos)));
 	}
 
 	inline bool isEmpty() const {
-		return(__atomic_load_n(&read_pos, __ATOMIC_RELAXED) ==
-		       __atomic_load_n(&write_pos, __ATOMIC_ACQUIRE));
+		return(VM_ATOMIC_LOAD_RELAXED(read_pos) ==
+		       VM_ATOMIC_LOAD_ACQUIRE(write_pos));
 	}
 
 	inline bool isFull() const {
-		return((unsigned int)(__atomic_load_n(&write_pos, __ATOMIC_RELAXED) -
-				      __atomic_load_n(&read_pos, __ATOMIC_ACQUIRE)) >= CAPACITY);
+		return((unsigned int)(VM_ATOMIC_LOAD_RELAXED(write_pos) -
+				      VM_ATOMIC_LOAD_ACQUIRE(read_pos)) >= CAPACITY);
 	}
 
 	inline bool push(pcap_block_store *block) {
 		unsigned int w = write_pos;
-		unsigned int r = __atomic_load_n(&read_pos, __ATOMIC_ACQUIRE);
+		unsigned int r = VM_ATOMIC_LOAD_ACQUIRE(read_pos);
 		if(if_unlikely((unsigned int)(w - r) >= CAPACITY)) {
 			return(false);
 		}
@@ -1547,7 +1547,7 @@ public:
 
 	inline pcap_block_store *pop() {
 		unsigned int r = read_pos;
-		unsigned int w = __atomic_load_n(&write_pos, __ATOMIC_ACQUIRE);
+		unsigned int w = VM_ATOMIC_LOAD_ACQUIRE(write_pos);
 		if(if_unlikely(r == w)) {
 			return(NULL);
 		}
@@ -1615,7 +1615,7 @@ public:
 			memset(this, 0, sizeof(*this));
 		}
 		inline void notifyBlocksThread() {
-			cAdaptiveWake *wake = __atomic_load_n(&blocks_thread_wake, __ATOMIC_ACQUIRE);
+			cAdaptiveWake *wake = VM_ATOMIC_LOAD_ACQUIRE(blocks_thread_wake);
 			if(wake) {
 				wake->notify();
 			}
@@ -1641,7 +1641,7 @@ public:
 			VM_ATOMIC_STORE_RELEASE(copy_block_full[cur_idx], 1);
 			notifyBlocksThread();
 			unsigned int next_idx = (cur_idx + 1u) % COPY_BLOCKS_COUNT;
-			if(if_unlikely(__atomic_load_n(&copy_block_full[next_idx], __ATOMIC_ACQUIRE))) {
+			if(if_unlikely(VM_ATOMIC_LOAD_ACQUIRE(copy_block_full[next_idx]))) {
 				u_int64_t wait_start = 0;
 				if(sverb.dpdk) {
 					wait_start = getTimeMS_rdtsc();
@@ -1649,7 +1649,7 @@ public:
 					     << get_unix_tid() << ", " << file << ":" << line << flush;
 				}
 				unsigned int spins = 0;
-				while(__atomic_load_n(&copy_block_full[next_idx], __ATOMIC_ACQUIRE)) {
+				while(VM_ATOMIC_LOAD_ACQUIRE(copy_block_full[next_idx])) {
 					if((spins++ & 63u) == 0) {
 						notifyBlocksThread();
 					}

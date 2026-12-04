@@ -3435,10 +3435,10 @@ void bt_sighandler(int sig, siginfo_t */*info*/, void *secret)
 			crash_pnt = (void*) uc->uc_mcontext.regs->nip ;
 		#elif defined(__sparc__)
 		struct sigcontext* sc = (struct sigcontext*) secret;
-			#if __WORDSIZE == 64
-				crash_pnt = (void*) scp->sigc_regs.tpc ;
+			#if SIZEOF_POINTER_IS_8
+				crash_pnt = (void*) sc->sigc_regs.tpc ;
 			#else  
-				crash_pnt = (void*) scp->si_regs.pc ;
+				crash_pnt = (void*) sc->si_regs.pc ;
 			#endif
 		#elif defined(__i386__)
 			ucontext_t* uc = (ucontext_t*) secret;
@@ -3456,18 +3456,20 @@ void bt_sighandler(int sig, siginfo_t */*info*/, void *secret)
 		write(fh, " sensor ", 8);
 		write(fh, opt_id_sensor_str, strlen(opt_id_sensor_str));
 		write(fh, " ", 1);
-		#if defined(__arm__)
+		#if defined(__aarch64__)
+			write(fh, "arm64", 5);
+		#elif defined(__arm__)
 			write(fh, "arm", 3);
 		#else
-			if(sizeof(int *) == 8) {
+			#if SIZEOF_POINTER_IS_8
 				#if HAVE_LIBWIRESHARK
 					write(fh, "x86_64_ws", 9);
 				#else
 					write(fh, "x86_64", 6);
 				#endif
-			} else {
+			#else
 				write(fh, "i686", 4);
-			}
+			#endif
 		#endif
 		write(fh, " ", 1);
 		if(ownPidFork) {

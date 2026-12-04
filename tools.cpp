@@ -1399,7 +1399,13 @@ double GetTotalDiskSpace_GB(const char* absoluteFilePath) {
 }
 
 bool lseek(int fd, u_int64_t seekPos) {
-	if(sizeof(int*) == 4) {
+	#if !SIZEOF_POINTER_IS_8
+		if(!seekPos) {
+			if(lseek(fd, 0, SEEK_SET) == -1) {
+				return(false);
+			}
+			return(true);
+		}
 		int counterSeek = 0;
 		while(seekPos) {
 			u_int64_t _seek = min((unsigned long long)seekPos, 2000000000ull);
@@ -1409,11 +1415,11 @@ bool lseek(int fd, u_int64_t seekPos) {
 			seekPos -= _seek;
 			++counterSeek;
 		}
-	} else {
+	#else
 		if(lseek(fd, seekPos, SEEK_SET) == -1) {
 			return(false);
 		}
-	}
+	#endif
 	return(true);
 }
 
@@ -2884,14 +2890,14 @@ RestartUpgrade::RestartUpgrade(bool upgrade, const char *version, const char *bu
 	#elif defined(__arm__)
 		this->_arm = true;
 	#else
-		if(sizeof(int *) == 8) {
+		#if SIZEOF_POINTER_IS_8
 			extern int opt_enable_ss7;
 			if(opt_enable_ss7 == _ss7_mode_ws) {
 				this->_64bit_ws = true;
 			} else {
 				this->_64bit = true;
 			}
-		}
+		#endif
 	#endif
 }
 

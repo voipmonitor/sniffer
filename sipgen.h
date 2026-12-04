@@ -382,10 +382,10 @@ public:
 	static void init_clock();
 	static inline u_int64_t now_us() {
 		#if defined(__x86_64__) && defined(__SIZEOF_INT128__)
-		u_int64_t mul = __atomic_load_n(&clock_us_mul, __ATOMIC_ACQUIRE);
+		u_int64_t mul = VM_ATOMIC_LOAD_ACQUIRE(clock_us_mul);
 		if(__builtin_expect(mul != 0, 1)) {
 			u_int64_t cur = rdtsc();
-			u_int64_t base_c = __atomic_load_n(&clock_base_tsc, __ATOMIC_RELAXED);
+			u_int64_t base_c = VM_ATOMIC_LOAD_RELAXED(clock_base_tsc);
 			u_int64_t delta = cur >= base_c ? (cur - base_c) : 0ULL;
 			return(clock_base_mono_us + (u_int64_t)(((__uint128_t)delta * mul) >> CLOCK_US_SHIFT));
 		}
@@ -398,7 +398,7 @@ public:
 		return((u_int64_t)ts.tv_sec * 1000000ULL + (u_int64_t)ts.tv_nsec / 1000ULL);
 	}
 	static inline u_int64_t realtime_offset_us() {
-		return(__atomic_load_n(&clock_epoch_offset_us, __ATOMIC_ACQUIRE));
+		return(VM_ATOMIC_LOAD_ACQUIRE(clock_epoch_offset_us));
 	}
 	static inline u_int32_t csum_sum(const void *data, unsigned len) {
 		const u_char *p = (const u_char*)data;

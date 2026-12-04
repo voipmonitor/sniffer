@@ -32,8 +32,6 @@ struct sTableColumns {
 		tc = NULL;
 		rows = 0;
 	}
-	sTableColumns(const sTableColumns&) = delete;
-	sTableColumns& operator = (const sTableColumns&) = delete;
 	void init(cDbTablesContent *tc) {
 		this->tc = tc;
 		int countRows = tc->getCountRows(table_enum);
@@ -66,6 +64,9 @@ struct sTableColumns {
 	unsigned rows;
 	cDbTableContent::sColumnValues **col;
 	bool *col_resolved;
+private:
+	sTableColumns(const sTableColumns&);
+	sTableColumns& operator = (const sTableColumns&);
 };
 
 struct sRtpStreamColumns : public sTableColumns {

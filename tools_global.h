@@ -1612,8 +1612,6 @@ public:
 	~cBitSet() {
 		delete [] bits;
 	}
-	cBitSet(const cBitSet&) = delete;
-	cBitSet& operator = (const cBitSet&) = delete;
 	int get() {
 		for(unsigned i = 0; i < words; ++i) {
 			if(bits[i] != UINT64_MAX) {
@@ -1641,6 +1639,8 @@ public:
 		return(true);
 	}
 private:
+	cBitSet(const cBitSet&);
+	cBitSet& operator = (const cBitSet&);
 	unsigned max;
 	unsigned begin;
 	unsigned words;

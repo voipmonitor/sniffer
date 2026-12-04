@@ -49,7 +49,7 @@
 #endif
 
 #if defined __ATOMIC_RELAXED
-#define ATOMIC_LOAD_RELAXED(vint) __atomic_load_n(&(int), __ATOMIC_RELAXED); 
+#define ATOMIC_LOAD_RELAXED(vint) __atomic_load_n(&(vint), __ATOMIC_RELAXED)
 #else
 #define ATOMIC_LOAD_RELAXED(vint) (vint)
 #endif
@@ -58,6 +58,49 @@
 #define SAFE_ATOMIC_LOAD(vint) __atomic_load_n(&(vint), __ATOMIC_SEQ_CST)
 #else
 #define SAFE_ATOMIC_LOAD(vint) __sync_val_compare_and_swap(&(vint), 0, 0)
+#endif
+
+#if defined(__ATOMIC_RELAXED)
+#define VM_ATOMIC_LOAD_RELAXED(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
+#define VM_ATOMIC_LOAD_ACQUIRE(v) __atomic_load_n(&(v), __ATOMIC_ACQUIRE)
+#define VM_ATOMIC_LOAD_SEQ_CST(v) __atomic_load_n(&(v), __ATOMIC_SEQ_CST)
+#define VM_ATOMIC_STORE_RELAXED(v, val) __atomic_store_n(&(v), (val), __ATOMIC_RELAXED)
+#define VM_ATOMIC_STORE_RELEASE(v, val) __atomic_store_n(&(v), (val), __ATOMIC_RELEASE)
+#define VM_ATOMIC_STORE_SEQ_CST(v, val) __atomic_store_n(&(v), (val), __ATOMIC_SEQ_CST)
+#define VM_ATOMIC_EXCHANGE_RELAXED(v, val) __atomic_exchange_n(&(v), (val), __ATOMIC_RELAXED)
+#define VM_ATOMIC_TEST_AND_SET_ACQUIRE(v) __atomic_test_and_set(&(v), __ATOMIC_ACQUIRE)
+#define VM_ATOMIC_CLEAR_RELEASE(v) __atomic_clear(&(v), __ATOMIC_RELEASE)
+#define VM_ATOMIC_FENCE_ACQUIRE() __atomic_thread_fence(__ATOMIC_ACQUIRE)
+#define VM_ATOMIC_FENCE_RELEASE() __atomic_thread_fence(__ATOMIC_RELEASE)
+#else
+#if defined(__x86_64__) || defined(__i386__)
+#define _VM_ATOMIC_ACQ_REL_BARRIER() __asm__ __volatile__("" ::: "memory")
+#else
+#define _VM_ATOMIC_ACQ_REL_BARRIER() __sync_synchronize()
+#endif
+#define VM_ATOMIC_LOAD_RELAXED(v) (*(const volatile __typeof__(v) *)&(v))
+#define VM_ATOMIC_LOAD_ACQUIRE(v) ({ __typeof__(v) _vm_val = (*(const volatile __typeof__(v) *)&(v)); _VM_ATOMIC_ACQ_REL_BARRIER(); _vm_val; })
+#define VM_ATOMIC_LOAD_SEQ_CST(v) ({ __sync_synchronize(); __typeof__(v) _vm_val = (*(const volatile __typeof__(v) *)&(v)); __sync_synchronize(); _vm_val; })
+#define VM_ATOMIC_STORE_RELAXED(v, val) do { (*(volatile __typeof__(v) *)&(v)) = (val); } while(0)
+#define VM_ATOMIC_STORE_RELEASE(v, val) do { _VM_ATOMIC_ACQ_REL_BARRIER(); (*(volatile __typeof__(v) *)&(v)) = (val); } while(0)
+#define VM_ATOMIC_STORE_SEQ_CST(v, val) do { __sync_synchronize(); (*(volatile __typeof__(v) *)&(v)) = (val); __sync_synchronize(); } while(0)
+#ifdef __cplusplus
+template<typename V>
+static inline bool _vm_sync_exchange_relaxed(volatile bool *p, V val) {
+	return(__sync_lock_test_and_set((volatile unsigned char *)p, (unsigned char)(val ? 1 : 0)) != 0);
+}
+template<typename T, typename V>
+static inline T _vm_sync_exchange_relaxed(volatile T *p, V val) {
+	return(__sync_lock_test_and_set(p, (T)val));
+}
+#define VM_ATOMIC_EXCHANGE_RELAXED(v, val) _vm_sync_exchange_relaxed(&(v), (val))
+#else
+#define VM_ATOMIC_EXCHANGE_RELAXED(v, val) __sync_lock_test_and_set(&(v), (val))
+#endif
+#define VM_ATOMIC_TEST_AND_SET_ACQUIRE(v) __sync_lock_test_and_set((volatile unsigned char *)&(v), 1)
+#define VM_ATOMIC_CLEAR_RELEASE(v) __sync_lock_release((volatile unsigned char *)&(v))
+#define VM_ATOMIC_FENCE_ACQUIRE() _VM_ATOMIC_ACQ_REL_BARRIER()
+#define VM_ATOMIC_FENCE_RELEASE() _VM_ATOMIC_ACQ_REL_BARRIER()
 #endif
 
 #ifdef __cplusplus

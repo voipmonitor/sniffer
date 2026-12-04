@@ -61,6 +61,12 @@ void sgParams::parse(const char *params) {
 	if(jsonData.getItem("sdp_multiplication_pct")) sdp_multiplication_pct = (unsigned)max(0, atoi(jsonData.getValue("sdp_multiplication_pct").c_str()));
 }
 
+static unsigned calc_sipgen_rtp_ports(unsigned thread_calls, unsigned sdp_multiplication, unsigned sdp_multiplication_pct) {
+	unsigned mul_calls = (sdp_multiplication > 1u && sdp_multiplication_pct > 0u) ?
+			     (unsigned)((((u_int64_t)thread_calls * sdp_multiplication_pct) / 100ULL) / sdp_multiplication * sdp_multiplication) : 0u;
+	return((thread_calls - mul_calls) + (mul_calls / sdp_multiplication));
+}
+
 void sgParams::check() {
 	if(pcap.empty() && interface.empty()) {
 		cout << "need set pcap or interface" << endl
@@ -90,15 +96,10 @@ void sgParams::check() {
 		     << ") exceeds max 55535 SIP source ports per thread (increase threads) !!!" << endl;
 		exit(1);
 	}
-	auto calc_rtp_ports = [&](unsigned thread_calls) -> unsigned {
-		unsigned mul_calls = (sdp_multiplication > 1u && sdp_multiplication_pct > 0u) ?
-				     (unsigned)((((u_int64_t)thread_calls * sdp_multiplication_pct) / 100ULL) / sdp_multiplication * sdp_multiplication) : 0u;
-		return((thread_calls - mul_calls) + (mul_calls / sdp_multiplication));
-	};
-	unsigned needed_rtp_ports = calc_rtp_ports(max_calls_per_thread);
+	unsigned needed_rtp_ports = calc_sipgen_rtp_ports(max_calls_per_thread, sdp_multiplication, sdp_multiplication_pct);
 	if(calls % threads != 0u) {
 		unsigned min_calls_per_thread = calls / threads;
-		needed_rtp_ports = max(needed_rtp_ports, calc_rtp_ports(min_calls_per_thread));
+		needed_rtp_ports = max(needed_rtp_ports, calc_sipgen_rtp_ports(min_calls_per_thread, sdp_multiplication, sdp_multiplication_pct));
 	}
 	if(needed_rtp_ports > 27767u) {
 		cout << "this is wrong: needed RTP ports per thread (" << needed_rtp_ports
@@ -253,7 +254,7 @@ sgMaster::sgMaster(unsigned count_calls_instances)
 }
 
 sgMaster::~sgMaster() {
-	__atomic_store_n(&terminating, true, __ATOMIC_RELEASE);
+	VM_ATOMIC_STORE_RELEASE(terminating, true);
 	if(destroy_thread_started) {
 		pthread_join(destroy_queue_thread, NULL);
 		destroy_thread_started = false;
@@ -299,17 +300,17 @@ void sgMaster::start() {
 }
 
 bool sgMaster::has_failed() const {
-	return(__atomic_load_n(&failed, __ATOMIC_ACQUIRE));
+	return(VM_ATOMIC_LOAD_ACQUIRE(failed));
 }
 
 void sgMaster::set_failed() {
-	__atomic_store_n(&failed, true, __ATOMIC_RELEASE);
+	VM_ATOMIC_STORE_RELEASE(failed, true);
 }
 
 void sgMaster::process() {
-	__atomic_store_n(&terminating, false, __ATOMIC_RELEASE);
-	__atomic_store_n(&end, false, __ATOMIC_RELEASE);
-	__atomic_store_n(&failed, false, __ATOMIC_RELEASE);
+	VM_ATOMIC_STORE_RELEASE(terminating, false);
+	VM_ATOMIC_STORE_RELEASE(end, false);
+	VM_ATOMIC_STORE_RELEASE(failed, false);
 	for(unsigned i = 0; i < count_calls_instances; i++) {
 		stats[i] = sStat();
 	}
@@ -370,14 +371,14 @@ void sgMaster::process() {
 	}
 	// Reset all worker end flags before spawning any worker so checkEnd() cannot race.
 	for(unsigned i = 0; i < count_calls_instances; i++) {
-		__atomic_store_n(&calls_instances[i]->end, false, __ATOMIC_RELAXED);
+		VM_ATOMIC_STORE_RELAXED(calls_instances[i]->end, false);
 	}
 	for(unsigned i = 0; i < count_calls_instances; i++) {
 		unsigned thread_calls = max_calls + (i < remainder_calls ? 1u : 0u);
 		if(thread_calls > 0) {
 			calls_instances[i]->start(thread_calls, max_time, true);
 		} else {
-			__atomic_store_n(&calls_instances[i]->end, true, __ATOMIC_SEQ_CST);
+			VM_ATOMIC_STORE_SEQ_CST(calls_instances[i]->end, true);
 			evEnd();
 		}
 	}
@@ -394,7 +395,7 @@ void sgMaster::process() {
 					continue;
 				}
 				// Sample worker end BEFORE popping: workers call force_push() before publishing end=true.
-				bool worker_end = __atomic_load_n(&calls_instances[i]->end, __ATOMIC_ACQUIRE);
+				bool worker_end = VM_ATOMIC_LOAD_ACQUIRE(calls_instances[i]->end);
 				sgPackets *packets = calls_instances[i]->packets_queue.pop();
 				if(packets) {
 					int new_item_index = packets_pool->new_item();
@@ -436,7 +437,7 @@ void sgMaster::process() {
 					}
 					ci_in_pool[owner] = false;
 					--in_pool_count;
-					bool worker_end = __atomic_load_n(&calls_instances[owner]->end, __ATOMIC_ACQUIRE);
+					bool worker_end = VM_ATOMIC_LOAD_ACQUIRE(calls_instances[owner]->end);
 					sgPackets *next_packets = calls_instances[owner]->packets_queue.pop();
 					if(next_packets) {
 						int new_item_index = packets_pool->new_item();
@@ -464,14 +465,14 @@ void sgMaster::process() {
 		delete dumper;
 		dumper = NULL;
 	} else {
-		while(!__atomic_load_n(&end, __ATOMIC_ACQUIRE)) {
+		while(!VM_ATOMIC_LOAD_ACQUIRE(end)) {
 			usleep(10000);
 		}
 	}
 	for(unsigned i = 0; i < count_calls_instances; i++) {
 		calls_instances[i]->join();
 	}
-	__atomic_store_n(&terminating, true, __ATOMIC_RELEASE);
+	VM_ATOMIC_STORE_RELEASE(terminating, true);
 	if(destroy_thread_started) {
 		pthread_join(destroy_queue_thread, NULL);
 		destroy_thread_started = false;
@@ -500,10 +501,10 @@ void sgMaster::evEnd() {
 }
 
 void sgMaster::evStat(unsigned index, unsigned calls, u_int64_t packets_per_sec, u_int64_t bytes_per_sec, u_int64_t tx_drops) {
-	__atomic_store_n(&stats[index].calls, calls, __ATOMIC_RELAXED);
-	__atomic_store_n(&stats[index].packets_per_sec, packets_per_sec, __ATOMIC_RELAXED);
-	__atomic_store_n(&stats[index].bytes_per_sec, bytes_per_sec, __ATOMIC_RELAXED);
-	__atomic_store_n(&stats[index].tx_drops, tx_drops, __ATOMIC_RELAXED);
+	VM_ATOMIC_STORE_RELAXED(stats[index].calls, calls);
+	VM_ATOMIC_STORE_RELAXED(stats[index].packets_per_sec, packets_per_sec);
+	VM_ATOMIC_STORE_RELAXED(stats[index].bytes_per_sec, bytes_per_sec);
+	VM_ATOMIC_STORE_RELAXED(stats[index].tx_drops, tx_drops);
 }
 
 void sgMaster::printStat() {
@@ -514,12 +515,12 @@ void sgMaster::printStat() {
 	u_int64_t total_bps = 0;
 	u_int64_t total_drops = 0;
 	for(unsigned i = 0; i < count_calls_instances; i++) {
-		snap_calls[i] = __atomic_load_n(&stats[i].calls, __ATOMIC_RELAXED);
-		snap_pps[i] = __atomic_load_n(&stats[i].packets_per_sec, __ATOMIC_RELAXED);
+		snap_calls[i] = VM_ATOMIC_LOAD_RELAXED(stats[i].calls);
+		snap_pps[i] = VM_ATOMIC_LOAD_RELAXED(stats[i].packets_per_sec);
 		total_calls += snap_calls[i];
 		total_pps += snap_pps[i];
-		total_bps += __atomic_load_n(&stats[i].bytes_per_sec, __ATOMIC_RELAXED);
-		total_drops += __atomic_load_n(&stats[i].tx_drops, __ATOMIC_RELAXED);
+		total_bps += VM_ATOMIC_LOAD_RELAXED(stats[i].bytes_per_sec);
+		total_drops += VM_ATOMIC_LOAD_RELAXED(stats[i].tx_drops);
 	}
 	if(!total_calls && !total_pps) {
 		return;
@@ -547,12 +548,12 @@ void sgMaster::printStat() {
 void sgMaster::checkEnd() {
 	unsigned count_end = 0;
 	for(unsigned i = 0; i < count_calls_instances; i++) {
-		if(__atomic_load_n(&calls_instances[i]->end, __ATOMIC_SEQ_CST)) {
+		if(VM_ATOMIC_LOAD_SEQ_CST(calls_instances[i]->end)) {
 			++count_end;
 		}
 	}
 	if(count_end == count_calls_instances) {
-		__atomic_store_n(&end, true, __ATOMIC_RELEASE);
+		VM_ATOMIC_STORE_RELEASE(end, true);
 	}
 }
 
@@ -563,7 +564,7 @@ void *sgMaster::start_destroy_thread(void *arg) {
 }
 
 void sgMaster::destroy_thread() {
-	while(!__atomic_load_n(&terminating, __ATOMIC_ACQUIRE)) {
+	while(!VM_ATOMIC_LOAD_ACQUIRE(terminating)) {
 		if(!destroy_queue.destroy()) {
 			usleep(100);
 		}
@@ -577,7 +578,7 @@ void *sgMaster::start_stat_thread(void *arg) {
 }
 
 void sgMaster::stat_thread_proc() {
-	while(!__atomic_load_n(&terminating, __ATOMIC_ACQUIRE)) {
+	while(!VM_ATOMIC_LOAD_ACQUIRE(terminating)) {
 		u_int64_t time = sgCalls::now_us();
 		if(!print_stat_last_at) {
 			print_stat_last_at = time;
@@ -617,16 +618,16 @@ void sgCalls::init_clock_once() {
 	}
 	if(invariant_tsc) {
 		init_rdtsc_interval();
-		u_int64_t ticks_250ms = __atomic_load_n(&rdtsc_by_250ms, __ATOMIC_ACQUIRE);
+		u_int64_t ticks_250ms = VM_ATOMIC_LOAD_ACQUIRE(rdtsc_by_250ms);
 		if(ticks_250ms > 1000ULL) {
 			u_int64_t mul = (u_int64_t)((((__uint128_t)250000ULL << CLOCK_US_SHIFT) + (ticks_250ms / 2ULL)) / ticks_250ms);
 			clock_base_mono_us = monotonic_us();
-			__atomic_store_n(&clock_base_tsc, rdtsc(), __ATOMIC_RELAXED);
-			__atomic_store_n(&clock_us_mul, mul, __ATOMIC_RELEASE);
+			VM_ATOMIC_STORE_RELAXED(clock_base_tsc, rdtsc());
+			VM_ATOMIC_STORE_RELEASE(clock_us_mul, mul);
 		}
 	}
 	#endif
-	__atomic_store_n(&clock_epoch_offset_us, off, __ATOMIC_RELEASE);
+	VM_ATOMIC_STORE_RELEASE(clock_epoch_offset_us, off);
 }
 
 sgCalls::sgCalls(sgMaster *master, unsigned master_index,
@@ -710,7 +711,7 @@ void sgCalls::start(unsigned max_calls, unsigned max_time, bool run_in_thread) {
 	this->max_calls = max_calls;
 	this->max_time = max_time;
 	if(!master) {
-		__atomic_store_n(&end, false, __ATOMIC_RELAXED);
+		VM_ATOMIC_STORE_RELAXED(end, false);
 	}
 	if(run_in_thread) {
 		if(vm_pthread_create("sgCalls process", &thread, NULL, sgCalls::start_process, this, __FILE__, __LINE__, false) == 0) {
@@ -721,7 +722,7 @@ void sgCalls::start(unsigned max_calls, unsigned max_time, bool run_in_thread) {
 				master->set_failed();
 			}
 			set_terminating();
-			__atomic_store_n(&end, true, __ATOMIC_SEQ_CST);
+			VM_ATOMIC_STORE_SEQ_CST(end, true);
 			if(master) {
 				master->evEnd();
 			}
@@ -745,7 +746,7 @@ void *sgCalls::start_process(void *arg) {
 }
 
 int sgCalls::open_tx_ring() {
-	#ifdef __linux__
+	#if defined(__linux__) && defined(PACKET_TX_RING) && defined(TP_STATUS_WRONG_FORMAT)
 	// Protocol 0 prevents kernel RX packet handler registration (eliminates N-thread clone storm).
 	tx_fd = socket(AF_PACKET, SOCK_RAW, 0);
 	if(tx_fd < 0) {
@@ -827,7 +828,7 @@ int sgCalls::open_tx_ring() {
 }
 
 void sgCalls::close_tx_ring() {
-	#ifdef __linux__
+	#if defined(__linux__) && defined(PACKET_TX_RING) && defined(TP_STATUS_WRONG_FORMAT)
 	if(tx_fd >= 0 && tx_ring) {
 		// Briefly drain queued TX frames before unmapping.
 		u_int64_t deadline = monotonic_us() + 50000ULL;
@@ -839,7 +840,7 @@ void sgCalls::close_tx_ring() {
 			bool busy = false;
 			for(unsigned i = 0; i < tx_frame_nr; i++) {
 				struct tpacket2_hdr *hdr = (struct tpacket2_hdr*)(tx_ring + (size_t)i * TX_RING_FRAME_SIZE);
-				u_int32_t st = __atomic_load_n(&hdr->tp_status, __ATOMIC_ACQUIRE);
+				u_int32_t st = VM_ATOMIC_LOAD_ACQUIRE(hdr->tp_status);
 				if(st == TP_STATUS_SEND_REQUEST || st == TP_STATUS_SENDING) {
 					busy = true;
 					break;
@@ -871,7 +872,7 @@ void sgCalls::close_tx_ring() {
 }
 
 u_char *sgCalls::acquire_tx_frame(unsigned max_len) {
-	#ifdef __linux__
+	#if defined(__linux__) && defined(PACKET_TX_RING) && defined(TP_STATUS_WRONG_FORMAT)
 	const size_t tx_hdr_len = TPACKET_ALIGN(sizeof(struct tpacket2_hdr));
 	if(max_len > TX_RING_FRAME_SIZE - tx_hdr_len) {
 		++tx_drops;
@@ -879,15 +880,15 @@ u_char *sgCalls::acquire_tx_frame(unsigned max_len) {
 		return(NULL);
 	}
 	struct tpacket2_hdr *hdr = (struct tpacket2_hdr*)(tx_ring + (size_t)tx_ring_idx * TX_RING_FRAME_SIZE);
-	u_int32_t st = __atomic_load_n(&hdr->tp_status, __ATOMIC_ACQUIRE);
+	u_int32_t st = VM_ATOMIC_LOAD_ACQUIRE(hdr->tp_status);
 	if(__builtin_expect(st != TP_STATUS_AVAILABLE, 0)) {
 		if(st == TP_STATUS_WRONG_FORMAT) {
-			__atomic_store_n(&hdr->tp_status, TP_STATUS_AVAILABLE, __ATOMIC_RELEASE);
+			VM_ATOMIC_STORE_RELEASE(hdr->tp_status, TP_STATUS_AVAILABLE);
 			++tx_drops;
 		} else {
 			u_int64_t wait_start = now_us();
 			unsigned spins = 0;
-			while(__atomic_load_n(&hdr->tp_status, __ATOMIC_ACQUIRE) != TP_STATUS_AVAILABLE) {
+			while(VM_ATOMIC_LOAD_ACQUIRE(hdr->tp_status) != TP_STATUS_AVAILABLE) {
 				u_int64_t cur_us = now_us();
 				if(is_terminating() || (stop_time_us && cur_us >= stop_time_us)) {
 					tx_cur_hdr = NULL;
@@ -921,8 +922,8 @@ u_char *sgCalls::acquire_tx_frame(unsigned max_len) {
 					}
 				}
 				++spins;
-				if(__atomic_load_n(&hdr->tp_status, __ATOMIC_ACQUIRE) == TP_STATUS_WRONG_FORMAT) {
-					__atomic_store_n(&hdr->tp_status, TP_STATUS_AVAILABLE, __ATOMIC_RELEASE);
+				if(VM_ATOMIC_LOAD_ACQUIRE(hdr->tp_status) == TP_STATUS_WRONG_FORMAT) {
+					VM_ATOMIC_STORE_RELEASE(hdr->tp_status, TP_STATUS_AVAILABLE);
 					++tx_drops;
 					break;
 				}
@@ -938,14 +939,14 @@ u_char *sgCalls::acquire_tx_frame(unsigned max_len) {
 }
 
 void sgCalls::commit_tx_frame(u_int16_t len) {
-	#ifdef __linux__
+	#if defined(__linux__) && defined(PACKET_TX_RING) && defined(TP_STATUS_WRONG_FORMAT)
 	struct tpacket2_hdr *hdr = (struct tpacket2_hdr*)tx_cur_hdr;
 	if(!hdr) {
 		return;
 	}
 	hdr->tp_len = len;
 	hdr->tp_snaplen = len;
-	__atomic_store_n(&hdr->tp_status, TP_STATUS_SEND_REQUEST, __ATOMIC_RELEASE);
+	VM_ATOMIC_STORE_RELEASE(hdr->tp_status, TP_STATUS_SEND_REQUEST);
 	tx_cur_hdr = NULL;
 	tx_ring_idx = (tx_ring_idx + 1u) & tx_ring_mask;
 	if(++tx_pending >= TX_BATCH_SIZE) {
@@ -957,7 +958,7 @@ void sgCalls::commit_tx_frame(u_int16_t len) {
 }
 
 int sgCalls::flush_tx_ring(bool force) {
-	#ifdef __linux__
+	#if defined(__linux__) && defined(PACKET_TX_RING) && defined(TP_STATUS_WRONG_FORMAT)
 	if(tx_fd < 0 || (!force && !tx_pending)) {
 		return(0);
 	}
@@ -965,7 +966,7 @@ int sgCalls::flush_tx_ring(bool force) {
 	if(r >= 0) {
 		unsigned last_idx = (tx_ring_idx - 1u) & tx_ring_mask;
 		struct tpacket2_hdr *last_hdr = (struct tpacket2_hdr*)(tx_ring + (size_t)last_idx * TX_RING_FRAME_SIZE);
-		if(__atomic_load_n(&last_hdr->tp_status, __ATOMIC_ACQUIRE) != TP_STATUS_SEND_REQUEST) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(last_hdr->tp_status) != TP_STATUS_SEND_REQUEST) {
 			tx_pending = 0;
 		} else if(!tx_pending) {
 			tx_pending = 1;
@@ -1083,7 +1084,7 @@ void sgCalls::process() {
 			cerr << "failed open: " << pcap_filename << " (" << strerror(errno) << ")" << endl;
 			if(master) master->set_failed();
 			set_terminating();
-			__atomic_store_n(&end, true, __ATOMIC_SEQ_CST);
+			VM_ATOMIC_STORE_SEQ_CST(end, true);
 			if(master) master->evEnd();
 			return;
 		}
@@ -1097,7 +1098,7 @@ void sgCalls::process() {
 			dumper = NULL;
 			if(master) master->set_failed();
 			set_terminating();
-			__atomic_store_n(&end, true, __ATOMIC_SEQ_CST);
+			VM_ATOMIC_STORE_SEQ_CST(end, true);
 			if(master) master->evEnd();
 			return;
 		}
@@ -1106,7 +1107,7 @@ void sgCalls::process() {
 		if(ring_rc < 0) {
 			if(master) master->set_failed();
 			set_terminating();
-			__atomic_store_n(&end, true, __ATOMIC_SEQ_CST);
+			VM_ATOMIC_STORE_SEQ_CST(end, true);
 			if(master) master->evEnd();
 			return;
 		}
@@ -1117,7 +1118,7 @@ void sgCalls::process() {
 				cerr << "failed open: " << interface << " (" << errbuf << ")" << endl;
 				if(master) master->set_failed();
 				set_terminating();
-				__atomic_store_n(&end, true, __ATOMIC_SEQ_CST);
+				VM_ATOMIC_STORE_SEQ_CST(end, true);
 				if(master) master->evEnd();
 				return;
 			}
@@ -1324,7 +1325,7 @@ void sgCalls::process() {
 	shared_rtp_group_size = 1u;
 	shared_rtp_slots = 0u;
 	active_calls = 0;
-	__atomic_store_n(&end, true, __ATOMIC_SEQ_CST);
+	VM_ATOMIC_STORE_SEQ_CST(end, true);
 	if(master) {
 		master->evEnd();
 	}

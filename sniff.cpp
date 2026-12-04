@@ -3052,7 +3052,7 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 		
 		if(memmem(sdp_media_text, sdp_media_text_len, "a=rtcp-mux", 10)) {
 			sdp_media_data_item->sdp_flags.rtcp_mux = 1;
-			__atomic_store_n(&call->proc.use_rtcp_mux, true, __ATOMIC_RELAXED);
+			VM_ATOMIC_STORE_RELAXED(call->proc.use_rtcp_mux, true);
 		}
 		
 		if(!sdp_media_data_item->ip.isSet() && memmem(sdp_media_text, sdp_media_text_len, "a=inactive", 10)) {
@@ -8313,7 +8313,7 @@ bool _process_packet_rtp(packet_s_process_0 *packetS) {
 					call_info->calls[call_info->length].iscaller = iscaller;
 					call_info->calls[call_info->length].is_rtcp = is_rtcp;
 					call_info->calls[call_info->length].sdp_flags = sdp_flags;
-					if(__atomic_load_n(&call->proc.use_rtcp_mux, __ATOMIC_RELAXED) && !call_info->calls[call_info->length].sdp_flags.rtcp_mux) {
+					if(VM_ATOMIC_LOAD_RELAXED(call->proc.use_rtcp_mux) && !call_info->calls[call_info->length].sdp_flags.rtcp_mux) {
 						s_sdp_flags sdp_flags_other_side;
 						bool has_other = call_info->find_by_dest ?
 								 calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), &sdp_flags_other_side, false) :
@@ -15067,7 +15067,7 @@ inline bool ProcessRtpPacket::find_hash_add_call(packet_s_process_0 *packetS, Ca
 			packetS->call_info.calls[idx].iscaller = iscaller;
 			packetS->call_info.calls[idx].is_rtcp = is_rtcp;
 			packetS->call_info.calls[idx].sdp_flags = sdp_flags;
-			if(if_unlikely(__atomic_load_n(&call->proc.use_rtcp_mux, __ATOMIC_RELAXED) && !packetS->call_info.calls[idx].sdp_flags.rtcp_mux)) {
+			if(if_unlikely(VM_ATOMIC_LOAD_RELAXED(call->proc.use_rtcp_mux) && !packetS->call_info.calls[idx].sdp_flags.rtcp_mux)) {
 				s_sdp_flags sdp_flags_other_side;
 				bool has_other = packetS->call_info.find_by_dest ?
 						 calltable->get_sdp_flags_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), &sdp_flags_other_side, false) :
@@ -15086,7 +15086,7 @@ inline bool ProcessRtpPacket::find_hash_add_call(packet_s_process_0 *packetS, Ca
 		#if not EXPERIMENTAL_SUPPRESS_CALL_CONFIRMATION_FOR_RTP_PROCESSING
 		}
 		#endif
-	} else if(!call->isAllocFlagOK() && !__atomic_exchange_n(&call->lifecycle.bad_flags_warning[1], true, __ATOMIC_RELAXED)) {
+	} else if(!call->isAllocFlagOK() && !VM_ATOMIC_EXCHANGE_RELAXED(call->lifecycle.bad_flags_warning[1], true)) {
 		syslog(LOG_WARNING, "WARNING: bad flags in call: %s: alloc_flag: %i, stop_processing: %i (find_hash)",
 		       call->id.call_id.c_str(),
 		       call->alloc_flag, call->proc.stopProcessing);

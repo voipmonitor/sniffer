@@ -23,14 +23,6 @@
 
 #include "sync.h"
 
-#if defined(__ATOMIC_RELEASE)
-#define VM_ATOMIC_STORE_RELEASE(v, val) __atomic_store_n(&(v), (val), __ATOMIC_RELEASE)
-#define VM_ATOMIC_STORE_RELAXED(v, val) __atomic_store_n(&(v), (val), __ATOMIC_RELAXED)
-#else
-#define VM_ATOMIC_STORE_RELEASE(v, val) do { __sync_synchronize(); (v) = (val); } while(0)
-#define VM_ATOMIC_STORE_RELAXED(v, val) ((v) = (val))
-#endif
-
 #ifndef VM_CACHELINE_SIZE
 #define VM_CACHELINE_SIZE 64
 #endif

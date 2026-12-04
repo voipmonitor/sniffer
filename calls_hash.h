@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "tools_define.h"
+
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -77,27 +79,26 @@ struct sSdpMultiplicationCallNode : public call_rtp {
 	u_int32_t next_idx;
 };
 // Ensure self_idx/next_idx never overlap call_rtp's tail padding (safe slicing assignment for IPv6)
+#if __cplusplus >= 201103L
 static_assert(sizeof(sSdpMultiplicationCallNode) == sizeof(call_rtp) + 2u * sizeof(u_int32_t),
 	      "sSdpMultiplicationCallNode must not overlap call_rtp tail padding");
-#if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFULL
+#if SIZEOF_POINTER_IS_8
 static_assert(sizeof(sSdpMultiplicationCallNode) == 32u, "sSdpMultiplicationCallNode must be exactly 32 bytes (2 nodes/CL) on 64-bit");
 #else
 static_assert(sizeof(sSdpMultiplicationCallNode) <= 32u, "sSdpMultiplicationCallNode must fit within 32 bytes");
+#endif
 #endif
 
 
 class cSdpMultiplicationCallPool {
 public:
 	// 65536 * 32B = 2.0 MB per chunk -> automatically eligible for MADV_HUGEPAGE (THP)
-	static constexpr u_int32_t CHUNK_SHIFT = 16u;
-	static constexpr u_int32_t CHUNK_SIZE = (1u << CHUNK_SHIFT);
-	static constexpr u_int32_t CHUNK_MASK = CHUNK_SIZE - 1u;
+	static const u_int32_t CHUNK_SHIFT = 16u;
+	static const u_int32_t CHUNK_SIZE = (1u << CHUNK_SHIFT);
+	static const u_int32_t CHUNK_MASK = CHUNK_SIZE - 1u;
 
 	cSdpMultiplicationCallPool();
 	~cSdpMultiplicationCallPool();
-
-	cSdpMultiplicationCallPool(const cSdpMultiplicationCallPool&) = delete;
-	cSdpMultiplicationCallPool& operator=(const cSdpMultiplicationCallPool&) = delete;
 
 	void clear();
 	sSdpMultiplicationCallNode *allocNode();
@@ -124,6 +125,9 @@ public:
 	}
 
 private:
+	cSdpMultiplicationCallPool(const cSdpMultiplicationCallPool&);
+	cSdpMultiplicationCallPool& operator=(const cSdpMultiplicationCallPool&);
+
 	struct sChunkInfo {
 		size_t bytes;
 		bool is_mmap;
@@ -149,33 +153,41 @@ struct sCallsHashSlotIPv4 {
 	CallBranch *c_branch;  // +16 (8B)
 	Call *call;            // +24 (8B)
 };
-#if UINTPTR_MAX == 0xFFFFFFFFFFFFFFFFULL
+#if __cplusplus >= 201103L
+#if SIZEOF_POINTER_IS_8
 static_assert(sizeof(sCallsHashSlotIPv4) == 32u, "sCallsHashSlotIPv4 must be exactly 32 bytes (2 slots/CL) on 64-bit");
 #else
 static_assert(sizeof(sCallsHashSlotIPv4) <= 32u, "sCallsHashSlotIPv4 must fit within 32 bytes");
 #endif
+#endif
 
 #if VM_IPV6
-struct alignas(64) sCallsHashSlotIPv6 {
+struct sCallsHashSlotIPv6 {
 	in6_addr ipv6;         // +0  (16B)
 	u_int16_t port;        // +16 (2B)
 	u_int16_t _pad0;       // +18 (2B)
 	u_int32_t sdp_mul_idx; // +20 (4B) 0 = none, 1-based into cSdpMultiplicationCallPool
 	u_int64_t _pad1;       // +24 (8B)
 	call_rtp first_call;   // +32 (24B on 64-bit, 16B on 32-bit; tail padded to 64B)
-};
+} __attribute__((aligned(64)));
+#if __cplusplus >= 201103L
 static_assert(sizeof(sCallsHashSlotIPv6) == 64u, "sCallsHashSlotIPv6 must be exactly 64 bytes (1 slot/CL)");
+#endif
 #endif
 
 
 class cCallsHash {
 public:
-	static constexpr u_int8_t CTRL_EMPTY = 0x80u;
-	static constexpr u_int8_t CTRL_DELETED = 0xFEu;
-	static constexpr u_int32_t GROUP_WIDTH = 16u;
-	static constexpr u_int32_t INITIAL_IPV4_CAP = 262144u;
-	static constexpr u_int32_t INITIAL_IPV6_CAP = 16384u;
-	static constexpr u_int32_t MAX_CAP = (sizeof(size_t) >= 8u) ? (1u << 26) : (1u << 22);
+	static const u_int8_t CTRL_EMPTY = 0x80u;
+	static const u_int8_t CTRL_DELETED = 0xFEu;
+	static const u_int32_t GROUP_WIDTH = 16u;
+	static const u_int32_t INITIAL_IPV4_CAP = 262144u;
+	static const u_int32_t INITIAL_IPV6_CAP = 16384u;
+	#if SIZEOF_POINTER_IS_8
+	static const u_int32_t MAX_CAP = (1u << 26);
+	#else
+	static const u_int32_t MAX_CAP = (1u << 22);
+	#endif
 
 	struct sLookupResult {
 		sCallsHashSlotIPv4 *slot_ipv4;
@@ -190,9 +202,6 @@ public:
 
 	cCallsHash();
 	~cCallsHash();
-
-	cCallsHash(const cCallsHash&) = delete;
-	cCallsHash& operator=(const cCallsHash&) = delete;
 
 	void destroy();
 
@@ -461,6 +470,9 @@ public:
 	std::string getHashStats() const;
 
 private:
+	cCallsHash(const cCallsHash&);
+	cCallsHash& operator=(const cCallsHash&);
+
 	static inline u_int32_t matchHashTag(const u_int8_t *ctrl_group, u_int8_t hash_tag) {
 		#if defined(__SSE2__) && !defined(CALLS_HASH_NO_SIMD)
 		__m128i v = _mm_load_si128((const __m128i*)ctrl_group);

@@ -5516,7 +5516,7 @@ void PcapQueue_readFromInterfaceThread::pcap_dispatch_data::initDpdkRings() {
 	if(!full_blocks_ring) {
 		full_blocks_ring = new FILE_LINE(0) cDpdkBlockRing();
 	}
-	if(!__atomic_load_n(&blocks_thread_wake, __ATOMIC_ACQUIRE)) {
+	if(!VM_ATOMIC_LOAD_ACQUIRE(blocks_thread_wake)) {
 		cAdaptiveWake *wake = new FILE_LINE(0) cAdaptiveWake();
 		VM_ATOMIC_STORE_RELEASE(blocks_thread_wake, wake);
 	}
@@ -5557,7 +5557,7 @@ void PcapQueue_readFromInterfaceThread::pcap_dispatch_data::destroyDpdkRings() {
 		delete full_blocks_ring;
 		full_blocks_ring = NULL;
 	}
-	cAdaptiveWake *wake = __atomic_load_n(&blocks_thread_wake, __ATOMIC_ACQUIRE);
+	cAdaptiveWake *wake = VM_ATOMIC_LOAD_ACQUIRE(blocks_thread_wake);
 	if(wake) {
 		VM_ATOMIC_STORE_RELEASE(blocks_thread_wake, (cAdaptiveWake*)NULL);
 		delete wake;
@@ -5872,8 +5872,8 @@ void PcapQueue_readFromInterfaceThread::dpdk_packets_complete_range(
 		}
 	}
 	if(if_unlikely(!bypass_ok && dd && dd->block &&
-		       __atomic_load_n(&dd->block->pcap_process_bypass, __ATOMIC_RELAXED))) {
-		__atomic_store_n(&dd->block->pcap_process_bypass, false, __ATOMIC_RELAXED);
+		       VM_ATOMIC_LOAD_RELAXED(dd->block->pcap_process_bypass))) {
+		VM_ATOMIC_STORE_RELAXED(dd->block->pcap_process_bypass, false);
 	}
 }
 
@@ -6251,7 +6251,7 @@ bool PcapQueue_readFromInterfaceThread::dpdk_terminate_rte_threads() {
 		}
 		if(opt_dpdk_copy_packetbuffer) {
 			for(unsigned int i = 0; i < pcap_dispatch_data::COPY_BLOCKS_COUNT; i++) {
-				if(dispatch_data.copy_block[i] && __atomic_load_n(&dispatch_data.copy_block_full[i], __ATOMIC_ACQUIRE)) {
+				if(dispatch_data.copy_block[i] && VM_ATOMIC_LOAD_ACQUIRE(dispatch_data.copy_block_full[i])) {
 					dispatch_data.copy_block[i]->clear(false);
 					VM_ATOMIC_STORE_RELEASE(dispatch_data.copy_block_full[i], 0);
 				}
@@ -6328,7 +6328,7 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 				if(opt_dpdk_copy_packetbuffer) {
 					while(!(is_terminating() || this->threadDoTerminate)) {
 						unsigned int read_idx = dispatch_data.copy_block_read_index;
-						if(__atomic_load_n(&dispatch_data.copy_block_full[read_idx], __ATOMIC_ACQUIRE)) {
+						if(VM_ATOMIC_LOAD_ACQUIRE(dispatch_data.copy_block_full[read_idx])) {
 							if(sverb.sniffer_threads_ext > 1 && thread_data) {
 								thread_data->inc_packets_in(dispatch_data.copy_block[read_idx]->size_packets,
 											    dispatch_data.copy_block[read_idx]->count);
@@ -6391,7 +6391,7 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 							#endif
 						} else if(dispatch_data.blocks_thread_wake) {
 							uint32_t tok = dispatch_data.blocks_thread_wake->prepare_sleep();
-							if(!__atomic_load_n(&dispatch_data.copy_block_full[read_idx], __ATOMIC_ACQUIRE) &&
+							if(!VM_ATOMIC_LOAD_ACQUIRE(dispatch_data.copy_block_full[read_idx]) &&
 							   !(is_terminating() || this->threadDoTerminate)) {
 								dispatch_data.blocks_thread_wake->sleep_if_marked(tok, 10000U);
 							} else {
