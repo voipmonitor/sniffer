@@ -853,8 +853,12 @@ void dump_rtcp_xr(char *data, unsigned int datalen, int all_block_size, CallBran
 		rtcp_xr_gen_t *block = (rtcp_xr_gen_t*)pkt;
 		unsigned block_size = sizeof(rtcp_xr_gen_t) + ntohs(block->length) * 4;
 		all_block_size -= block_size;
+		if(all_block_size < 0) {
+			break;
+		}
 
-		if((rtcp_xr_report_type_t_)block->bt != RTCP_XR_VOIP_METRICS) {
+		if((rtcp_xr_report_type_t_)block->bt != RTCP_XR_VOIP_METRICS ||
+		   block_size < sizeof(rtcp_xr_gen_t) + sizeof(rtcp_xr_voip_metrics_report_block_t)) {
 			pkt += block_size;
 			continue;
 		}

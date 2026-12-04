@@ -8578,7 +8578,7 @@ inline void process_packet__parse_rtcpxr(CallBranch *c_branch, packet_s_process 
 	char *remoteAddrPtr = gettag_sip(packetS, "\nRemoteAddr:", &remoteAddrLen);
 	if(remoteAddrPtr && remoteAddrLen) {
 		char endChar = remoteAddrPtr[remoteAddrLen];
-		remoteAddrPtr[localAddrLen] = 0;
+		remoteAddrPtr[remoteAddrLen] = 0;
 		char *ipPtr = strcasestr(remoteAddrPtr, "IP=");
 		if(ipPtr) {
 			ipPtr += 3;
