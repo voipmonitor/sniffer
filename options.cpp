@@ -291,7 +291,7 @@ string cSipMsgRequestResponse::getPcapFileName() {
 				 request->type == smt_subscribe ? "SUB" :
 				 request->type == smt_notify ? "NTF" : "") + "_" +
 			  request->callid + '_' + intToString(request->cseq_number) + '_' + intToString(time_us);
-	prepare_string_to_filename((char*)filename.c_str());
+	prepare_string_to_filename(&filename);
 	return(filename);
 }
 

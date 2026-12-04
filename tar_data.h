@@ -10,6 +10,9 @@ extern std::string intToString(int i);
 
 struct data_tar_time {
 	int year, mon, day, hour, minute;
+	inline data_tar_time() {
+		clear();
+	}
 	inline void clear() {
 		year = mon = day = hour = minute = 0;
 	}
@@ -40,6 +43,9 @@ struct data_tar : public data_tar_time {
 	std::string sensorName;
 	int typeSpoolFile;
 	std::string filename;
+	inline data_tar() {
+		typeSpoolFile = 0;
+	}
 	void set(int typeSpoolFile, class Call_abstract *call, const char *fileName);
 	inline std::string getTypeTimeString() {
 		return("T" + intToString(typeSpoolFile) +  ":" + getTimeString());

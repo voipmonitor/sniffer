@@ -108,7 +108,7 @@ void data_tar::set(int typeSpoolFile, Call_abstract *call, const char *fileName)
 	this->minute = t.tm_min;
 	this->typeSpoolFile = typeSpoolFile;
 	const char *file = strrchr(fileName, '/');
-	this->filename = file + 1;
+	this->filename = file ? (file + 1) : fileName;
 }
 
 
@@ -130,9 +130,9 @@ Tar::th_finish()
 //	strncpy(tar.th_buf.magic, "ustar  ", 8);
 
 	for (i = 0; i < T_BLOCKSIZE; i++)
-		sum += ((char *)(&(tar.th_buf)))[i];
+		sum += ((unsigned char *)(&(tar.th_buf)))[i];
 	for (i = 0; i < 8; i++)
-		sum += (' ' - tar.th_buf.chksum[i]);
+		sum += (' ' - (unsigned char)tar.th_buf.chksum[i]);
 	int_to_oct(sum, tar.th_buf.chksum, 8);
 }
 
@@ -271,9 +271,9 @@ Tar::oct_to_int(char *oct)
 
 /* integer to string-octal conversion, no NULL */
 void   
-Tar::int_to_oct_nonull(int num, char *oct, size_t octlen)
+Tar::int_to_oct_nonull(u_int64_t num, char *oct, size_t octlen)
 {      
-	snprintf(oct, (unsigned long)octlen, "%*lo", (int)octlen - 1, (unsigned long)num);
+	snprintf(oct, octlen, "%*llo", (int)octlen - 1, (unsigned long long)num);
 	oct[octlen - 1] = ' ';
 }
 
@@ -281,6 +281,7 @@ int
 Tar::tar_init(int oflags, int options)
 {
 	memset(&tar, 0, sizeof(TAR));
+	tar.fd = -1;
 	
 	tar.options = options;
 //	tar.type = (type ? type : &default_type);
@@ -317,9 +318,12 @@ Tar::tar_open(string pathname, int oflags, int options)
 				++i;
 				continue;
 			} else {
-				rename(pathname.c_str(), newpathname.str().c_str());
-				if(sverb.tar) {
-					syslog(LOG_NOTICE, "tar: renaming %s -> %s", pathname.c_str(), newpathname.str().c_str());
+				if(rename(pathname.c_str(), newpathname.str().c_str()) == 0) {
+					if(sverb.tar) {
+						syslog(LOG_NOTICE, "tar: renaming %s -> %s", pathname.c_str(), newpathname.str().c_str());
+					}
+				} else {
+					syslog(LOG_ERR, "tar: failed renaming %s -> %s (errno %d)", pathname.c_str(), newpathname.str().c_str(), errno);
 				}
 				break;
 			}
@@ -383,7 +387,12 @@ Tar::chunkbuffer_iterate_ev(char *data, u_int32_t len, u_int32_t pos) {
 }
 
 void
-Tar::tar_read(const char *filename, u_int32_t recordId, const char *tableType, const char *tarPosString) {
+Tar::tar_read(const char *filename, u_int64_t recordId, const char *tableType, const char *tarPosString) {
+	if(tar.fd < 0) {
+		this->readData.null();
+		this->readData.error = true;
+		return;
+	}
 	bool enableDetectTarPos = true;
 	if(!reg_match(this->pathname.c_str(), "tar\\.gz", __FILE__, __LINE__) &&
 	   !reg_match(this->pathname.c_str(), "tar\\.xz", __FILE__, __LINE__) &&
@@ -412,8 +421,7 @@ Tar::tar_read(const char *filename, u_int32_t recordId, const char *tableType, c
 									 CompressStream::zstd :
 									 CompressStream::compress_na,
 									this->readData.bufferBaseSize, 0);
-	size_t read_position = 0;
-	size_t read_size;
+	u_int64_t read_position = 0;
 	char *read_buffer = new FILE_LINE(34002) char[T_BLOCKSIZE];
 	bool decompressFailed = false;
 	list<u_int64_t> tarPos;
@@ -425,20 +433,32 @@ Tar::tar_read(const char *filename, u_int32_t recordId, const char *tableType, c
 	} else {
 		if(recordId && tableType && !strcmp(tableType, "cdr") &&
 		   enableDetectTarPos) {
+			extern sExistsColumns existsColumns;
 			SqlDb *sqlDb = createSqlObject();
 			sqlDb->setMaxQueryPass(2);
 			SqlDb_row row;
 			char queryBuff[1000];
-			snprintf(queryBuff, sizeof(queryBuff), "SELECT calldate FROM cdr where id = %u", recordId);
-			sqlDb->query(queryBuff);
-			if((row = sqlDb->fetchRow())) {
+			int tarType = strstr(this->pathname.c_str(), "/SIP/") ? 1 :
+				      strstr(this->pathname.c_str(), "/RTP/") ? 2 :
+				      strstr(this->pathname.c_str(), "/GRAPH/") ? 3 :
+				      strstr(this->pathname.c_str(), "/AUDIOGRAPH/") ? 4 : 0;
+			bool doQueryPos = false;
+			if(existsColumns.cdr_tar_part_calldate) {
+				snprintf(queryBuff, sizeof(queryBuff), "SELECT calldate FROM cdr where id = %llu", (unsigned long long)recordId);
+				sqlDb->query(queryBuff);
+				if((row = sqlDb->fetchRow())) {
+					snprintf(queryBuff, sizeof(queryBuff),
+						"SELECT pos FROM cdr_tar_part where cdr_id = %llu and calldate = '%s' and type = %i",
+						(unsigned long long)recordId, row["calldate"].c_str(), tarType);
+					doQueryPos = true;
+				}
+			} else {
 				snprintf(queryBuff, sizeof(queryBuff),
-					"SELECT pos FROM cdr_tar_part where cdr_id = %u and calldate = '%s' and type = %i", 
-					recordId, row["calldate"].c_str(),
-					strstr(this->pathname.c_str(), "/SIP/") ? 1 :
-					strstr(this->pathname.c_str(), "/RTP/") ? 2 :
-					strstr(this->pathname.c_str(), "/GRAPH/") ? 3 :
-					strstr(this->pathname.c_str(), "/AUDIOGRAPH/") ? 4 : 0);
+					"SELECT pos FROM cdr_tar_part where cdr_id = %llu and type = %i",
+					(unsigned long long)recordId, tarType);
+				doQueryPos = true;
+			}
+			if(doQueryPos) {
 				sqlDb->query(queryBuff);
 				while((row = sqlDb->fetchRow())) {
 					cout << "fetch tar position: " << atoll(row["pos"].c_str()) << endl;
@@ -459,12 +479,27 @@ Tar::tar_read(const char *filename, u_int32_t recordId, const char *tableType, c
 			read_position = *it;
 			this->readData.oneFile = true;
 			this->readData.end = false;
+			this->readData.position = 0;
+			this->readData.fileSize = 0;
 			this->readData.bufferLength = 0;
-			while(!this->readData.end && !this->readData.error && (read_size = read(tar.fd, read_buffer, T_BLOCKSIZE)) > 0) {
+			this->readData.nullFileHeader();
+			while(!this->readData.end && !this->readData.error) {
+				ssize_t read_ret;
+				do {
+					read_ret = read(tar.fd, read_buffer, T_BLOCKSIZE);
+				} while(read_ret < 0 && errno == EINTR);
+				if(read_ret < 0) {
+					this->readData.error = true;
+					break;
+				}
+				if(read_ret == 0) {
+					break;
+				}
+				size_t read_size = (size_t)read_ret;
 				read_position += read_size;
 				u_int32_t use_len = 0;
 				unsigned int counter_pass = 0;
-				while(use_len < read_size) {
+				while(use_len < read_size && !this->readData.end && !this->readData.error) {
 					if(counter_pass) {
 						decompressStream->termDecompress();
 					}
@@ -486,28 +521,42 @@ Tar::tar_read(const char *filename, u_int32_t recordId, const char *tableType, c
 			if(decompressFailed || this->readData.error) {
 				break;
 			}
+			if(this->readData.check_exists && this->readData.existsFound) {
+				break;
+			}
 		}
 	} else {
 		bool tryNextDecompressBlock = false;
-		while(!this->readData.end && !this->readData.error && (read_size = read(tar.fd, read_buffer, T_BLOCKSIZE)) > 0) {
+		while(!this->readData.end && !this->readData.error) {
+			ssize_t read_ret;
+			do {
+				read_ret = read(tar.fd, read_buffer, T_BLOCKSIZE);
+			} while(read_ret < 0 && errno == EINTR);
+			if(read_ret < 0) {
+				this->readData.error = true;
+				break;
+			}
+			if(read_ret == 0) {
+				break;
+			}
+			size_t read_size = (size_t)read_ret;
 			bool findNextDecompressBlock = false;
 			size_t read_size_for_decompress = read_size;
+			size_t stripped = 0;
 			if(decompressStream->getTypeCompress() == CompressStream::gzip) {
 				while(read_size_for_decompress > GZIP_HEADER_LENGTH + GZIP_HEADER_CHECK_LENGTH &&
 				      GZIP_HEADER_CHECK(read_buffer, 0) &&
 				      GZIP_HEADER_CHECK(read_buffer, GZIP_HEADER_LENGTH)) {
-					char *new_read_buffer = new FILE_LINE(34003) char[T_BLOCKSIZE];
-					memcpy(new_read_buffer, read_buffer + GZIP_HEADER_LENGTH, read_size - GZIP_HEADER_LENGTH);
-					delete [] read_buffer;
-					read_buffer = new_read_buffer;
+					memmove(read_buffer, read_buffer + GZIP_HEADER_LENGTH, read_size_for_decompress - GZIP_HEADER_LENGTH);
 					read_size_for_decompress -= GZIP_HEADER_LENGTH;
+					stripped += GZIP_HEADER_LENGTH;
 				}
-				if(read_size > GZIP_HEADER_CHECK_LENGTH) {
-					for(size_t pos = 1; pos < read_size - GZIP_HEADER_CHECK_LENGTH; pos ++) {
+				if(read_size_for_decompress > GZIP_HEADER_CHECK_LENGTH) {
+					for(size_t pos = 1; pos + GZIP_HEADER_CHECK_LENGTH <= read_size_for_decompress; pos++) {
 						if(GZIP_HEADER_CHECK(read_buffer, pos)) {
-							read_size = pos;
 							read_size_for_decompress = pos;
-							lseek(tar.fd, read_position + read_size, SEEK_SET);
+							read_size = stripped + pos;
+							lseek(tar.fd, read_position + read_size);
 							findNextDecompressBlock = true;
 							break;
 						}
@@ -517,7 +566,7 @@ Tar::tar_read(const char *filename, u_int32_t recordId, const char *tableType, c
 			read_position += read_size;
 			u_int32_t use_len = 0;
 			unsigned int counter_pass = 0;
-			while(use_len < read_size_for_decompress) {
+			while(use_len < read_size_for_decompress && !this->readData.end && !this->readData.error) {
 				if(counter_pass) {
 					decompressStream->termDecompress();
 					if(decompressFailed && tryNextDecompressBlock) {
@@ -535,7 +584,7 @@ Tar::tar_read(const char *filename, u_int32_t recordId, const char *tableType, c
 					use_len += _use_len;
 				} else {
 					decompressFailed = true;
-					if(counter_pass || !tryNextDecompressBlock) {
+					if(counter_pass || !tryNextDecompressBlock || this->readData.error) {
 						break;
 					}
 				}
@@ -546,22 +595,41 @@ Tar::tar_read(const char *filename, u_int32_t recordId, const char *tableType, c
 			}
 			tryNextDecompressBlock = findNextDecompressBlock;
 		}
-		if(decompressStream->getTypeCompress() == CompressStream::zstd &&
+		if(!decompressFailed && !this->readData.error &&
+		   decompressStream->getTypeCompress() == CompressStream::zstd &&
 		   this->readData.fileSize < this->readData.fileHeader.get_size()) {
 			decompressStream->decompress((char*)"\x01\x00\x00", 3, 0, false, this);
 		}
-		if(!this->readData.end &&
-		   ((this->readData.filename.length() > TAR_FILENAME_LENGTH - 1 ?
-		      !strncmp(this->readData.fileHeader.name, this->readData.filename.c_str(), TAR_FILENAME_LENGTH - 1) :
-		      this->readData.fileHeader.name == this->readData.filename) ||
-		    (!this->readData.hash_filename.empty() && this->readData.fileHeader.name == this->readData.hash_filename))){
-			this->tar_read_file_ev(this->readData.fileHeader, NULL, 0, 0);
+		if(!decompressFailed && !this->readData.error && !this->readData.end) {
+			char headerName[TAR_FILENAME_LENGTH + 1];
+			size_t headerNameLen = strnlen(this->readData.fileHeader.name, TAR_FILENAME_LENGTH);
+			memcpy(headerName, this->readData.fileHeader.name, headerNameLen);
+			headerName[headerNameLen] = '\0';
+			if(((this->readData.filename.length() > TAR_FILENAME_LENGTH - 1 ?
+			      !strncmp(headerName, this->readData.filename.c_str(), TAR_FILENAME_LENGTH - 1) :
+			      headerName == this->readData.filename) ||
+			    (!this->readData.hash_filename.empty() && headerName == this->readData.hash_filename))) {
+				this->tar_read_file_ev(this->readData.fileHeader, NULL, 0, 0);
+			}
 		}
+	}
+	if(decompressFailed) {
+		this->readData.error = true;
+		this->readData.end = false;
 	}
 	delete [] read_buffer;
 	delete decompressStream;
 	if(this->readData.compressStreamToGzip) {
-		this->readData.compressStreamToGzip->compress(NULL, 0, true, &this->readData);
+		if(!this->readData.error) {
+			this->readData.compressStreamToGzip->compress(NULL, 0, true, &this->readData);
+		}
+		if(this->readData.compressStreamToGzip->isError()) {
+			this->readData.error = true;
+			this->readData.end = false;
+		}
+	}
+	if(this->readData.error) {
+		this->readData.end = false;
 	}
 	this->readData.term();
 }
@@ -583,48 +651,56 @@ Tar::tar_read_check_exists() {
 
 bool 
 Tar::decompress_ev(char *data, u_int32_t len) {
-	if(len != T_BLOCKSIZE ||
-	   this->readData.bufferLength) {
+	if(len == T_BLOCKSIZE && !this->readData.bufferLength) {
+		this->tar_read_block_ev(data);
+		this->readData.position += T_BLOCKSIZE;
+		return(!this->readData.error);
+	}
+	u_int32_t offset = 0;
+	while(offset < len && !this->readData.error) {
+		size_t avail = (this->readData.bufferBaseSize + T_BLOCKSIZE) - this->readData.bufferLength;
+		size_t copyLen = min((size_t)(len - offset), avail);
 		memcpy_heapsafe(this->readData.buffer + this->readData.bufferLength, this->readData.buffer,
-				data, data,
-				len,
+				data + offset, data,
+				copyLen,
 				__FILE__, __LINE__);
-		this->readData.bufferLength += len;
+		this->readData.bufferLength += copyLen;
+		offset += copyLen;
 		if(this->readData.bufferLength >= T_BLOCKSIZE) {
-			for(unsigned int i = 0; i < this->readData.bufferLength / T_BLOCKSIZE; i++) {
+			size_t fullBlocks = this->readData.bufferLength / T_BLOCKSIZE;
+			for(size_t i = 0; i < fullBlocks; i++) {
 				this->tar_read_block_ev(this->readData.buffer + i * T_BLOCKSIZE);
-				this->readData.position += len;
+				this->readData.position += T_BLOCKSIZE;
 			}
-			if(this->readData.bufferLength % T_BLOCKSIZE) {
-				memcpy_heapsafe(this->readData.buffer, this->readData.buffer,
-						this->readData.buffer + (this->readData.bufferLength - this->readData.bufferLength % T_BLOCKSIZE), this->readData.buffer,
-						this->readData.bufferLength % T_BLOCKSIZE,
-						__FILE__, __LINE__);
-				this->readData.bufferLength = this->readData.bufferLength % T_BLOCKSIZE;
+			size_t remainder = this->readData.bufferLength % T_BLOCKSIZE;
+			if(remainder) {
+				memmove(this->readData.buffer,
+					this->readData.buffer + fullBlocks * T_BLOCKSIZE,
+					remainder);
+				this->readData.bufferLength = remainder;
 			} else {
 				this->readData.bufferLength = 0;
 			}
 		}
-	} else {
-		this->tar_read_block_ev(data);
-		this->readData.position += T_BLOCKSIZE;
 	}
-	return(true);
+	return(!this->readData.error);
 }
 
 void 
 Tar::tar_read_block_ev(char *data) {
-	if(this->readData.end) {
+	if(this->readData.end || this->readData.error) {
 		return;
 	}
+	u_int64_t headerSize = this->readData.fileHeader.get_size();
 	if(this->readData.position &&
-	   this->readData.fileSize < this->readData.fileHeader.get_size()) {
-		size_t len = this->readData.fileSize + T_BLOCKSIZE > this->readData.fileHeader.get_size() ? 
-			      this->readData.fileHeader.get_size() % T_BLOCKSIZE :
+	   this->readData.fileSize < headerSize) {
+		size_t len = this->readData.fileSize + T_BLOCKSIZE > headerSize ?
+			      (size_t)(headerSize - this->readData.fileSize) :
 			      T_BLOCKSIZE;
 		this->tar_read_file_ev(this->readData.fileHeader, data, this->readData.fileSize, len);
 		this->readData.fileSize += len;
-		if(this->readData.oneFile && this->readData.fileSize >= this->readData.fileHeader.get_size()) {
+		if(this->readData.oneFile && !this->readData.error && this->readData.fileSize >= headerSize) {
+			this->tar_read_file_ev(this->readData.fileHeader, NULL, this->readData.fileSize, 0);
 			this->readData.end = true;
 		}
 	} else {
@@ -640,38 +716,66 @@ Tar::tar_read_block_ev(char *data) {
 		     << this->readData.fileHeader.get_size() << endl;
 		*/
 		this->readData.fileSize = 0;
+		if(this->readData.oneFile && this->readData.fileHeader.get_size() == 0) {
+			this->tar_read_file_ev(this->readData.fileHeader, NULL, 0, 0);
+			this->readData.end = true;
+		}
 	}
 }
 
 void 
-Tar::tar_read_file_ev(tar_header fileHeader, char *data, u_int32_t /*pos*/, u_int32_t len) {
-	unsigned cmpLengthNameInTar = strlen(fileHeader.name);
-	const char *part_separator = NULL;
-	const char *p = strrchr(fileHeader.name, '#');
-	if(p) part_separator = p;
-	p = strrchr(fileHeader.name, '_');
-	if(p && (!part_separator || p > part_separator)) part_separator = p;
-	unsigned l_part = cmpLengthNameInTar - (part_separator - fileHeader.name) - 1;
-	if(part_separator && l_part > 0 && l_part <= (*part_separator == '#' ? 10 : 6) && isdigit(*(part_separator + 1))) {
-		p  = part_separator + 1;
-		bool ok_only_digit = true;
-		while(*p) {
-			if(!isdigit(*p)) {
-				ok_only_digit = false;
-				break;
+Tar::tar_read_file_ev(tar_header fileHeader, char *data, u_int64_t /*pos*/, u_int32_t len) {
+	char headerName[TAR_FILENAME_LENGTH + 1];
+	size_t headerNameLen = strnlen(fileHeader.name, TAR_FILENAME_LENGTH);
+	memcpy(headerName, fileHeader.name, headerNameLen);
+	headerName[headerNameLen] = '\0';
+	bool exactMatch = (headerNameLen > 0 && headerName == this->readData.filename) ||
+			  (!this->readData.hash_filename.empty() && headerName == this->readData.hash_filename);
+	size_t cmpLengthNameInTar = headerNameLen;
+	size_t strippedSuffixLen = 0;
+	if(!exactMatch) {
+		const char *part_separator = NULL;
+		const char *p = strrchr(headerName, '#');
+		if(p) part_separator = p;
+		p = strrchr(headerName, '_');
+		if(p && (!part_separator || p > part_separator)) part_separator = p;
+		if(part_separator) {
+			size_t l_part = headerNameLen - (size_t)(part_separator - headerName) - 1;
+			if(l_part > 0 && l_part <= (*part_separator == '#' ? 10u : 6u) && isdigit((unsigned char)*(part_separator + 1))) {
+				p = part_separator + 1;
+				bool ok_only_digit = true;
+				while(*p) {
+					if(!isdigit((unsigned char)*p)) {
+						ok_only_digit = false;
+						break;
+					}
+					++p;
+				}
+				if(ok_only_digit) {
+					strippedSuffixLen = l_part + 1;
+					cmpLengthNameInTar -= strippedSuffixLen;
+				}
 			}
-			++p;
-		}
-		if(ok_only_digit) {
-			cmpLengthNameInTar -= l_part + 1;
 		}
 	}
-	if(((this->readData.filename.length() > TAR_FILENAME_RESERVE_LIMIT || 
-	     cmpLengthNameInTar == this->readData.filename.length()) &&
-	    !strncmp(fileHeader.name, this->readData.filename.c_str(), cmpLengthNameInTar)) ||
-	   (!this->readData.hash_filename.empty() && 
-	    cmpLengthNameInTar == this->readData.hash_filename.length() && 
-	    !strncmp(fileHeader.name, this->readData.hash_filename.c_str(), cmpLengthNameInTar))) {
+	bool nameMatches = exactMatch;
+	if(!nameMatches && cmpLengthNameInTar > 0) {
+		size_t maxStoredLen = strippedSuffixLen ?
+				       (TAR_FILENAME_LENGTH - 1 > strippedSuffixLen ? TAR_FILENAME_LENGTH - 1 - strippedSuffixLen : 0) :
+				       (headerNameLen == TAR_FILENAME_LENGTH ? (size_t)TAR_FILENAME_LENGTH : (size_t)(TAR_FILENAME_LENGTH - 1));
+		size_t expectedPrefixLen = min(this->readData.filename.length(), maxStoredLen);
+		if(cmpLengthNameInTar == expectedPrefixLen &&
+		   !strncmp(headerName, this->readData.filename.c_str(), cmpLengthNameInTar)) {
+			nameMatches = true;
+		} else if(!this->readData.hash_filename.empty()) {
+			size_t expectedHashPrefixLen = min(this->readData.hash_filename.length(), maxStoredLen);
+			if(cmpLengthNameInTar == expectedHashPrefixLen &&
+			   !strncmp(headerName, this->readData.hash_filename.c_str(), cmpLengthNameInTar)) {
+				nameMatches = true;
+			}
+		}
+	}
+	if(nameMatches) {
 		if(len) {
 			if(!this->readData.decompressStreamFromLzo) {
 				this->readData.decompressStreamFromLzo = new FILE_LINE(34004) CompressStream(CompressStream::compress_auto, 0, 0);
@@ -689,27 +793,67 @@ Tar::tar_read_file_ev(tar_header fileHeader, char *data, u_int32_t /*pos*/, u_in
 				this->readData.error = true;
 			} else {
 				this->readData.decompressStreamFromLzo->decompress(data, len, 0, false, &this->readData);
+				if(this->readData.decompressStreamFromLzo->isError() ||
+				   this->readData.compressStreamToGzip->isError()) {
+					this->readData.error = true;
+				}
 			}
-		} else if(fileHeader.name[0]) {
+		} else if(headerName[0]) {
 			cout << "tar_read_block_ev - header - file "
-			     << fileHeader.name
+			     << headerName
 			     << " size "
 			     << fileHeader.get_size() << endl;
 			if(this->readData.check_exists) {
 				cout << "EXISTS" << endl;
+				this->readData.existsFound = true;
 				this->readData.end = true;
 			}
 		}
-		if(*fileHeader.name && !len) {
+		if(headerName[0] && !len) {
 			if((this->readData.filename.length() > TAR_FILENAME_LENGTH - 1 ?
-			     !strncmp(fileHeader.name, this->readData.filename.c_str(), TAR_FILENAME_LENGTH - 1) :
-			     fileHeader.name == this->readData.filename) ||
-			   (!this->readData.hash_filename.empty() && fileHeader.name == this->readData.hash_filename)) {
+			     headerNameLen >= TAR_FILENAME_LENGTH - 1 &&
+			     headerNameLen <= this->readData.filename.length() &&
+			     !strncmp(headerName, this->readData.filename.c_str(), headerNameLen) :
+			     headerName == this->readData.filename) ||
+			   (!this->readData.hash_filename.empty() && headerName == this->readData.hash_filename)) {
 				this->readData.end = true;
 				cout << "tar_read_block_ev - end" << endl;
 			}
 		}
 	}
+}
+
+bool
+Tar::writeAll(const void *buf, size_t len) {
+	if(this->writeError || tar.fd < 0) {
+		this->writeError = true;
+		return(false);
+	}
+	const char *p = (const char*)buf;
+	size_t remaining = len;
+	while(remaining > 0) {
+		ssize_t written = ::write(tar.fd, p, remaining);
+		if(written < 0) {
+			if(errno == EINTR) {
+				continue;
+			}
+			if(!this->writeError) {
+				syslog(LOG_ERR, "tar: write failed for %s (errno %d)", pathname.c_str(), errno);
+				this->writeError = true;
+			}
+			return(false);
+		}
+		if(written == 0) {
+			if(!this->writeError) {
+				syslog(LOG_ERR, "tar: zero-byte write for %s", pathname.c_str());
+				this->writeError = true;
+			}
+			return(false);
+		}
+		p += written;
+		remaining -= (size_t)written;
+	}
+	return(true);
 }
 
 int    
@@ -720,7 +864,8 @@ Tar::initZip() {
 		this->zipStream->zfree = Z_NULL;
 		this->zipStream->opaque = Z_NULL;
 		if(deflateInit2(this->zipStream, gziplevel, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-			deflateEnd(this->zipStream);
+			delete this->zipStream;
+			this->zipStream = NULL;
 			//this->setError("zip initialize failed");
 			return(false);
 		} else {
@@ -733,20 +878,26 @@ Tar::initZip() {
        
 bool
 Tar::flushZip() {
-	if(!writeCounter || writeCounterFlush >= writeCounter) {
+	if(!writeCounter || writeCounterFlush >= writeCounter || !this->zipStream || !this->compressBuffer) {
 		return(false);
 	}
+	this->zipStream->avail_in = 0;
+	this->zipStream->next_in = Z_NULL;
+	int ret = Z_OK;
 	do {
 		this->zipStream->avail_out = this->compressBufferLength;
 		this->zipStream->next_out = (unsigned char*)this->compressBuffer;
-		if(deflate(this->zipStream, Z_FINISH)) {
+		ret = deflate(this->zipStream, Z_FINISH);
+		if(ret == Z_OK || ret == Z_STREAM_END) {
 			int have = this->compressBufferLength - this->zipStream->avail_out;
-			if(::write(tar.fd, (const char*)this->compressBuffer, have) <= 0) {
-				//this->setError();
-				break;
-			};
+			if(have > 0 && !this->writeAll(this->compressBuffer, (size_t)have)) {
+				return(false);
+			}
+		} else {
+			this->writeError = true;
+			return(false);
 		}
-	} while(this->zipStream->avail_out == 0);
+	} while(ret != Z_STREAM_END);
 	writeCounterFlush = writeCounter;
 	return(true);
 }	
@@ -766,10 +917,9 @@ Tar::writeZip(const void *buf, size_t len) {
 
 		if(deflate(this->zipStream, flush ? Z_FINISH : Z_NO_FLUSH) != Z_STREAM_ERROR) {
 			int have = this->compressBufferLength - this->zipStream->avail_out;
-			if(::write(tar.fd, (const char*)this->compressBuffer, have) <= 0) {
-				//this->setError();
+			if(have > 0 && !this->writeAll(this->compressBuffer, (size_t)have)) {
 				return(false);
-			};     
+			}
 		} else {
 			//this->setError("zip deflate failed");
 			return(false);
@@ -791,6 +941,9 @@ Tar::initLzma() {
 		int ret_xz = lzma_easy_encoder (this->lzmaStream, lzmalevel, LZMA_CHECK_CRC64);
 		if (ret_xz != LZMA_OK) {
 			fprintf (stderr, "lzma_easy_encoder error: %d\n", (int) ret_xz);
+			lzma_end(this->lzmaStream);
+			delete this->lzmaStream;
+			this->lzmaStream = NULL;
 			return(false);
 		} else {
 			this->compressBufferLength = 8192*4;
@@ -802,30 +955,27 @@ Tar::initLzma() {
 
 bool 
 Tar::flushLzma() {
-	if(!writeCounter || writeCounterFlush >= writeCounter) {
+	if(!writeCounter || writeCounterFlush >= writeCounter || !this->lzmaStream || !this->compressBuffer) {
 		return(false);
 	}
 	int ret_xz;
-//	this->lzmaStream->next_in = NULL;
-//	this->lzmaStream->avail_in = 0;
+	this->lzmaStream->next_in = NULL;
+	this->lzmaStream->avail_in = 0;
 	do {
 		this->lzmaStream->avail_out = this->compressBufferLength;
 		this->lzmaStream->next_out = (unsigned char*)this->compressBuffer;
 		ret_xz = lzma_code(this->lzmaStream, LZMA_FINISH);
-		if(ret_xz == LZMA_STREAM_END) {
+		if(ret_xz == LZMA_OK || ret_xz == LZMA_STREAM_END) {
 			int have = this->compressBufferLength - this->lzmaStream->avail_out;
-			if(::write(tar.fd, (const char*)this->compressBuffer, have) <= 0) {
-				//this->setError();
-				break;
-			};
-			break;
+			if(have > 0 && !this->writeAll(this->compressBuffer, (size_t)have)) {
+				return(false);
+			}
+		} else {
+			fprintf(stderr, "lzma_code finish error: %d\n", (int)ret_xz);
+			this->writeError = true;
+			return(false);
 		}
-		int have = this->compressBufferLength - this->lzmaStream->avail_out;
-		if(::write(tar.fd, (const char*)this->compressBuffer, have) <= 0) {
-			//this->setError();
-			break;
-		};
-	} while(1);
+	} while(ret_xz != LZMA_STREAM_END);
 	writeCounterFlush = writeCounter;
 	return(true);
 }	
@@ -848,11 +998,10 @@ Tar::writeLzma(const void *buf, size_t len) {
 
 		if ((ret_xz != LZMA_OK) && (ret_xz != LZMA_STREAM_END)) {
 			fprintf (stderr, "lzma_code error: %d\n", (int) ret_xz);
-			return LZMA_RET_ERROR_COMPRESSION;
+			return(false);
 		} else {
 			int have = this->compressBufferLength - this->lzmaStream->avail_out;
-			if(::write(tar.fd, (const char*)this->compressBuffer, have) <= 0) {
-				//this->setError();
+			if(have > 0 && !this->writeAll(this->compressBuffer, (size_t)have)) {
 				return(false);
 			}
 		}
@@ -870,10 +1019,10 @@ Tar::initZstd() {
 			//this->setError("zstd initialize failed");
 			return(false);
 		} else {
-			int rslt;
+			size_t rslt;
 			rslt = ZSTD_CCtx_setParameter(this->zstdCtx, ZSTD_c_strategy, zstdstrategy);
 			if(ZSTD_isError(rslt)) {
-				syslog(LOG_NOTICE, "bad zstd strategy %i", ZSTD_fast);
+				syslog(LOG_NOTICE, "bad zstd strategy %i", zstdstrategy);
 			}
 			rslt = ZSTD_CCtx_setParameter(this->zstdCtx, ZSTD_c_compressionLevel, zstdlevel);
 			if(ZSTD_isError(rslt)) {
@@ -888,7 +1037,7 @@ Tar::initZstd() {
 
 bool 
 Tar::flushZstd() {
-	if(!writeCounter || writeCounterFlush >= writeCounter) {
+	if(!writeCounter || writeCounterFlush >= writeCounter || !this->zstdCtx || !this->compressBuffer) {
 		return(false);
 	}
 	size_t remaining = 0;
@@ -897,13 +1046,13 @@ Tar::flushZstd() {
 		remaining = ZSTD_flushStream(zstdCtx, &outBuffer);
 		if(!ZSTD_isError(remaining)) {
 			if(outBuffer.pos > 0) {
-				if(::write(tar.fd, (const char*)this->compressBuffer, outBuffer.pos) <= 0) {
-					//this->setError();
+				if(!this->writeAll(this->compressBuffer, outBuffer.pos)) {
 					return(false);
 				}
 			}
 		} else {
 			//this->setError("zstd deflate failed");
+			this->writeError = true;
 			return(false);
 		}
         } while(remaining);
@@ -913,14 +1062,16 @@ Tar::flushZstd() {
 
 bool 
 Tar::endZstd() {
+	if(!this->zstdCtx || !this->compressBuffer) {
+		return(false);
+	}
 	size_t remaining = 0;
         do {
 		ZSTD_outBuffer outBuffer = { this->compressBuffer, (size_t)this->compressBufferLength, 0 };
 		remaining = ZSTD_endStream(zstdCtx, &outBuffer);
 		if(!ZSTD_isError(remaining)) {
 			if(outBuffer.pos > 0) {
-				if(::write(tar.fd, (const char*)this->compressBuffer, outBuffer.pos) <= 0) {
-					//this->setError();
+				if(!this->writeAll(this->compressBuffer, outBuffer.pos)) {
 					return(false);
 				}
 			}
@@ -944,8 +1095,7 @@ Tar::writeZstd(const void *buf, size_t len) {
 		size_t const rslt = ZSTD_compressStream(zstdCtx, &outBuffer , &inBuffer);
 		if(!ZSTD_isError(rslt)) {
 			if(outBuffer.pos > 0) {
-				if(::write(tar.fd, (const char*)this->compressBuffer, outBuffer.pos) <= 0) {
-					//this->setError();
+				if(!this->writeAll(this->compressBuffer, outBuffer.pos)) {
 					return(false);
 				}
 			}
@@ -961,6 +1111,10 @@ Tar::writeZstd(const void *buf, size_t len) {
 bool
 Tar::flush() {
 	tarlock();
+	if(this->writeError) {
+		tarunlock();
+		return(false);
+	}
 	bool _flush = false;
 #ifdef HAVE_LIBLZMA
 	if(this->lzmaStream) {
@@ -1004,6 +1158,9 @@ int
 Tar::tar_block_write(const char *buf, u_int32_t len){
 	while(opt_blocktarwrite) {
 		sleep(1);
+	}
+	if(this->writeError) {
+		return(-1);
 	}
 	bool zip = false;
 	bool lzma = false;
@@ -1087,21 +1244,28 @@ Tar::tar_block_write(const char *buf, u_int32_t len){
 		break;
 	}
 	
+	bool ok = true;
 	if(zip) {
-		writeZip((char *)(buf), len);
+		ok = writeZip((char *)(buf), len) != 0;
 	} else if(lzma){
 		#ifdef HAVE_LIBLZMA
-		writeLzma((char *)(buf), len);
+		ok = writeLzma((char *)(buf), len) != 0;
+		#else
+		ok = this->writeAll(buf, len);
 		#endif //HAVE_LIBLZMA
 	} else if(zstd){
 		#ifdef HAVE_LIBZSTD
-		writeZstd((char *)(buf), len);
-		if(!this->tarLength) {
-			flushZstd();
+		ok = writeZstd((char *)(buf), len) != 0;
+		if(ok && !this->tarLength) {
+			ok = flushZstd();
 		}
 		#endif //HAVE_LIBZSTD
 	} else {
-		::write(tar.fd, (char *)(buf), len);
+		ok = this->writeAll(buf, len);
+	}
+	if(!ok) {
+		this->writeError = true;
+		return(-1);
 	}
 	
 	this->lastWriteTime = getTimeS();
@@ -1111,19 +1275,30 @@ Tar::tar_block_write(const char *buf, u_int32_t len){
 };
 
 void Tar::tar_close() {
-	if(this->open_flags != O_RDONLY) {
-		char zeroblock[T_BLOCKSIZE];
-		memset(zeroblock, 0, T_BLOCKSIZE);
-		tar_block_write(zeroblock, T_BLOCKSIZE);
-		tar_block_write(zeroblock, T_BLOCKSIZE);
+	if(tar.fd < 0) {
+		return;
+	}
+	if((this->open_flags & O_ACCMODE) != O_RDONLY) {
+		if(!this->writeError) {
+			char zeroblock[T_BLOCKSIZE];
+			memset(zeroblock, 0, T_BLOCKSIZE);
+			if(tar_block_write(zeroblock, T_BLOCKSIZE) == T_BLOCKSIZE) {
+				tar_block_write(zeroblock, T_BLOCKSIZE);
+			}
+		}
 		if(this->zipStream) {
-			flushZip();
+			if(!this->writeError) {
+				flushZip();
+			}
 			deflateEnd(this->zipStream);
 			delete this->zipStream;
+			this->zipStream = NULL;
 		}
 	#ifdef HAVE_LIBLZMA
 		if(this->lzmaStream) {
-			flushLzma();
+			if(!this->writeError) {
+				flushLzma();
+			}
 			lzma_end(this->lzmaStream);
 			delete this->lzmaStream;
 			this->lzmaStream = NULL;
@@ -1131,20 +1306,27 @@ void Tar::tar_close() {
 	#endif
 	#ifdef HAVE_LIBZSTD
 		if(this->zstdCtx) {
-			endZstd();
+			if(!this->writeError) {
+				endZstd();
+			}
 			ZSTD_freeCCtx(this->zstdCtx);
 			this->zstdCtx = NULL;
 		}
 	#endif
 		if(this->compressBuffer) {
 			delete [] this->compressBuffer;
+			this->compressBuffer = NULL;
 		}
+		close(tar.fd);
+		tar.fd = -1;
 		addtofilesqueue();
 		if(sverb.tar) { 
 			syslog(LOG_NOTICE, "tar %s destroyd (destructor)\n", pathname.c_str());
 		}
+	} else {
+		close(tar.fd);
+		tar.fd = -1;
 	}
-	close(tar.fd);
 }
 
 string Tar::get_hashcomb_long_filename(const char *filename) {
@@ -1154,35 +1336,31 @@ string Tar::get_hashcomb_long_filename(const char *filename) {
 }
 
 void Tar::addtofilesqueue() {
-
-	if(!opt_filesclean or opt_nocdr or !isSqlDriver("mysql") or !CleanSpool::isSetCleanspoolParameters(spoolIndex)) return;
-
-	long long size = 0;
-	size = GetFileSizeDU(pathname.c_str(), typeSpoolFile, spoolIndex);
-
-	if(size == (long long)-1) {
-		//error or file does not exists
-		char buf[4092];
-		buf[0] = '\0';
-		const char *errstr = strerror_r(errno, buf, sizeof(buf));
-		if(!errstr || !errstr[0]) {
-			errstr = "unknown error";
+	if(opt_filesclean && !opt_nocdr && isSqlDriver("mysql") && CleanSpool::isSetCleanspoolParameters(spoolIndex)) {
+		long long size = 0;
+		size = GetFileSizeDU(pathname.c_str(), typeSpoolFile, spoolIndex);
+		if(size == (long long)-1) {
+			//error or file does not exists
+			char buf[4092];
+			buf[0] = '\0';
+			const char *errstr = strerror_r(errno, buf, sizeof(buf));
+			if(!errstr || !errstr[0]) {
+				errstr = "unknown error";
+			}
+			syslog(LOG_ERR, "addtofilesqueue ERROR file[%s] - error[%d][%s]", pathname.c_str(), errno, errstr);
+		} else {
+			if(size == 0) {
+				// if the file has 0 size we still need to add it to cleaning procedure
+				size = 1;
+			}
+			extern CleanSpool *cleanSpool[2];
+			if(cleanSpool[spoolIndex]) {
+				char sdirname[12];
+				snprintf(sdirname, 11, "%04d%02d%02d%02d", time.year, time.mon, time.day, time.hour);
+				sdirname[11] = 0;
+				cleanSpool[spoolIndex]->addFile(sdirname, this->typeSpoolFile, pathname.c_str(), size);
+			}
 		}
-		syslog(LOG_ERR, "addtofilesqueue ERROR file[%s] - error[%d][%s]", pathname.c_str(), errno, errstr);
-		return;
-	}
-
-	if(size == 0) {
-		// if the file has 0 size we still need to add it to cleaning procedure
-		size = 1;
-	}
-
-	extern CleanSpool *cleanSpool[2];
-	if(cleanSpool[spoolIndex]) {
-		char sdirname[12];
-		snprintf(sdirname, 11, "%04d%02d%02d%02d",  time.year, time.mon, time.day, time.hour);
-		sdirname[11] = 0;
-		cleanSpool[spoolIndex]->addFile(sdirname, this->typeSpoolFile, pathname.c_str(), size);
 	}
 	
 	extern TarCopy *tarCopy;
@@ -1196,16 +1374,28 @@ Tar::~Tar() {
 }
 
 bool Tar::ReadData::decompress_ev(char *data, u_int32_t len) {
-	this->compressStreamToGzip->compress(data, len, false, this);
+	if(!this->compressStreamToGzip->compress(data, len, false, this)) {
+		this->error = true;
+		return(false);
+	}
 	return(true);
 }
 
 bool Tar::ReadData::compress_ev(char *data, u_int32_t len, u_int32_t /*decompress_len*/, bool /*format_data*/) {
 	if(this->output_file_handle) {
-		fwrite(data, len, 1, this->output_file_handle);
+		if(len && fwrite(data, len, 1, this->output_file_handle) != 1) {
+			this->error = true;
+			if(this->compressStreamToGzip) {
+				this->compressStreamToGzip->setError("write error");
+			}
+			return(false);
+		}
 	} else if(this->send_parameters) {
-		if(this->send_parameters->sendString(data, len) == -1) {
-			this->compressStreamToGzip->setError("send error");
+		if(len && this->send_parameters->sendString(data, len) == -1) {
+			this->error = true;
+			if(this->compressStreamToGzip) {
+				this->compressStreamToGzip->setError("send error");
+			}
 			return(false);
 		}
 	}
@@ -1253,12 +1443,10 @@ Tar::eTarCompressType Tar::checkCompressType(int compressType) {
 
 void			   
 TarQueue::add(data_tar *tar_data, ChunkBuffer *buffer, unsigned int time){
-	__SYNC_INC(glob_tar_queued_files);
 	data_t data;
 	data.setDataTar(tar_data);
 	data.buffer = buffer;
 	data.time = time;
-	lock();
 	int queue_data_index = -1;
 	switch(data.typeSpoolFile) {
 	case tsf_sip:
@@ -1279,13 +1467,17 @@ TarQueue::add(data_tar *tar_data, ChunkBuffer *buffer, unsigned int time){
 		break;
 	}
 	if(queue_data_index >= 0) {
+		__SYNC_INC(glob_tar_queued_files);
+		lock();
 		if(queue_data[queue_data_index].find(data) == queue_data[queue_data_index].end()) {
 			queue_data[queue_data_index][data] = new FILE_LINE(0) vector<data_t>;
 		}
 		queue_data[queue_data_index][data]->push_back(data);
+		//if(sverb.tar) syslog(LOG_NOTICE, "adding tar %s len:%u\n", filename.c_str(), buffer->len);
+		unlock();
+	} else {
+		syslog(LOG_ERR, "tar: unhandled typeSpoolFile %i for %s", data.typeSpoolFile, data.filename.c_str());
 	}
-	//if(sverb.tar) syslog(LOG_NOTICE, "adding tar %s len:%u\n", filename.c_str(), buffer->len);
-	unlock();
 }      
 
 string
@@ -1413,51 +1605,65 @@ TarQueue::write(int qtype, data_t data) {
 	spooldir_mkdir(tar_dir);
 	//printf("tar_name %s\n", tar_name.c_str());
 
+	int target_thread_id = 0;
 	pthread_mutex_lock(&tarslock);
-	Tar *tar = tars[tar_name];
-	if(!tar) {
-		u_int32_t time_s = getTimeS();
-		tar = new FILE_LINE(34010) Tar;
-		tar->typeSpoolFile = typeSpoolFile;
-		lock_okTarPointers();
-		okTarPointers[tar] = time_s;
-		unlock_okTarPointers();
-		if(sverb.tar) {
-			syslog(LOG_NOTICE, "new tar %s\n", tar_name.c_str());
-			syslog(LOG_NOTICE, "add tar pointer %lx\n", (long)tar);
-		}
-		tars[tar_name] = tar;
+	map<string, Tar*>::iterator tar_it = tars.find(tar_name);
+	if(tar_it == tars.end()) {
 		pthread_mutex_unlock(&tarslock);
-		tar->tar_open(tar_name, O_WRONLY | O_CREAT | O_APPEND, TAR_GNU);
-		tar->tar.qtype = qtype;
+		u_int32_t time_s = getTimeS();
+		Tar *tar = new FILE_LINE(34010) Tar;
+		tar->typeSpoolFile = typeSpoolFile;
 		tar->time = data;
 		tar->created_at[0] = data.time;
 		tar->created_at[1] = time_s;
 		tar->last_write_at = time_s;
 		tar->spoolIndex = spoolIndex;
 		tar->sensorName = data.sensorName;
-		
-		tar->thread_id = tarThreadCounter[qtype] % maxthreads;
-		++tarThreadCounter[qtype];
-		
-		if(sverb.tar) {
-			syslog(LOG_NOTICE, "tar %s to thread %i", tar->pathname.c_str(), tar->thread_id);
+		if(tar->tar_open(tar_name, O_WRONLY | O_CREAT | O_APPEND, TAR_GNU) == -1) {
+			syslog(LOG_ERR, "tar: failed to open %s (errno %d)", tar_name.c_str(), errno);
+			delete tar;
+			target_thread_id = tarThreadCounter[qtype] % maxthreads;
+		} else {
+			tar->tar.qtype = qtype;
+			tar->thread_id = tarThreadCounter[qtype] % maxthreads;
+			++tarThreadCounter[qtype];
+			target_thread_id = tar->thread_id;
+			if(sverb.tar) {
+				syslog(LOG_NOTICE, "new tar %s\n", tar_name.c_str());
+				syslog(LOG_NOTICE, "add tar pointer %lx\n", (long)tar);
+				syslog(LOG_NOTICE, "tar %s to thread %i", tar->pathname.c_str(), tar->thread_id);
+			}
+			pthread_mutex_lock(&tarslock);
+			map<string, Tar*>::iterator existing_it = tars.find(tar_name);
+			if(existing_it == tars.end()) {
+				lock_okTarPointers();
+				okTarPointers[tar] = time_s;
+				unlock_okTarPointers();
+				tars[tar_name] = tar;
+				pthread_mutex_unlock(&tarslock);
+			} else {
+				existing_it->second->last_write_at = time_s;
+				target_thread_id = existing_it->second->thread_id;
+				pthread_mutex_unlock(&tarslock);
+				delete tar;
+			}
 		}
-		
 	} else {
-		pthread_mutex_unlock(&tarslock);
+		Tar *tar = tar_it->second;
 		tar->last_write_at = getTimeS_rdtsc();
+		target_thread_id = tar->thread_id;
+		pthread_mutex_unlock(&tarslock);
 	}
      
-	tarthreads[tar->thread_id].qlock();
-//	printf("push id:%u\n", tar->thread_id);
-	if(tarthreads[tar->thread_id].queue_data.find(tar_name) == tarthreads[tar->thread_id].queue_data.end()) {
-		tarthreads[tar->thread_id].queue_data[tar_name] = new FILE_LINE(0) tarthreads_tq;
+	tarthreads[target_thread_id].qlock();
+//	printf("push id:%u\n", target_thread_id);
+	if(tarthreads[target_thread_id].queue_data.find(tar_name) == tarthreads[target_thread_id].queue_data.end()) {
+		tarthreads[target_thread_id].queue_data[tar_name] = new FILE_LINE(0) tarthreads_tq;
 	}
-	tarthreads[tar->thread_id].queue_data[tar_name]->push_back(data);
-	__SYNC_INC(tarthreads[tar->thread_id]._enq_seq);
-	tarthreads[tar->thread_id].qunlock();
-	tarthreads[tar->thread_id]._wake.notify();
+	tarthreads[target_thread_id].queue_data[tar_name]->push_back(data);
+	__SYNC_INC(tarthreads[target_thread_id]._enq_seq);
+	tarthreads[target_thread_id].qunlock();
+	tarthreads[target_thread_id]._wake.notify();
 	return 0;
 }
 
@@ -1483,8 +1689,12 @@ void *TarQueue::tarthreadworker(void *arg) {
 		while(1) {
 			seen_seq = ATOMIC_LOAD(tarthread->_enq_seq);
 			bool doProcessData = false;
-			if(tarthread->queue_data.empty()) { 
+			tarthread->qlock();
+			bool queueEmpty = tarthread->queue_data.empty();
+			tarthread->qunlock();
+			if(queueEmpty) {
 				if(this2->terminate) {
+					tarthread->threadEnd = true;
 					return NULL;
 				}
 			} else {
@@ -1546,50 +1756,35 @@ void *TarQueue::tarthreadworker(void *arg) {
 							continue;
 						}
 						data_t data = *it;
-						/*
-						if(data.buffer->isDecompressError()) {
-							if(verbosity) {
-								syslog(LOG_NOTICE, "tar: DECOMPRESS ERROR");
-							}
-							//tarthread->queue[processTar].erase(tarthread->queue[processTar].begin() + index_list);
-							//--length_list;
-							//--index_list;
-							data.buffer = NULL;
-							tarthread->queue[processTar][index_list].buffer = NULL;
-							++count_empty;
-							continue;
-						}
-						lock_okTarPointers();
-						if(okTarPointers.find(data.tar) == okTarPointers.end()) {
-							if(verbosity) {
-								syslog(LOG_NOTICE, "tar: BAD TAR");
-							}
-							//tarthread->queue[processTar].erase(tarthread->queue[processTar].begin() + index_list);
-							//--length_list;
-							//--index_list;
-							data.buffer = NULL;
-							tarthread->queue[processTar][index_list].buffer = NULL;
-							++count_empty;
-							unlock_okTarPointers();
-							continue;
-						}
-						unlock_okTarPointers();
-						*/
 						bool isClosed = data.buffer->isClosed();
+						if(data.buffer->isDecompressError()) {
+							if(isClosed) {
+								this2->decreaseTartimemap(&data, data.buffer->getName_c_str());
+								delete data.buffer;
+								it->buffer = NULL;
+								++count_empty;
+								__SYNC_DEC(glob_tar_queued_files);
+							} else if(data.buffer->isForceFlush()) {
+								data.buffer->setForceFlushDone();
+							}
+							continue;
+						}
 						bool forceFlush = data.buffer->isForceFlush();
+						bool isFull = data.buffer->isFull();
 						if(!isClosed && !forceFlush &&
 						   !data.buffer->isNewLastAddTimeForTar() &&
-						   !data.buffer->isFull()) {
+						   !isFull) {
 							continue;
 						}
 						data.buffer->copyLastAddTimeToTar();
 						unsigned int bufferLastTarTime = data.buffer->getLastTarTime();
+						unsigned int nowRdtscS = getTimeS_rdtsc();
 						if(!isClosed && !forceFlush &&
-						   bufferLastTarTime && bufferLastTarTime > getTimeS_rdtsc() - 3 && 
-						   !data.buffer->isFull()) {
+						   bufferLastTarTime && nowRdtscS > 3 && bufferLastTarTime > nowRdtscS - 3 &&
+						   !isFull) {
 							continue;
 						}
-						data.buffer->setLastTarTime(getTimeS_rdtsc());
+						data.buffer->setLastTarTime(nowRdtscS);
 						#if TAR_PROF
 						unsigned long long __prof_begin2 = rdtsc();
 						#endif
@@ -1599,7 +1794,7 @@ void *TarQueue::tarthreadworker(void *arg) {
 						   data.buffer->allChunksIsEmpty()) {
 							lenForProceed = 0;
 						}
-						if(isClosed || forceFlush || lenForProceed > TAR_CHUNK_KB * 1024) {
+						if(isClosed || forceFlush || isFull || lenForProceed > TAR_CHUNK_KB * 1024) {
 							#if TAR_PROF
 							unsigned long long __prof_i1 = rdtsc();
 							#endif
@@ -1610,25 +1805,23 @@ void *TarQueue::tarthreadworker(void *arg) {
 							unsigned long long __prof_i2 = rdtsc();
 							#endif
 							if(isClosed || forceFlush ||
+							   (isFull && lenForProceedSafe > 0) ||
 							   lenForProceedSafe > TAR_CHUNK_KB * 1024) {
 								doProcessData = true;
 								doProcessDataTar = true;
 								#if TAR_PROF
 								unsigned long long __prof_i21 = rdtsc();
 								#endif
-								tarthread->processData(this2, processTarName.c_str(), 
-										       &data, isClosed, lenForProceed, lenForProceedSafe);
+								bool bufferDeleted = tarthread->processData(this2, processTarName.c_str(),
+													    &data, isClosed, lenForProceed, lenForProceedSafe);
 								#if TAR_PROF
 								unsigned long long __prof_i22 = rdtsc();
 								__prof_sum_5 += __prof_i22 - __prof_i21;
 								#endif
-								if(forceFlush && !isClosed) {
+								if(forceFlush && !isClosed && !bufferDeleted) {
 									data.buffer->setForceFlushDone();
 								}
-								if(isClosed && !lenForProceed) {
-									//tarthread->queue[processTar].erase(tarthread->queue[processTar].begin() + index_list);
-									//--length_list;
-									//--index_list;
+								if(bufferDeleted) {
 									data.buffer = NULL;
 									it->buffer = NULL;
 									++count_empty;
@@ -1648,8 +1841,10 @@ void *TarQueue::tarthreadworker(void *arg) {
 						#endif
 					}
 					tarthreads_tq *eraseTarQueue = NULL;
-					//if(!tarthread->queue[processTar].size()) {
-					if(processTarQueue->size() == count_empty) {
+					tarthread->qlock();
+					size_t currentQueueSize = processTarQueue->size();
+					tarthread->qunlock();
+					if(currentQueueSize == count_empty) {
 						pthread_mutex_lock(&this2->tarslock);
 						if(this2->tars.find(processTarName) == this2->tars.end()) {
 							tarthread->qlock();
@@ -1675,7 +1870,7 @@ void *TarQueue::tarthreadworker(void *arg) {
 						}
 					}
 					if(!eraseTarQueue) {
-						if(count_empty > processTarQueue->size() / 5) {
+						if(count_empty > currentQueueSize / 5) {
 							tarthread->qlock();
 							for(std::list<data_t>::iterator it = processTarQueue->begin(); it != processTarQueue->end();) {
 								if(!it->buffer) {
@@ -1694,16 +1889,19 @@ void *TarQueue::tarthreadworker(void *arg) {
 							lastAddTime = processTarQueue->getLastAddTime();
 							tarthread->qunlock();
 						}
+						unsigned int nowRdtscS = getTimeS_rdtsc();
 						if(!lastAddTime || 
-						    lastAddTime < getTimeS_rdtsc() - 30) {
+						   (nowRdtscS > 30 && lastAddTime < nowRdtscS - 30)) {
 							pthread_mutex_lock(&this2->tarslock);
-							if(this2->tars.find(processTarName) != this2->tars.end()) {
-								Tar *processTar = this2->tars[processTarName];
+							map<string, Tar*>::iterator flush_it = this2->tars.find(processTarName);
+							if(flush_it != this2->tars.end()) {
+								Tar *processTar = flush_it->second;
+								unsigned int nowS = getTimeS();
 								if(processTar->lastWriteTime &&
-								   processTar->lastWriteTime < getTimeS() - 30 &&
-								   processTar->lastFlushTime < processTar->lastWriteTime - 30) {
+								   nowS > 30 && processTar->lastWriteTime < nowS - 30 &&
+								   processTar->lastFlushTime < processTar->lastWriteTime) {
 									processTar->flush();
-									processTar->lastFlushTime = getTimeS();
+									processTar->lastFlushTime = nowS;
 								}
 							}
 							pthread_mutex_unlock(&this2->tarslock);
@@ -1735,7 +1933,7 @@ void *TarQueue::tarthreadworker(void *arg) {
 			}
 		}
 		// queue is empty - wait adaptively before next run (wakes immediately on write/terminate)
-		if(terminate_pass) {
+		if(terminate_pass || this2->terminate) {
 			break;
 		}
 		{
@@ -1752,7 +1950,7 @@ void *TarQueue::tarthreadworker(void *arg) {
 	return NULL;
 }
 
-inline void
+inline bool
 TarQueue::tarthreads_t::processData(TarQueue *tarQueue, const char *tarName,
 				    data_t *data, bool isClosed, size_t lenForProceed, size_t lenForProceedSafe) {
  
@@ -1798,7 +1996,7 @@ TarQueue::tarthreads_t::processData(TarQueue *tarQueue, const char *tarName,
 	 
 		if(lenForProceedSafe) {
 			tar->writing = 1;
-			data->buffer->addTarPosInCall(tar->tarLength);
+			u_int64_t startTarPos = tar->tarLength;
 		 
 			//reset and set header
 			memset(&(tar->tar.th_buf), 0, sizeof(struct Tar::tar_header));
@@ -1816,6 +2014,7 @@ TarQueue::tarthreads_t::processData(TarQueue *tarQueue, const char *tarName,
 		       
 			// write header
 			if (tar->th_write() == 0) {
+				data->buffer->addTarPosInCall(startTarPos);
 				// if it's a regular file, write the contents as well
 			 
 				#if TAR_PROF
@@ -1827,18 +2026,22 @@ TarQueue::tarthreads_t::processData(TarQueue *tarQueue, const char *tarName,
 				if(sverb.chunk_buffer > 2) {
 					cout << " *** " << data->buffer->getName() << " " << lenForProceedSafe << endl;
 				}
+			} else {
+				// Drain buffer on header write failure to prevent infinite retry / OOM / shutdown hang
+				data->buffer->chunkIterate(NULL, true, true, lenForProceedSafe);
 			}
 			tar->writing = 0;
 		}
-	} else {
-		data->buffer->chunkIterate(NULL, true, true, lenForProceed);
+	} else if(lenForProceedSafe) {
+		data->buffer->chunkIterate(NULL, true, true, lenForProceedSafe);
 	}
 	
 	#if TAR_PROF
 	unsigned long long __prof_i3 = rdtsc();
 	#endif
 	
-	if(isClosed && !lenForProceed) {
+	bool bufferDeleted = false;
+	if(isClosed && (!lenForProceed || data->buffer->isDecompressError())) {
 		tarQueue->decreaseTartimemap(data, data->buffer->getName_c_str());
 		if(sverb.tar > 2 && tar) {
 			syslog(LOG_NOTICE, "tartimemap decrease1: %s %s %s", 
@@ -1847,6 +2050,7 @@ TarQueue::tarthreads_t::processData(TarQueue *tarQueue, const char *tarName,
 			       tar->time.getTimeString().c_str());
 		}
 		delete data->buffer;
+		bufferDeleted = true;
 		__SYNC_DEC(glob_tar_queued_files);
 	}
 	
@@ -1862,6 +2066,7 @@ TarQueue::tarthreads_t::processData(TarQueue *tarQueue, const char *tarName,
 	__prof_processData_sum_4 += __prof_i3 - __prof_i2;
 	__prof_processData_sum_5 += __prof_end - __prof_i3;
 	#endif
+	return(bufferDeleted);
 }
 
 void
@@ -1881,36 +2086,39 @@ TarQueue::cleanTars(int terminate_pass) {
 		Tar *tar = tars_it->second;
 		// find the tar in tartimemap 
 		u_int32_t time_s = getTimeS();
-		if(!tar->_sync_lock &&
-		   (!checkTartimemap(&tar->time) ||
-		    time_s > (max(max(tar->created_at[0], tar->created_at[1]), tar->last_write_at) + absolute_timeout * 2)) &&
-		   (terminate_pass ||
-		    (time_s > (tar->created_at[1] + 60 + 10) && // +10 seconds more in new period to be sure nothing is in buffers
-		     time_s > (tar->last_write_at + 10)))) {
-			// there are no calls in this start time - clean it
-			if(tars_it->second->writing) {
-				syslog(LOG_NOTICE, "fatal error! trying to close tar %s in the middle of writing data", tars_it->second->pathname.c_str());
-			}
-			if(sverb.tar) {
-				syslog(LOG_NOTICE, "destroying tar %s / %lx - (no calls in mem)\n", tars_it->second->pathname.c_str(), (long)tar);
-			}
-			lock_okTarPointers();
-			if(okTarPointers.find(tars_it->second) != okTarPointers.end()) {
-				if(sverb.tar) {
-					syslog(LOG_NOTICE, "delete tar pointer %lx\n", (long)tars_it->second);
+		if(!tar->_sync_lock) {
+			u_int32_t lastActivity = max(max(tar->created_at[0], tar->created_at[1]),
+						     max(tar->last_write_at, tar->lastWriteTime));
+			if((!checkTartimemap(&tar->time) ||
+			    time_s > (lastActivity + (u_int32_t)absolute_timeout * 2)) &&
+			   (terminate_pass ||
+			    (time_s > (tar->created_at[1] + 60 + 10) && // +10 seconds more in new period to be sure nothing is in buffers
+			     time_s > (max(tar->last_write_at, tar->lastWriteTime) + 10)))) {
+				// there are no calls in this start time - clean it
+				if(tars_it->second->writing) {
+					syslog(LOG_NOTICE, "fatal error! trying to close tar %s in the middle of writing data", tars_it->second->pathname.c_str());
 				}
-				okTarPointers.erase(tars_it->second);
+				if(sverb.tar) {
+					syslog(LOG_NOTICE, "destroying tar %s / %lx - (no calls in mem)\n", tars_it->second->pathname.c_str(), (long)tar);
+				}
+				lock_okTarPointers();
+				if(okTarPointers.find(tars_it->second) != okTarPointers.end()) {
+					if(sverb.tar) {
+						syslog(LOG_NOTICE, "delete tar pointer %lx\n", (long)tars_it->second);
+					}
+					okTarPointers.erase(tars_it->second);
+				}
+				if(sverb.tar <= 1) {
+					delete tars_it->second;
+				} else {
+					tars_it->second->tar_close();
+				}
+				unlock_okTarPointers();
+				tars.erase(tars_it++);
+				continue;
 			}
-			if(sverb.tar <= 1) {
-				delete tars_it->second;
-			} else {
-				tars_it->second->tar_close();
-			}
-			unlock_okTarPointers();
-			tars.erase(tars_it++);
-		} else {
-			tars_it++;
 		}
+		tars_it++;
 	}
 	pthread_mutex_unlock(&tarslock);
 }
@@ -1939,7 +2147,7 @@ TarQueue::flushQueue() {
 				for(itv = it->second->begin(); itv != it->second->end(); itv++) {
 					sum += itv->buffer->getLen();
 				}       
-				if(sum > maxlen) {
+				if(!winner || sum > maxlen) {
 					maxlen = sum;
 					winnertime = it->first;
 					winner = it->second;
@@ -1970,9 +2178,11 @@ TarQueue::flushQueue() {
 int
 TarQueue::queuelen() {
 	int len = 0;
+	lock();
 	for(unsigned i = 0; i < (sizeof(queue_data) / sizeof(queue_data[0])); i++) {
 		len += queue_data[i].size();
 	}
+	unlock();
 	return len;
 }
 
@@ -2000,7 +2210,15 @@ TarQueue::~TarQueue() {
 	// destroy all queue_data
 	for(unsigned i = 0; i < sizeof(queue_data) / sizeof(queue_data[0]); i++) {
 		for(map<data_tar_time, vector<data_t>* >::iterator it = queue_data[i].begin(); it != queue_data[i].end(); it++) {
-			delete(it->second);
+			if(it->second) {
+				for(vector<data_t>::iterator itv = it->second->begin(); itv != it->second->end(); ++itv) {
+					if(itv->buffer && itv->buffer->isClosed()) {
+						delete itv->buffer;
+						itv->buffer = NULL;
+					}
+				}
+				delete(it->second);
+			}
 		}
 	}
 
@@ -2013,6 +2231,11 @@ TarQueue::TarQueue(int spoolIndex) {
 
 	terminate = false;
 	maxthreads = opt_pcap_dump_tar_threads;
+	if(maxthreads < 1) {
+		maxthreads = 1;
+	} else if(maxthreads > TARQMAXTHREADS) {
+		maxthreads = TARQMAXTHREADS;
+	}
 	
 	for(unsigned i = 0; i < (sizeof(tarThreadCounter) / sizeof(tarThreadCounter[0])); i++) {
 		tarThreadCounter[i] = i;
@@ -2021,23 +2244,23 @@ TarQueue::TarQueue(int spoolIndex) {
 	pthread_mutex_init(&mutexlock, NULL);
 	pthread_mutex_init(&flushlock, NULL);
 	pthread_mutex_init(&tarslock, NULL);
+	_sync_okTarPointers = 0;
+	pthread_mutex_init(&tartimemaplock, NULL);
 	last_flushTars = 0;
 	for(int i = 0; i < maxthreads; i++) {
 		tarthreads[i].tarQueue = this;
 		tarthreads[i].threadEnd = false;
+		tarthreads[i].threadId = 0;
+		tarthreads[i].cpuPeak = 0;
+		tarthreads[i]._sync_lock = 0;
+		memset(this->tarthreads[i].threadPstatData, 0, sizeof(this->tarthreads[i].threadPstatData));
+		this->tarthreads[i].counter = 0;
 		tarthreadworker_arg *arg = new FILE_LINE(34011) tarthreadworker_arg;
 		arg->i = i;
 		arg->tq = this;
-		tarthreads[i].cpuPeak = 0;
-		tarthreads[i]._sync_lock = 0;
 		vm_pthread_create("tar",
 				  &tarthreads[i].thread, NULL, &TarQueue::tarthreadworker, arg, __FILE__, __LINE__);
-		memset(this->tarthreads[i].threadPstatData, 0, sizeof(this->tarthreads[i].threadPstatData));
-		this->tarthreads[i].counter = 0;
 	}
-
-	_sync_okTarPointers = 0;
-	pthread_mutex_init(&tartimemaplock, NULL);
 	
 	// create tarthreads
 	
@@ -2120,7 +2343,10 @@ u_int64_t TarQueue::sumSizeOpenTars() {
 	pthread_mutex_lock(&tarslock);
 	for(tars_it = tars.begin(); tars_it != tars.end(); tars_it++) {
 		Tar *tar = tars_it->second;
-		sumSize += GetFileSizeDU(tar->pathname.c_str(), tar->typeSpoolFile, tar->spoolIndex);
+		long long fileSize = GetFileSizeDU(tar->pathname.c_str(), tar->typeSpoolFile, tar->spoolIndex);
+		if(fileSize > 0) {
+			sumSize += (u_int64_t)fileSize;
+		}
 	}
 	pthread_mutex_unlock(&tarslock);
 	return(sumSize);
@@ -2212,7 +2438,7 @@ void TarQueue::decreaseTartimemap(data_tar *t_data, const char *pcap) {
 			syslog(LOG_NOTICE, "tartimemap decrease to: %s %i", 
 			       t_data->getTimeString().c_str(), tartimemap_it->second);
 		}
-		if(tartimemap_it->second == 0){
+		if(tartimemap_it->second <= 0){
 			tartimemap.erase(tartimemap_it);
 		}
 	}
@@ -2299,13 +2525,15 @@ void *TarQueueThread(void *_tarQueue) {
 				break;
 			}
 		} else {
+			extern int terminated_storing;
 			int do_terminated_tar_flush_queue = terminated_async;
+			int do_terminated_storing = terminated_storing;
 			tarQueue->flushQueue();
 			extern int opt_pcap_dump_asyncwrite;
-			if(do_terminated_tar_flush_queue || 
-			   (!opt_pcap_dump_asyncwrite && is_terminating())) {
+			if(do_terminated_tar_flush_queue ||
+			   (!opt_pcap_dump_asyncwrite && do_terminated_storing)) {
 				 terminated_tar_flush_queue[tarQueue->getSpoolIndex()] = 1;
-				 for(unsigned i = 0; i < TARQMAXTHREADS; i++) {
+				 for(int i = 0; i < tarQueue->maxthreads; i++) {
 					 tarQueue->tarthreads[i]._wake.notify_all();
 				 }
 				 syslog(LOG_NOTICE, "terminated - tar - flush queue");
@@ -2399,7 +2627,7 @@ void TarCopy::addTar(string filePathName, bool startThread) {
 
 void TarCopy::start_threads() {
 	stop = false;
-	for(unsigned i = 0; i < max_threads && tar_queue.size(); i++) {
+	for(unsigned i = 0; i < max_threads && queueLength() > 0; i++) {
 		if(i) {
 			USLEEP(10000);
 		}
@@ -2407,10 +2635,33 @@ void TarCopy::start_threads() {
 	}
 }
 
+void TarCopy::reap_finished_threads() {
+	vector<sCopyThread*> to_join;
+	copy_threads_lock();
+	for(vector<sCopyThread*>::iterator iter = copy_threads.begin(); iter != copy_threads.end();) {
+		if((*iter)->finished) {
+			to_join.push_back(*iter);
+			iter = copy_threads.erase(iter);
+		} else {
+			++iter;
+		}
+	}
+	copy_threads_unlock();
+	for(size_t i = 0; i < to_join.size(); i++) {
+		pthread_join(to_join[i]->thread, NULL);
+		delete to_join[i];
+	}
+}
+
 void TarCopy::stop_threads() {
 	stop = true;
-	while(copy_threads.size()) {
-		USLEEP(100000);
+	vector<sCopyThread*> to_join;
+	copy_threads_lock();
+	to_join.swap(copy_threads);
+	copy_threads_unlock();
+	for(size_t i = 0; i < to_join.size(); i++) {
+		pthread_join(to_join[i]->thread, NULL);
+		delete to_join[i];
 	}
 }
 
@@ -2418,14 +2669,28 @@ void TarCopy::start_thread() {
 	if(is_terminating() || stop) {
 		return;
 	}
+	reap_finished_threads();
 	copy_threads_lock();
+	if(is_terminating() || stop) {
+		copy_threads_unlock();
+		return;
+	}
 	tar_queue_lock();
-	if(copy_threads.size() < max_threads && tar_queue.size()) {
+	unsigned active_threads = 0;
+	for(size_t i = 0; i < copy_threads.size(); i++) {
+		if(!copy_threads[i]->finished) {
+			++active_threads;
+		}
+	}
+	if(active_threads < max_threads && tar_queue.size()) {
 		sCopyThread *copy_thread = new FILE_LINE(0) sCopyThread();
-		copy_threads.push_back(copy_thread);
 		copy_thread->me = this;
-		vm_pthread_create_autodestroy("tar copy",
-					      &copy_thread->thread, NULL, &TarCopy::thread_fce, copy_thread, __FILE__, __LINE__);
+		copy_threads.push_back(copy_thread);
+		if(vm_pthread_create("tar copy",
+				     &copy_thread->thread, NULL, &TarCopy::thread_fce, copy_thread, __FILE__, __LINE__) != 0) {
+			copy_threads.pop_back();
+			delete copy_thread;
+		}
 	}
 	tar_queue_unlock();
 	copy_threads_unlock();
@@ -2454,24 +2719,45 @@ void TarCopy::thread_fce(sCopyThread *copy_thread) {
 				break;
 			}
 		} else {
-			break;
+			// Re-check queue atomically with marking finished so addTar()/start_thread() cannot miss a wakeup
+			copy_threads_lock();
+			tar_queue_lock();
+			if(!is_terminating() && !stop && tar_queue.size()) {
+				tar = tar_queue.front();
+				tar_queue.pop_front();
+				tar_queue_unlock();
+				copy_threads_unlock();
+				if(!copy(tar.filePathName)) {
+					tar_queue_lock();
+					tar_queue.push_front(tar);
+					tar_queue_unlock();
+					break;
+				}
+				continue;
+			}
+			copy_thread->finished = true;
+			tar_queue_unlock();
+			copy_threads_unlock();
+			return;
 		}
 	}
 	copy_threads_lock();
-	for(vector<sCopyThread*>::iterator iter = copy_threads.begin(); iter != copy_threads.end(); iter++) {
-		if((*iter)->tid == copy_thread->tid) {
-			copy_threads.erase(iter);
-			break;
-		}
-	}
+	copy_thread->finished = true;
 	copy_threads_unlock();
-	delete copy_thread;
 }
 
 bool TarCopy::copy(string src_filePathName) {
+	bool stripPrefix = false;
+	if(!trimSrcPath.empty() && src_filePathName.length() > trimSrcPath.length() &&
+	   !strncmp(src_filePathName.c_str(), trimSrcPath.c_str(), trimSrcPath.length())) {
+		if(trimSrcPath[trimSrcPath.length() - 1] == '/' ||
+		   src_filePathName[trimSrcPath.length()] == '/') {
+			stripPrefix = true;
+		}
+	}
 	string dst_filePathName = 
 		destinationPath +
-		(!trimSrcPath.empty() && !strncasecmp(src_filePathName.c_str(), trimSrcPath.c_str(), trimSrcPath.length()) ? 
+		(stripPrefix ?
 		  src_filePathName.substr(trimSrcPath.length()) : 
 		  src_filePathName);
 	return(copy(src_filePathName, dst_filePathName));
@@ -2485,32 +2771,41 @@ bool TarCopy::copy(string src_filePathName, string dst_filePathName) {
 	}
 	int64_t rslt_copy = copy_file(src_filePathName.c_str(),
 				      move ? dst_filePathName_tmp.c_str() : dst_filePathName.c_str(),
-				      move, true, &syserror);
+				      false, true, &syserror);
+	bool rename_ok = true;
+	if(move) {
+		if(rslt_copy >= 0) {
+			if(rename(dst_filePathName_tmp.c_str(), dst_filePathName.c_str()) == 0) {
+				unlink(src_filePathName.c_str());
+			} else {
+				int rename_errno = errno;
+				unlink(dst_filePathName_tmp.c_str());
+				rename_ok = false;
+				syserror = string("rename failed (errno ") + intToString(rename_errno) + ")";
+			}
+		} else if(rslt_copy != _copyfile_src_missing) {
+			unlink(dst_filePathName_tmp.c_str());
+		}
+	}
 	syslog(LOG_NOTICE, "tar %s %s : %s -> %s",
 	       move ? 
 		"move" : 
 		"copy",
-	       rslt_copy >= 0 ? 
+	       (rslt_copy >= 0 && rename_ok) ?
 		"success" : 
-		("failed (" + copy_file_err_type_str(rslt_copy) + (!syserror.empty() ? ", error: " + syserror : "") + ")").c_str(),
+		("failed (" + (rslt_copy < 0 ? copy_file_err_type_str(rslt_copy) : string("rename")) + (!syserror.empty() ? ", error: " + syserror : "") + ")").c_str(),
 	       src_filePathName.c_str(),
 	       dst_filePathName.c_str());
-	if(rslt_copy >= 0 && move) {
-		if(file_exists(dst_filePathName)) {
-			unlink(dst_filePathName.c_str());
-		}
-		rename(dst_filePathName_tmp.c_str(), dst_filePathName.c_str());
-	}
-	return(rslt_copy >= 0 || rslt_copy == _copyfile_src_missing);
+	return((rslt_copy >= 0 && rename_ok) || rslt_copy == _copyfile_src_missing);
 }
 
 int untar_gui(const char *args) {
 	char tarFile[1024] = "";
 	char destFile[1024] = "";
 	char outputFile[1024] = "";
-	char tarPos[100 * 1024];
+	char tarPos[100 * 1024] = "";
 	
-	if(sscanf(args, "%s %s %s %s", tarFile, destFile, tarPos, outputFile) != 4) {
+	if(sscanf(args, "%1023s %1023s %102399s %1023s", tarFile, destFile, tarPos, outputFile) != 4) {
 		cerr << "untar: bad arguments" << endl;
 		return(1);
 	}
@@ -2537,13 +2832,19 @@ int untar_gui(const char *args) {
 		tar.tar_read_check_exists();
 	}
 	string destFile_conv = destFile;
-	prepare_string_to_filename((char*)destFile_conv.c_str());
+	prepare_string_to_filename(&destFile_conv);
 	tar.tar_read(destFile_conv.c_str(), 0, NULL, tarPos);
+	bool writeError = false;
 	if(outputFileHandle) {
-		fclose(outputFileHandle);
+		if(ferror(outputFileHandle)) {
+			writeError = true;
+		}
+		if(fclose(outputFileHandle) != 0) {
+			writeError = true;
+		}
 	}
 	
-	return(0);
+	return(tar.isReadError() || writeError ? 1 : 0);
  
 }
 
@@ -2551,13 +2852,21 @@ class c_unlzo_gui_compress_to_gzip : public CompressStream_baseEv {
 public:
 	c_unlzo_gui_compress_to_gzip(FILE *outputFileHandle) {
 		this->outputFileHandle = outputFileHandle;
+		this->writeError = false;
 	}
 	bool compress_ev(char *data, u_int32_t len, u_int32_t /*decompress_len*/, bool /*format_data*/) {
-		fwrite(data, 1, len, outputFileHandle);
+		if(len && fwrite(data, 1, len, outputFileHandle) != len) {
+			this->writeError = true;
+			return(false);
+		}
 		return(true);
+	}
+	bool hasWriteError() const {
+		return(this->writeError);
 	}
 private:
 	FILE *outputFileHandle;
+	bool writeError;
 };
 
 class c_unlzo_gui_decompress_from_lzo : public CompressStream_baseEv {
@@ -2568,8 +2877,7 @@ public:
 		this->unlzo_gui_compress_to_gzip = unlzo_gui_compress_to_gzip;
 	}
 	bool decompress_ev(char *data, u_int32_t len) {
-		compressStreamToGzip->compress(data, len, false, unlzo_gui_compress_to_gzip);
-		return(true);
+		return(compressStreamToGzip->compress(data, len, false, unlzo_gui_compress_to_gzip));
 	}
 private:
 	CompressStream *compressStreamToGzip;
@@ -2580,7 +2888,7 @@ int unlzo_gui(const char *args) {
 	char lzoFile[1024] = "";
 	char outputFile[1024] = "";
 	
-	if(sscanf(args, "%s %s", lzoFile, outputFile) != 2) {
+	if(sscanf(args, "%1023s %1023s", lzoFile, outputFile) != 2) {
 		cerr << "unlzo: bad arguments" << endl;
 		return(1);
 	}
@@ -2608,21 +2916,34 @@ int unlzo_gui(const char *args) {
 		char buff[1024 * 8];
 		size_t readSize = fread(buff, 1, sizeof(buff), lzoFileHandle);
 		if(readSize) {
-			decompressStreamFromLzo->decompress(buff, readSize, 0, false, unlzo_gui_decompress_from_lzo);
+			if(!decompressStreamFromLzo->decompress(buff, readSize, 0, false, unlzo_gui_decompress_from_lzo)) {
+				break;
+			}
 		} else {
 			break;
 		}
 	}
-	decompressStreamFromLzo->decompress(NULL, 0, 0, true, unlzo_gui_decompress_from_lzo);
-	compressStreamToGzip->compress(NULL, 0, true, unlzo_gui_compress_to_gzip);
+	bool hadError = ferror(lzoFileHandle) != 0;
+	if(!hadError && !decompressStreamFromLzo->isError() && !compressStreamToGzip->isError()) {
+		decompressStreamFromLzo->decompress(NULL, 0, 0, true, unlzo_gui_decompress_from_lzo);
+		compressStreamToGzip->compress(NULL, 0, true, unlzo_gui_compress_to_gzip);
+	}
+	if(decompressStreamFromLzo->isError() || compressStreamToGzip->isError() || unlzo_gui_compress_to_gzip->hasWriteError()) {
+		hadError = true;
+	}
 	delete unlzo_gui_decompress_from_lzo;
 	delete unlzo_gui_compress_to_gzip;
 	delete decompressStreamFromLzo;
 	delete compressStreamToGzip;
 	fclose(lzoFileHandle);
-	fclose(outputFileHandle);
+	if(ferror(outputFileHandle)) {
+		hadError = true;
+	}
+	if(fclose(outputFileHandle) != 0) {
+		hadError = true;
+	}
 	
-	return(0);
+	return(hadError ? 1 : 0);
 }
 
 bool flushTar(const char *tarName) {

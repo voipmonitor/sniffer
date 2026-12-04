@@ -79,24 +79,27 @@ public:
 		return(typeCompress == compress_na ||
 		       typeCompress == zip ||
 		       typeCompress == gzip ||
-		       typeCompress == lzma);
+		       typeCompress == lzma ||
+		       typeCompress == zstd);
 	}
 	void setError(const char *errorString) {
 		if(errorString && *errorString) {
 			this->errorString = errorString;
+			this->hasError = true;
 		}
 	}
 	void setError(string errorString) {
 		setError(errorString.c_str());
 	}
 	bool isOk() {
-		return(errorString.empty());
+		return(!this->hasError);
 	}
 	bool isError() {
-		return(!errorString.empty());
+		return(this->hasError);
 	}
 	void clearError() {
 		errorString = "";
+		this->hasError = false;
 	}
 	string getErrorString() {
 		return(errorString);
@@ -136,6 +139,9 @@ private:
 	LZ4_stream_t *lz4Stream;
 	LZ4_streamDecode_t *lz4StreamDecode;
 	class SimpleBuffer *lz4DecompressData;
+	char *lz4DictBuffer;
+	char *lz4DecodeDictBuffer;
+	int lz4DecodeDictSize;
 	#endif //HAVE_LIBLZ4
 	#ifdef HAVE_LIBLZO
 	u_char *lzoWrkmem;
@@ -144,11 +150,15 @@ private:
 	#endif //HAVE_LIBLZO
 	class SimpleBuffer *snappyDecompressData;
 	string errorString;
+	volatile bool hasError;
 	int compressLevel;
 	int compressZstdStrategy;
 	bool autoPrefixFile;
 	bool forceStream;
-	u_int32_t processed_len;
+	bool compressFinished;
+	bool decompressFinished;
+	bool decompressPrefixChecked;
+	u_int64_t processed_len;
 	Mgmt_params *sendParameters;
 friend class ChunkBuffer;
 };
@@ -215,10 +225,20 @@ public:
 	};
 	struct sChunkIterateCompleteBufferInfo {
 		sChunkIterateCompleteBufferInfo() {
+			buffer = NULL;
 			init();
 		}
-		void init() {
+		~sChunkIterateCompleteBufferInfo() {
+			freeBuffer();
+		}
+		void freeBuffer() {
+			if(buffer && buffer != (char*)&chunkLenBuff) {
+				delete [] buffer;
+			}
 			buffer = NULL;
+		}
+		void init() {
+			freeBuffer();
 			bufferLen = 0;
 			bufferPos = 0;
 			counter = 0;
@@ -236,7 +256,7 @@ public:
 		u_int32_t counter;
 		sChunkLen chunkLen;
 		sChunkLen chunkLenBuff;
-		u_int32_t allPos;
+		u_int64_t allPos;
 		u_int32_t chunkPos;
 		u_int32_t chunkIndex;
 	};
@@ -270,14 +290,16 @@ public:
 	bool isDecompressError() {
 		return(decompressError);
 	}
-	u_int32_t getLen() {
+	u_int64_t getLen() {
 		return(this->compressStream ? compress_orig_data_len : len);
 	}
-	u_int32_t getChunkIterateProceedLen() {
+	u_int64_t getChunkIterateProceedLen() {
 		return(this->chunkIterateProceedLen);
 	}
-	u_int32_t getChunkIterateLenForProceed() {
-		return((this->compressStream ? compress_orig_data_len : len) - this->chunkIterateProceedLen);
+	u_int64_t getChunkIterateLenForProceed() {
+		u_int64_t curLen = this->compressStream ? compress_orig_data_len : len;
+		u_int64_t procLen = this->chunkIterateProceedLen;
+		return(curLen > procLen ? curLen - procLen : 0);
 	}
 	unsigned int getLastAddTime() {
 		return(last_add_time);
@@ -296,9 +318,9 @@ public:
 	}
 	virtual bool compress_ev(char *data, u_int32_t len, u_int32_t decompress_len, bool format_data = false);
 	virtual bool decompress_ev(char *data, u_int32_t len);
-	void chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bool freeChunks = false, bool enableContinue = false, u_int32_t limitLength = 0);
+	void chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bool freeChunks = false, bool enableContinue = false, u_int64_t limitLength = 0);
 	bool allChunksIsEmpty();
-	u_int32_t getChunkIterateSafeLimitLength(u_int32_t limitLength);
+	u_int64_t getChunkIterateSafeLimitLength(u_int64_t limitLength, bool isClosed = false);
 	void forceCreateNewEmptyChunk();
 	void lock_chunkBuffer() {
 		__SYNC_LOCK(this->_sync_chunkBuffer);
@@ -314,8 +336,21 @@ public:
 	}
 	void addTarPosInCall(u_int64_t pos);
 	bool isFull() {
+		if(this->decompressError) {
+			return(false);
+		}
+		if(this->compressStream && this->compressStream->isNativeStream()) {
+			return(false);
+		}
 		extern int opt_pcap_dump_tar_chunkbuffer_max_kb;
-		return(this->chunk_buffer_size > (unsigned)opt_pcap_dump_tar_chunkbuffer_max_kb * 1024);
+		if(opt_pcap_dump_tar_chunkbuffer_max_kb <= 0) {
+			return(false);
+		}
+		u_int64_t maxBytes = (u_int64_t)opt_pcap_dump_tar_chunkbuffer_max_kb * 1024ULL;
+		if(this->chunk_fix_len && maxBytes < this->chunk_fix_len) {
+			maxBytes = this->chunk_fix_len;
+		}
+		return(this->chunk_buffer_size > maxBytes);
 	}
 	static u_int64_t getChunkBuffersSumsize() {
 		return(chunk_buffers_sumsize);
@@ -363,17 +398,17 @@ private:
 	string fbasename;
 	list<sChunk> chunkBuffer;
 	volatile unsigned int chunkBuffer_countItems;
-	volatile u_int32_t len;
+	volatile u_int64_t len;
 	u_int32_t chunk_fix_len;
-	volatile u_int32_t compress_orig_data_len;
+	volatile u_int64_t compress_orig_data_len;
 	sChunk *lastChunk;
 	CompressStream *compressStream;
 	ChunkBuffer_baseIterate *decompress_chunkbufferIterateEv;
-	u_int32_t decompress_pos;
+	u_int64_t decompress_pos;
 	sChunkIterateCompleteBufferInfo chunkIterateCompleteBufferInfo;
-	volatile u_int32_t chunkIterateProceedLen;
+	volatile u_int64_t chunkIterateProceedLen;
 	volatile bool closed;
-	bool decompressError;
+	volatile bool decompressError;
 	volatile int _sync_chunkBuffer;
 	volatile int _sync_compress;
 	unsigned int last_add_time;

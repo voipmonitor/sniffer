@@ -598,7 +598,19 @@ int64_t copy_file(const char *src, const char *dst, bool move, bool auto_create_
 	}
 		
 	/* Stat the input file to obtain its size. */
-	fstat (read_fd, &stat_buf);
+	if(fstat (read_fd, &stat_buf) != 0) {
+		char buf[4092];
+		const char *errstr = strerror_r(errno, buf, sizeof(buf));
+		if(!errstr || !errstr[0]) {
+			errstr = "unknown error";
+		}
+		syslog(LOG_ERR, "Cannot stat file [%s] error[%s]\n", src, errstr);
+		if(syserror) {
+			*syserror = errstr;
+		}
+		close(read_fd);
+		return(_copyfile_src_open_failed);
+	}
 	/*
 As you can see we are calling fdatasync right before calling posix_fadvise, this makes sure that all data associated with the file handle has been committed to disk. This is not done because there is any danger of loosing data. But it makes sure that that the posix_fadvise has an effect. Since the posix_fadvise function is advisory, the OS will simply ignore it, if it can not comply. At least with Linux, the effect of calling posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED) is immediate. This means if you write a file and call posix_fadvise right after writing a chunk of data, it will probably have no effect at all since the data in question has not been committed to disk yet, and therefore can not be released from cache.
 	*/
@@ -610,17 +622,15 @@ As you can see we are calling fdatasync right before calling posix_fadvise, this
 	/* Open the output file for writing, with the same permissions as the source file. */
 	for(int passOpen = 0; passOpen < 2; passOpen++) {
 		if(passOpen == 1) {
-			char *pointToLastDirSeparator = strrchr((char*)dst, '/');
-			if(pointToLastDirSeparator) {
-				*pointToLastDirSeparator = 0;
-				mkdir_r(dst, 0777);
-				*pointToLastDirSeparator = '/';
+			const char *pointToLastDirSeparator = strrchr(dst, '/');
+			if(pointToLastDirSeparator && pointToLastDirSeparator > dst) {
+				mkdir_r(string(dst, pointToLastDirSeparator - dst), 0777);
 			} else {
 				break;
 			}
 		}
-		write_fd = open (dst, O_WRONLY | O_CREAT, stat_buf.st_mode);
-		if(write_fd > 0 || !auto_create_dst_dir) {
+		write_fd = open (dst, O_WRONLY | O_CREAT | O_TRUNC, stat_buf.st_mode);
+		if(write_fd >= 0 || !auto_create_dst_dir) {
 			break;
 		}
 	}
@@ -647,17 +657,24 @@ As you can see we are calling fdatasync right before calling posix_fadvise, this
 #ifndef FREEBSD
 	off_t offset = 0;
 	ssize_t sendfile_result = 0;
+	int sendfile_errno = 0;
 	while(offset < stat_buf.st_size) {
-		sendfile_result = sendfile(write_fd, read_fd, &offset, stat_buf.st_size);
+		sendfile_result = sendfile(write_fd, read_fd, &offset, (size_t)(stat_buf.st_size - offset));
+		if(sendfile_result < 0 && errno == EINTR) {
+			continue;
+		}
 		if(sendfile_result <= 0) {
+			if(sendfile_result < 0) {
+				sendfile_errno = errno;
+			}
 			break;
 		}
 	}
 	if(offset == stat_buf.st_size) {
 		bytestransfered = stat_buf.st_size;
-	} else if(sendfile_result < 0) {
+	} else if(sendfile_result < 0 && sendfile_errno != EINVAL && sendfile_errno != ENOSYS && sendfile_errno != EOPNOTSUPP) {
 		char buf[4092];
-		const char *errstr = strerror_r(errno, buf, sizeof(buf));
+		const char *errstr = strerror_r(sendfile_errno, buf, sizeof(buf));
 		if(!errstr || !errstr[0]) {
 			errstr = "unknown error";
 		}
@@ -672,6 +689,25 @@ As you can see we are calling fdatasync right before calling posix_fadvise, this
 #endif
 	if(bytestransfered == -1) {
 		bytestransfered = 0;
+#ifndef FREEBSD
+		if(offset > 0) {
+			if(lseek(read_fd, offset, SEEK_SET) == (off_t)-1) {
+				char errbuf[4092];
+				const char *errstr = strerror_r(errno, errbuf, sizeof(errbuf));
+				if(!errstr || !errstr[0]) {
+					errstr = "unknown error";
+				}
+				syslog(LOG_ERR, "lseek failed src[%s] error[%s]", src, errstr);
+				if(syserror) {
+					*syserror = errstr;
+				}
+				close(read_fd);
+				close(write_fd);
+				return(_copyfile_dst_write_failed);
+			}
+			bytestransfered = offset;
+		}
+#endif
 		if(renamedebug) {
 			syslog(LOG_ERR, "sendfile failed src[%s]", src);
 			
@@ -679,33 +715,76 @@ As you can see we are calling fdatasync right before calling posix_fadvise, this
 		// fall back to portable way if sendfile fails 
 		char buf[8192];	// if this is 8kb it will stay in L1 cache on most CPUs. Dont know if higher buffer is better for sequential write	
 		ssize_t result;
-		int res;
 		while (1) {
-			result = read(read_fd, &buf[0], sizeof(buf));
-			if (!result) break;
-			res = write(write_fd, &buf[0], result);
-			if(res == -1) {
-				char buf[4092];
-				const char *errstr = strerror_r(errno, buf, sizeof(buf));
+			do {
+				result = read(read_fd, &buf[0], sizeof(buf));
+			} while(result < 0 && errno == EINTR);
+			if(result == 0) {
+				break;
+			}
+			if(result < 0) {
+				char errbuf[4092];
+				const char *errstr = strerror_r(errno, errbuf, sizeof(errbuf));
 				if(!errstr || !errstr[0]) {
 					errstr = "unknown error";
 				}
-				syslog(LOG_ERR, "write failed src[%s] error[%s]", src, errstr);
+				syslog(LOG_ERR, "read failed src[%s] error[%s]", src, errstr);
 				if(syserror) {
 					*syserror = errstr;
 				}
-				bytestransfered = -1;
 				close (read_fd);
 				close (write_fd);
 				return(_copyfile_dst_write_failed);
 			}
-			bytestransfered += res;
+			ssize_t written = 0;
+			while(written < result) {
+				ssize_t res = write(write_fd, &buf[0] + written, (size_t)(result - written));
+				if(res < 0) {
+					if(errno == EINTR) {
+						continue;
+					}
+					char errbuf[4092];
+					const char *errstr = strerror_r(errno, errbuf, sizeof(errbuf));
+					if(!errstr || !errstr[0]) {
+						errstr = "unknown error";
+					}
+					syslog(LOG_ERR, "write failed src[%s] error[%s]", src, errstr);
+					if(syserror) {
+						*syserror = errstr;
+					}
+					close (read_fd);
+					close (write_fd);
+					return(_copyfile_dst_write_failed);
+				}
+				if(res == 0) {
+					syslog(LOG_ERR, "write failed src[%s] error[zero-byte write]", src);
+					if(syserror) {
+						*syserror = "zero-byte write";
+					}
+					close (read_fd);
+					close (write_fd);
+					return(_copyfile_dst_write_failed);
+				}
+				written += res;
+				bytestransfered += res;
+			}
 		}
 	}
 	
 	/* clean */
 	close (read_fd);
-	close (write_fd);
+	if(close (write_fd) != 0) {
+		char errbuf[4092];
+		const char *errstr = strerror_r(errno, errbuf, sizeof(errbuf));
+		if(!errstr || !errstr[0]) {
+			errstr = "unknown error";
+		}
+		syslog(LOG_ERR, "close failed dst[%s] error[%s]", dst, errstr);
+		if(syserror) {
+			*syserror = errstr;
+		}
+		return(_copyfile_dst_write_failed);
+	}
 	if(move) {
 		unlink(src);
 	}
@@ -6314,11 +6393,9 @@ bool FileZipHandler::_open_write() {
 	}
 	for(int passOpen = 0; passOpen < 2; passOpen++) {
 		if(passOpen == 1) {
-			char *pointToLastDirSeparator = strrchr((char*)fileName.c_str(), '/');
-			if(pointToLastDirSeparator) {
-				*pointToLastDirSeparator = 0;
-				mkdir_r(fileName.c_str(), permission_dir, this->uid, this->gid);
-				*pointToLastDirSeparator = '/';
+			size_t posLastDirSeparator = fileName.rfind('/');
+			if(posLastDirSeparator != string::npos && posLastDirSeparator > 0) {
+				mkdir_r(fileName.substr(0, posLastDirSeparator), permission_dir, this->uid, this->gid);
 			} else {
 				break;
 			}
@@ -8838,7 +8915,7 @@ void SensorsMap::fillSensors(SqlDb *sqlDb) {
 			data.table_id = atoi(row["id"].c_str());
 			data.name = row["name"];
 			data.name_file = row["name"];
-			prepare_string_to_filename((char*)data.name_file.c_str(), data.name_file.length());
+			prepare_string_to_filename(&data.name_file);
 			data.name_announced = false;
 			sensors_new[idSensor] = data;
 		}
@@ -8870,7 +8947,7 @@ void SensorsMap::setSensorName(int sensorId, const char *sensorName) {
 	sSensorData &data = sensors[sensorId];
 	data.name = sensorName;
 	data.name_file = sensorName;
-	prepare_string_to_filename((char*)data.name_file.c_str(), data.name_file.length());
+	prepare_string_to_filename(&data.name_file);
 	data.name_announced = true;
 	unlock();
 }
@@ -8929,7 +9006,7 @@ void prepare_string_to_filename(char *str, unsigned int str_length) {
 	for(unsigned int i = 0; i < str_length; i++) {
 		if(strchr(opt_convert_char, str[i]) || 
 		   !(str[i] == ':' || str[i] == '-' || str[i] == '.' || str[i] == '@' || 
-		     isalnum(str[i]))) {
+		     isalnum((unsigned char)str[i]))) {
 			str[i] = '_';
 		}
 	}

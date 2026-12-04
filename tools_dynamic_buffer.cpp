@@ -40,6 +40,9 @@ CompressStream::CompressStream(eTypeCompress typeCompress, u_int32_t compressBuf
 	this->lz4Stream = NULL;
 	this->lz4StreamDecode = NULL;
 	this->lz4DecompressData = NULL;
+	this->lz4DictBuffer = NULL;
+	this->lz4DecodeDictBuffer = NULL;
+	this->lz4DecodeDictSize = 0;
 	#endif //HAVE_LIBLZ4
 	#ifdef HAVE_LIBLZO
 	this->lzoWrkmem = NULL;
@@ -47,10 +50,14 @@ CompressStream::CompressStream(eTypeCompress typeCompress, u_int32_t compressBuf
 	this->lzoDecompressData = NULL;
 	#endif //HAVE_LIBLZO
 	this->snappyDecompressData = NULL;
+	this->hasError = false;
 	this->compressLevel = INT_MIN;
 	this->compressZstdStrategy = INT_MIN;
 	this->autoPrefixFile = false;
 	this->forceStream = false;
+	this->compressFinished = false;
+	this->decompressFinished = false;
+	this->decompressPrefixChecked = false;
 	this->processed_len = 0;
 	this->sendParameters = NULL;
 }
@@ -97,7 +104,8 @@ void CompressStream::initCompress() {
 			     deflateInit2(this->zipStream, zipLevel, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY)) == Z_OK) {
 				createCompressBuffer();
 			} else {
-				deflateEnd(this->zipStream);
+				delete this->zipStream;
+				this->zipStream = NULL;
 				this->setError("zip initialize failed");
 				break;
 			}
@@ -108,17 +116,22 @@ void CompressStream::initCompress() {
 		if(!this->lzmaStream) {
 			this->lzmaStream = new FILE_LINE(40002) lzma_stream;
 			memset_heapsafe(this->lzmaStream, 0, sizeof(lzma_stream));
-			int lzmaLevel = this->compressLevel != INT_MIN ? this->compressLevel : LZMA_PRESET_DEFAULT;
+			uint32_t lzmaLevel = this->compressLevel != INT_MIN && this->compressLevel >= 0 ? (uint32_t)this->compressLevel : LZMA_PRESET_DEFAULT;
 			int ret = lzma_easy_encoder(this->lzmaStream, lzmaLevel, LZMA_CHECK_CRC64);
 			if(ret == LZMA_OK) {
 				createCompressBuffer();
 			} else {
+				lzma_end(this->lzmaStream);
+				delete this->lzmaStream;
+				this->lzmaStream = NULL;
 				char error[1024];
 				snprintf(error, sizeof(error), "lzma_easy_encoder error: %d", (int) ret);
 				this->setError(error);
 				break;
 			}
 		}
+		#else
+		this->setError("lzma compress not supported");
 		#endif
 		break;
 	case zstd:
@@ -128,10 +141,10 @@ void CompressStream::initCompress() {
 			if(this->zstdCtx) {
 				int zstdLevel = this->compressLevel != INT_MIN ? this->compressLevel : ZSTD_CLEVEL_DEFAULT;
 				int zstdStrategy = this->compressZstdStrategy != INT_MIN ? this->compressZstdStrategy : 0;
-				int rslt;
+				size_t rslt;
 				rslt = ZSTD_CCtx_setParameter(this->zstdCtx, ZSTD_c_strategy, zstdStrategy);
 				if(ZSTD_isError(rslt)) {
-					syslog(LOG_NOTICE, "bad zstd strategy %i", ZSTD_fast);
+					syslog(LOG_NOTICE, "bad zstd strategy %i", zstdStrategy);
 				}
 				rslt = ZSTD_CCtx_setParameter(this->zstdCtx, ZSTD_c_compressionLevel, zstdLevel);
 				if(ZSTD_isError(rslt)) {
@@ -166,6 +179,13 @@ void CompressStream::initCompress() {
 		#ifdef HAVE_LIBLZ4
 		if(!this->lz4Stream) {
 			this->lz4Stream = LZ4_createStream();
+			if(!this->lz4Stream) {
+				this->setError("lz4 initialize failed");
+				break;
+			}
+			if(!this->lz4DictBuffer) {
+				this->lz4DictBuffer = new FILE_LINE(40010) char[65536];
+			}
 			createCompressBuffer();
 		}
 		#endif //HAVE_LIBLZ4
@@ -193,7 +213,8 @@ void CompressStream::initDecompress(u_int32_t dataLen) {
 			     inflateInit2(this->zipStreamDecompress, MAX_WBITS + 16)) == Z_OK) {
 				createDecompressBuffer(this->decompressBufferLength);
 			} else {
-				inflateEnd(this->zipStreamDecompress);
+				delete this->zipStreamDecompress;
+				this->zipStreamDecompress = NULL;
 				this->setError("unzip initialize failed");
 			}
 		}
@@ -207,11 +228,16 @@ void CompressStream::initDecompress(u_int32_t dataLen) {
 			if(ret == LZMA_OK) {
 				createDecompressBuffer(this->decompressBufferLength);
 			} else {
+				lzma_end(this->lzmaStreamDecompress);
+				delete this->lzmaStreamDecompress;
+				this->lzmaStreamDecompress = NULL;
 				char error[1024];
 				snprintf(error, sizeof(error), "lzma_stream_decoder error: %d", (int) ret);
 				this->setError(error);
 			}
 		}
+		#else
+		this->setError("lzma decompress not supported");
 		#endif
 		break;
 	case zstd:
@@ -255,6 +281,14 @@ void CompressStream::initDecompress(u_int32_t dataLen) {
 		#ifdef HAVE_LIBLZ4
 		if(!this->lz4StreamDecode) {
 			this->lz4StreamDecode = LZ4_createStreamDecode();
+			if(!this->lz4StreamDecode) {
+				this->setError("lz4 decompress initialize failed");
+				break;
+			}
+			if(!this->lz4DecodeDictBuffer) {
+				this->lz4DecodeDictBuffer = new FILE_LINE(40012) char[65536];
+				this->lz4DecodeDictSize = 0;
+			}
 		}
 		createDecompressBuffer(dataLen);
 		#endif //HAVE_LIBLZ4
@@ -294,11 +328,16 @@ void CompressStream::termCompress() {
 		LZ4_freeStream(this->lz4Stream);
 		this->lz4Stream = NULL;
 	}
+	if(this->lz4DictBuffer) {
+		delete [] this->lz4DictBuffer;
+		this->lz4DictBuffer = NULL;
+	}
 	#endif //ifdef HAVE_LIBLZ4
 	if(this->compressBuffer) {
 		delete [] this->compressBuffer;
 		this->compressBuffer = NULL;
 	}
+	this->compressFinished = false;
 }
 
 void CompressStream::termDecompress() {
@@ -343,43 +382,62 @@ void CompressStream::termDecompress() {
 		LZ4_freeStreamDecode(this->lz4StreamDecode);
 		this->lz4StreamDecode = NULL;
 	}
+	if(this->lz4DecodeDictBuffer) {
+		delete [] this->lz4DecodeDictBuffer;
+		this->lz4DecodeDictBuffer = NULL;
+		this->lz4DecodeDictSize = 0;
+	}
 	#endif //HAVE_LIBLZ4
 	if(this->decompressBuffer) {
 		delete [] this->decompressBuffer;
 		this->decompressBuffer = NULL;
 	}
+	this->decompressFinished = false;
+	this->decompressPrefixChecked = false;
 }
 
 bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStream_baseEv *baseEv) {
 	if(this->isError()) {
 		return(false);
 	}
+	if(!len && flush && this->compressFinished) {
+		return(true);
+	}
 	if(!(len || (flush && this->processed_len))) {
 		return(true);
 	}
 	switch(this->typeCompress) {
 	case compress_na:
-		if(!baseEv->compress_ev(data, len, len)) {
-			this->setError("compress_ev failed");
-			return(false);
+		if(len) {
+			if(!baseEv->compress_ev(data, len, len)) {
+				this->setError("compress_ev failed");
+				return(false);
+			}
+			this->processed_len += len;
 		}
 		break;
 	case zip: 
 	case gzip: {
 		if(!this->zipStream) {
 			this->initCompress();
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		this->zipStream->avail_in = len;
 		this->zipStream->next_in = (unsigned char*)data;
+		int deflateRslt = Z_OK;
 		do {
 			this->zipStream->avail_out = this->compressBufferLength;
 			this->zipStream->next_out = (unsigned char*)this->compressBuffer;
-			int deflateRslt = deflate(this->zipStream, flush ? Z_FINISH : Z_NO_FLUSH);
+			deflateRslt = deflate(this->zipStream, flush ? Z_FINISH : Z_NO_FLUSH);
 			if(deflateRslt == Z_OK || deflateRslt == Z_STREAM_END) {
-				int have = this->compressBufferLength - this->zipStream->avail_out;
-				if(!baseEv->compress_ev(this->compressBuffer, have, 0)) {
-					this->setError("zip compress_ev failed");
-					return(false);
+				u_int32_t have = this->compressBufferLength - this->zipStream->avail_out;
+				if(have > 0) {
+					if(!baseEv->compress_ev(this->compressBuffer, have, 0)) {
+						this->setError("zip compress_ev failed");
+						return(false);
+					}
 				}
 			} else {
 				this->setError(string("zip compress failed") + 
@@ -388,39 +446,59 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 						 ""));
 				return(false);
 			}
-		} while(this->zipStream->avail_out == 0);
+		} while(deflateRslt == Z_OK && (this->zipStream->avail_out == 0 || flush));
 		this->processed_len += len;
+		if(flush) {
+			this->compressFinished = true;
+		}
 		}
 		break;
 	case lzma:
 		#ifdef HAVE_LIBLZMA
 		if(!this->lzmaStream) {
 			this->initCompress();
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		this->lzmaStream->avail_in = len;
 		this->lzmaStream->next_in = (unsigned char*)data;
+		{
+		int rslt = LZMA_OK;
 		do {
 			this->lzmaStream->avail_out = this->compressBufferLength;
 			this->lzmaStream->next_out = (unsigned char*)this->compressBuffer;
-			int rslt = lzma_code(this->lzmaStream, flush ? LZMA_FINISH : LZMA_RUN);
+			rslt = lzma_code(this->lzmaStream, flush ? LZMA_FINISH : LZMA_RUN);
 			if(rslt == LZMA_OK || rslt == LZMA_STREAM_END) {
-				int have = this->compressBufferLength - this->zipStream->avail_out;
-				if(!baseEv->compress_ev(this->compressBuffer, have, 0)) {
-					this->setError("lzma compress_ev failed");
-					return(false);
+				u_int32_t have = this->compressBufferLength - this->lzmaStream->avail_out;
+				if(have > 0) {
+					if(!baseEv->compress_ev(this->compressBuffer, have, 0)) {
+						this->setError("lzma compress_ev failed");
+						return(false);
+					}
 				}
 			} else {
 				this->setError("lzma compress failed");
 				return(false);
 			}
-		} while(this->lzmaStream->avail_out == 0);
+		} while(rslt == LZMA_OK && (this->lzmaStream->avail_out == 0 || flush));
+		}
 		this->processed_len += len;
+		if(flush) {
+			this->compressFinished = true;
+		}
+		#else
+		this->setError("lzma compress not supported");
+		return(false);
 		#endif
 		break;
 	case zstd:
 		#ifdef HAVE_LIBZSTD
 		if(!this->zstdCtx) {
 			this->initCompress();
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		{
 		ZSTD_inBuffer inBuffer = { data, len, 0 };
@@ -442,11 +520,17 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 		} while(flush ? remaining : inBuffer.pos < inBuffer.size);
 		}
 		this->processed_len += len;
+		if(flush) {
+			this->compressFinished = true;
+		}
 		#endif
 		break;
 	case snappy: {
 		if(!this->compressBuffer) {
 			this->initCompress();
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		size_t chunk_offset = 0;
 		while(chunk_offset < len) {
@@ -464,14 +548,14 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 				if(this->forceStream) {
 					sChunkSizeInfo sizeInfo;
 					sizeInfo.compress_size = compressLength;
-					sizeInfo.size = len;
+					sizeInfo.size = chunk_len;
 					if(!baseEv->compress_ev((char*)&sizeInfo, sizeof(sizeInfo), 0, true)) {
 						this->setError("snappy compress_ev failed");
 						return(false);
 					}
 				}
-				if(baseEv->compress_ev(this->compressBuffer, compressLength, len)) {
-					this->processed_len += len;
+				if(baseEv->compress_ev(this->compressBuffer, compressLength, chunk_len)) {
+					this->processed_len += chunk_len;
 				} else {
 					this->setError("snappy compress_ev failed");
 					return(false);
@@ -495,6 +579,9 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 		#ifdef HAVE_LIBLZO
 		if(!this->compressBuffer) {
 			this->initCompress();
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		size_t chunk_offset = 0;
 		while(chunk_offset < len) {
@@ -517,7 +604,7 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 				if(this->forceStream) {
 					sChunkSizeInfo sizeInfo;
 					sizeInfo.compress_size = compressLength;
-					sizeInfo.size = len;
+					sizeInfo.size = chunk_len;
 					if(!baseEv->compress_ev(HeapSafeCheck & _HeapSafeErrorBeginEnd ? 
 								 (char*)SimpleBuffer(&sizeInfo, sizeof(sizeInfo)).data() :
 								 (char*)&sizeInfo, 
@@ -526,8 +613,8 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 						return(false);
 					}
 				}
-				if(baseEv->compress_ev(this->compressBuffer, compressLength, len)) {
-					this->processed_len += len;
+				if(baseEv->compress_ev(this->compressBuffer, compressLength, chunk_len)) {
+					this->processed_len += chunk_len;
 				} else {
 					this->setError("lzo compress_ev failed");
 					return(false);
@@ -545,6 +632,9 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 		#ifdef HAVE_LIBLZ4
 		if(!this->compressBuffer) {
 			this->initCompress();
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		size_t chunk_offset = 0;
 		while(chunk_offset < len) {
@@ -565,7 +655,7 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 				if(this->forceStream) {
 					sChunkSizeInfo sizeInfo;
 					sizeInfo.compress_size = compressLength;
-					sizeInfo.size = len;
+					sizeInfo.size = chunk_len;
 					if(!baseEv->compress_ev(HeapSafeCheck & _HeapSafeErrorBeginEnd ? 
 								 (char*)SimpleBuffer(&sizeInfo, sizeof(sizeInfo)).data() :
 								 (char*)&sizeInfo, 
@@ -574,8 +664,8 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 						return(false);
 					}
 				}
-				if(baseEv->compress_ev(this->compressBuffer, compressLength, len)) {
-					this->processed_len += len;
+				if(baseEv->compress_ev(this->compressBuffer, compressLength, chunk_len)) {
+					this->processed_len += chunk_len;
 				} else {
 					this->setError("lz4 compress_ev failed");
 					return(false);
@@ -593,22 +683,27 @@ bool CompressStream::compress(char *data, u_int32_t len, bool flush, CompressStr
 		#ifdef HAVE_LIBLZ4
 		if(!this->lz4Stream) {
 			this->initCompress();
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		u_int32_t pos = 0;
 		while(pos < len) {
 			u_int32_t inputLen = min(this->compressBufferLength, len - pos);
-			u_int32_t have = LZ4_compress_continue(this->lz4Stream, data + pos, this->compressBuffer, inputLen);
+			int have = LZ4_compress_fast_continue(this->lz4Stream, data + pos, this->compressBuffer, (int)inputLen, (int)this->compressBufferBoundLength, 1);
 			if(have > 0) {
-				if(!baseEv->compress_ev(this->compressBuffer, have, inputLen)) {
+				LZ4_saveDict(this->lz4Stream, this->lz4DictBuffer, 65536);
+				if(!baseEv->compress_ev(this->compressBuffer, (u_int32_t)have, inputLen)) {
 					this->setError("lz4 compress_ev failed");
 					return(false);
 				}
 			} else {
-				break;
+				this->setError("lz4 compress failed");
+				return(false);
 			}
-			pos += this->compressBufferLength;
+			pos += inputLen;
+			this->processed_len += inputLen;
 		}
-		this->processed_len += len;
 		#endif //HAVE_LIBLZ4
 		}
 		break;
@@ -630,26 +725,53 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 	if(this->isError()) {
 		return(false);
 	}
-	if(!len) {
+	if(!len && flush && this->decompressFinished) {
+		if(use_len) {
+			*use_len = 0;
+		}
+		if(decompress_len_out) {
+			*decompress_len_out = 0;
+		}
 		return(true);
 	}
-	if(this->typeCompress == compress_auto && this->autoPrefixFile) {
+	u_int32_t orig_len = len;
+	if(len && this->typeCompress == compress_auto && this->autoPrefixFile) {
 		if(len >= 4 && !memcmp(data, "\x28\xb5\x2f\xfd", 4)) {
 			this->typeCompress = zstd;
 		} else if(len >= 3 && !memcmp(data, "SNA", 3)) {
 			this->typeCompress = snappy;
 			data += 3;
 			len -= 3;
+			this->decompressPrefixChecked = true;
 		} else if(len >= 3 && !memcmp(data, "LZO", 3)) {
 			this->typeCompress = lzo;
 			data += 3;
 			len -= 3;
+			this->decompressPrefixChecked = true;
 		} else if(len >= 3 && !memcmp(data, "LZ4", 3)) {
 			this->typeCompress = lz4;
 			data += 3;
 			len -= 3;
+			this->decompressPrefixChecked = true;
 		} else {
 			this->typeCompress = compress_na;
+		}
+	}
+	if(!len) {
+		bool needEmptyFlush = flush && (
+			#ifdef HAVE_LIBLZMA
+			(this->typeCompress == lzma && this->lzmaStreamDecompress) ||
+			#endif
+			(this->forceStream && (this->typeCompress == snappy || this->typeCompress == lzo || this->typeCompress == lz4))
+		);
+		if(!needEmptyFlush) {
+			if(use_len) {
+				*use_len = orig_len;
+			}
+			if(decompress_len_out) {
+				*decompress_len_out = 0;
+			}
+			return(true);
 		}
 	}
 	u_int32_t have_sum = 0;
@@ -659,14 +781,21 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 			this->setError("decompress_ev failed");
 			return(false);
 		}
+		have_sum = len;
 		if(use_len) {
-			*use_len = len;
+			*use_len = orig_len;
+		}
+		if(decompress_len_out) {
+			*decompress_len_out = have_sum;
 		}
 		break;
 	case zip:
 	case gzip:
 		if(!this->zipStreamDecompress) {
 			this->initDecompress(0);
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		this->zipStreamDecompress->avail_in = len;
 		this->zipStreamDecompress->next_in = (unsigned char*)data;
@@ -675,11 +804,13 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 			this->zipStreamDecompress->next_out = (unsigned char*)this->decompressBuffer;
 			int inflateRslt = inflate(this->zipStreamDecompress, Z_NO_FLUSH);
 			if(inflateRslt == Z_OK || inflateRslt == Z_STREAM_END || inflateRslt == Z_BUF_ERROR) {
-				int have = this->decompressBufferLength - this->zipStreamDecompress->avail_out;
+				u_int32_t have = this->decompressBufferLength - this->zipStreamDecompress->avail_out;
 				have_sum += have;
-				if(!baseEv->decompress_ev(this->decompressBuffer, have)) {
-					this->setError("zip decompress_ev failed");
-					return(false);
+				if(have > 0) {
+					if(!baseEv->decompress_ev(this->decompressBuffer, have)) {
+						this->setError("zip decompress_ev failed");
+						return(false);
+					}
 				}
 			} else {
 				this->setError(string("zip decompress failed") + 
@@ -700,45 +831,67 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 		#ifdef HAVE_LIBLZMA
 		if(!this->lzmaStreamDecompress) {
 			this->initDecompress(0);
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		this->lzmaStreamDecompress->avail_in = len;
 		this->lzmaStreamDecompress->next_in = (unsigned char*)data;
+		{
+		int rslt = LZMA_OK;
 		do {
 			this->lzmaStreamDecompress->avail_out = this->decompressBufferLength;
 			this->lzmaStreamDecompress->next_out = (unsigned char*)this->decompressBuffer;
-			int rslt = lzma_code(this->lzmaStreamDecompress, flush ? LZMA_FINISH : LZMA_RUN);
+			rslt = lzma_code(this->lzmaStreamDecompress, flush ? LZMA_FINISH : LZMA_RUN);
 			if(rslt == LZMA_OK || rslt == LZMA_STREAM_END) {
-				int have = this->decompressBufferLength - this->lzmaStreamDecompress->avail_out;
+				u_int32_t have = this->decompressBufferLength - this->lzmaStreamDecompress->avail_out;
 				have_sum += have;
-				if(!baseEv->decompress_ev(this->decompressBuffer, have)) {
-					this->setError("lzma decompress_ev failed");
-					return(false);
+				if(have > 0) {
+					if(!baseEv->decompress_ev(this->decompressBuffer, have)) {
+						this->setError("lzma decompress_ev failed");
+						return(false);
+					}
 				}
 			} else {
 				this->setError("lzma decompress failed");
 				return(false);
 			}
-		} while(this->lzmaStreamDecompress->avail_out == 0);
+		} while(rslt == LZMA_OK && (this->lzmaStreamDecompress->avail_out == 0 || flush));
+		if(flush && rslt == LZMA_STREAM_END) {
+			this->decompressFinished = true;
+		}
+		}
 		if(use_len) {
 			*use_len = len - this->lzmaStreamDecompress->avail_in;
 		}
 		if(decompress_len_out) {
 			*decompress_len_out = have_sum;
 		}
+		#else
+		this->setError("lzma decompress not supported");
+		return(false);
 		#endif
 		break;
 	case zstd:
 		#ifdef HAVE_LIBZSTD
 		if(!this->zstdCtxDecompress) {
 			this->initDecompress(0);
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		{
 		ZSTD_inBuffer inBuffer = { data, len, 0 };
-		while(inBuffer.pos < inBuffer.size) {
-			ZSTD_outBuffer outBuffer = { this->decompressBuffer, this->decompressBufferLength, 0 };
-			size_t rslt = ZSTD_decompressStream(zstdCtxDecompress, &outBuffer , &inBuffer);
+		size_t rslt = 0;
+		ZSTD_outBuffer outBuffer = { this->decompressBuffer, this->decompressBufferLength, 0 };
+		do {
+			outBuffer.dst = this->decompressBuffer;
+			outBuffer.size = this->decompressBufferLength;
+			outBuffer.pos = 0;
+			rslt = ZSTD_decompressStream(zstdCtxDecompress, &outBuffer , &inBuffer);
 			if(!ZSTD_isError(rslt)) {
 				if(outBuffer.pos > 0) {
+					have_sum += outBuffer.pos;
 					if(!baseEv->decompress_ev(this->decompressBuffer, outBuffer.pos)) {
 						this->setError("zstd decompress_ev failed");
 						return(false);
@@ -748,45 +901,70 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 				this->setError(string("zstd decompress failed - ") + ZSTD_getErrorName(rslt));
 				return(false);
 			}
-		} }
+		} while(inBuffer.pos < inBuffer.size || (outBuffer.pos == outBuffer.size && rslt > 0));
+		}
 		if(use_len) {
-			*use_len = len;
+			*use_len = orig_len;
+		}
+		if(decompress_len_out) {
+			*decompress_len_out = have_sum;
 		}
 		#endif
 		break;
 	case snappy: {
 		if(this->forceStream) {
 			this->initDecompress(0);
-			if(len >= 3 && !memcmp(data, "SNA", 3) && !this->snappyDecompressData->size()) {
-				data += 3;
-				len -= 3;
+			if(this->isError()) {
+				return(false);
 			}
-			this->snappyDecompressData->add(data, len);
+			if(len) {
+				this->snappyDecompressData->add(data, len);
+			}
+			if(!this->decompressPrefixChecked && this->snappyDecompressData->size() >= 3) {
+				this->decompressPrefixChecked = true;
+				if(!memcmp(this->snappyDecompressData->data(), "SNA", 3)) {
+					this->snappyDecompressData->removeDataFromLeft(3);
+				}
+			}
 		} else {
 			this->initDecompress(decompress_len);
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		while(!this->forceStream ||
-		      (this->snappyDecompressData->size() > sizeof(sChunkSizeInfo) &&
-		       (sizeof(sChunkSizeInfo) + ((sChunkSizeInfo*)this->snappyDecompressData->data())->compress_size) <= this->snappyDecompressData->size())) {
-			size_t decompressLength;
-			if(this->forceStream) {
-				this->initDecompress(((sChunkSizeInfo*)this->snappyDecompressData->data())->size);
-				decompressLength = ((sChunkSizeInfo*)this->snappyDecompressData->data())->size;
-			} else {
-				decompressLength = decompress_len;
+		      (this->snappyDecompressData->size() >= sizeof(sChunkSizeInfo) &&
+		       ((sChunkSizeInfo*)this->snappyDecompressData->data())->compress_size <= this->snappyDecompressData->size() - sizeof(sChunkSizeInfo))) {
+			u_int32_t expectedSize = this->forceStream ?
+						  ((sChunkSizeInfo*)this->snappyDecompressData->data())->size :
+						  decompress_len;
+			u_int32_t compressedSize = this->forceStream ?
+						    ((sChunkSizeInfo*)this->snappyDecompressData->data())->compress_size :
+						    len;
+			if(!compressedSize || !expectedSize || (this->forceStream && expectedSize > 256u * 1024u * 1024u)) {
+				this->setError("snappy decompress failed - invalid chunk header");
+				return(false);
 			}
+			if(this->forceStream) {
+				this->initDecompress(expectedSize);
+				if(this->isError()) {
+					return(false);
+				}
+			}
+			if(!this->decompressBuffer) {
+				this->setError("snappy decompress failed - null buffer");
+				return(false);
+			}
+			size_t decompressLength = expectedSize;
 			snappy_status snappyRslt = snappy_uncompress(this->forceStream ?
 								      (const char*)(this->snappyDecompressData->data() + sizeof(sChunkSizeInfo)) :
 								      data, 
-								     this->forceStream ? 
-								      ((sChunkSizeInfo*)this->snappyDecompressData->data())->compress_size : 
-								      len, 
+								     compressedSize,
 								     this->decompressBuffer, 
 								     &decompressLength);
 			if(snappyRslt == SNAPPY_OK && 
-			   decompressLength == (this->forceStream ?
-						 ((sChunkSizeInfo*)this->snappyDecompressData->data())->size :
-						 decompress_len)) {
+			   decompressLength == expectedSize) {
+				have_sum += decompressLength;
 				if(!baseEv->decompress_ev(this->decompressBuffer, decompressLength)) {
 					this->setError("snappy decompress_ev failed");
 					return(false);
@@ -805,13 +983,16 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 				}
 			}
 			if(this->snappyDecompressData) {
-				this->snappyDecompressData->removeDataFromLeft(sizeof(sChunkSizeInfo) + ((sChunkSizeInfo*)this->snappyDecompressData->data())->compress_size);
+				this->snappyDecompressData->removeDataFromLeft(sizeof(sChunkSizeInfo) + compressedSize);
 			} else {
 				break;
 			}
 		}
 		if(use_len) {
-			*use_len = len;
+			*use_len = orig_len;
+		}
+		if(decompress_len_out) {
+			*decompress_len_out = have_sum;
 		}
 		}
 		break;
@@ -819,37 +1000,58 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 		#ifdef HAVE_LIBLZO
 		if(this->forceStream) {
 			this->initDecompress(0);
-			if(len >= 3 && !memcmp(data, "LZO", 3) && !this->lzoDecompressData->size()) {
-				data += 3;
-				len -= 3;
+			if(this->isError()) {
+				return(false);
 			}
-			this->lzoDecompressData->add(data, len);
+			if(len) {
+				this->lzoDecompressData->add(data, len);
+			}
+			if(!this->decompressPrefixChecked && this->lzoDecompressData->size() >= 3) {
+				this->decompressPrefixChecked = true;
+				if(!memcmp(this->lzoDecompressData->data(), "LZO", 3)) {
+					this->lzoDecompressData->removeDataFromLeft(3);
+				}
+			}
 		} else {
 			this->initDecompress(decompress_len);
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		while(!this->forceStream ||
-		      (this->lzoDecompressData->size() > sizeof(sChunkSizeInfo) &&
-		       (sizeof(sChunkSizeInfo) + ((sChunkSizeInfo*)this->lzoDecompressData->data())->compress_size) <= this->lzoDecompressData->size())) {
-			lzo_uint decompressLength;
-			if(this->forceStream) {
-				this->initDecompress(((sChunkSizeInfo*)this->lzoDecompressData->data())->size);
-				decompressLength = ((sChunkSizeInfo*)this->lzoDecompressData->data())->size;
-			} else {
-				decompressLength = decompress_len;
+		      (this->lzoDecompressData->size() >= sizeof(sChunkSizeInfo) &&
+		       ((sChunkSizeInfo*)this->lzoDecompressData->data())->compress_size <= this->lzoDecompressData->size() - sizeof(sChunkSizeInfo))) {
+			u_int32_t expectedSize = this->forceStream ?
+						  ((sChunkSizeInfo*)this->lzoDecompressData->data())->size :
+						  decompress_len;
+			u_int32_t compressedSize = this->forceStream ?
+						    ((sChunkSizeInfo*)this->lzoDecompressData->data())->compress_size :
+						    len;
+			if(!compressedSize || !expectedSize || (this->forceStream && expectedSize > 256u * 1024u * 1024u)) {
+				this->setError("lzo decompress failed - invalid chunk header");
+				return(false);
 			}
+			if(this->forceStream) {
+				this->initDecompress(expectedSize);
+				if(this->isError()) {
+					return(false);
+				}
+			}
+			if(!this->decompressBuffer) {
+				this->setError("lzo decompress failed - null buffer");
+				return(false);
+			}
+			lzo_uint decompressLength = expectedSize;
 			int lzoRslt = lzo1x_decompress_safe(this->forceStream ?
 							     this->lzoDecompressData->data() + sizeof(sChunkSizeInfo) :
 							     (u_char*)data, 
-							    this->forceStream ?
-							     ((sChunkSizeInfo*)this->lzoDecompressData->data())->compress_size :
-							     len, 
+							    compressedSize,
 							    (u_char*)this->decompressBuffer, 
 							    &decompressLength, 
 							    this->lzoWrkmemDecompress);
 			if(lzoRslt == LZO_E_OK && 
-			   decompressLength == (this->forceStream ?
-						 ((sChunkSizeInfo*)this->lzoDecompressData->data())->size :
-						 decompress_len)) {
+			   decompressLength == expectedSize) {
+				have_sum += decompressLength;
 				if(!baseEv->decompress_ev(this->decompressBuffer, decompressLength)) {
 					this->setError("lzo decompress_ev failed");
 					return(false);
@@ -859,13 +1061,16 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 				return(false);
 			}
 			if(this->lzoDecompressData) {
-				this->lzoDecompressData->removeDataFromLeft(sizeof(sChunkSizeInfo) + ((sChunkSizeInfo*)this->lzoDecompressData->data())->compress_size);
+				this->lzoDecompressData->removeDataFromLeft(sizeof(sChunkSizeInfo) + compressedSize);
 			} else {
 				break;
 			}
 		}
 		if(use_len) {
-			*use_len = len;
+			*use_len = orig_len;
+		}
+		if(decompress_len_out) {
+			*decompress_len_out = have_sum;
 		}
 		#endif //HAVE_LIBLZO
 		}
@@ -874,36 +1079,58 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 		#ifdef HAVE_LIBLZ4
 		if(this->forceStream) {
 			this->initDecompress(0);
-			if(len >= 3 && !memcmp(data, "LZ4", 3) && !this->lz4DecompressData->size()) {
-				data += 3;
-				len -= 3;
+			if(this->isError()) {
+				return(false);
 			}
-			this->lz4DecompressData->add(data, len);
+			if(len) {
+				this->lz4DecompressData->add(data, len);
+			}
+			if(!this->decompressPrefixChecked && this->lz4DecompressData->size() >= 3) {
+				this->decompressPrefixChecked = true;
+				if(!memcmp(this->lz4DecompressData->data(), "LZ4", 3)) {
+					this->lz4DecompressData->removeDataFromLeft(3);
+				}
+			}
 		} else {
 			this->initDecompress(decompress_len);
+			if(this->isError()) {
+				return(false);
+			}
 		}
 		while(!this->forceStream ||
-		      (this->lz4DecompressData->size() > sizeof(sChunkSizeInfo) &&
-		       (sizeof(sChunkSizeInfo) + ((sChunkSizeInfo*)this->lz4DecompressData->data())->compress_size) <= this->lz4DecompressData->size())) {
-			u_int32_t decompressLength;
+		      (this->lz4DecompressData->size() >= sizeof(sChunkSizeInfo) &&
+		       ((sChunkSizeInfo*)this->lz4DecompressData->data())->compress_size <= this->lz4DecompressData->size() - sizeof(sChunkSizeInfo))) {
+			u_int32_t expectedSize = this->forceStream ?
+						  ((sChunkSizeInfo*)this->lz4DecompressData->data())->size :
+						  decompress_len;
+			u_int32_t compressedSize = this->forceStream ?
+						    ((sChunkSizeInfo*)this->lz4DecompressData->data())->compress_size :
+						    len;
+			if(!compressedSize || !expectedSize ||
+			   compressedSize > (u_int32_t)INT_MAX || expectedSize > (u_int32_t)INT_MAX ||
+			   (this->forceStream && expectedSize > 256u * 1024u * 1024u)) {
+				this->setError("lz4 decompress failed - invalid chunk header");
+				return(false);
+			}
 			if(this->forceStream) {
-				this->initDecompress(((sChunkSizeInfo*)this->lz4DecompressData->data())->size);
-				decompressLength = ((sChunkSizeInfo*)this->lz4DecompressData->data())->size;
-			} else {
-				decompressLength = decompress_len;
+				this->initDecompress(expectedSize);
+				if(this->isError()) {
+					return(false);
+				}
+			}
+			if(!this->decompressBuffer) {
+				this->setError("lz4 decompress failed - null buffer");
+				return(false);
 			}
 			int decompress_rslt = LZ4_decompress_safe(this->forceStream ?
 								   (const char*)(this->lz4DecompressData->data() + sizeof(sChunkSizeInfo)) :
 								   data, 
 								  this->decompressBuffer, 
-								  this->forceStream ? 
-								   ((sChunkSizeInfo*)this->lz4DecompressData->data())->compress_size : 
-								   len,
-								  decompressLength);
-			if(decompress_rslt == (int)(this->forceStream ?
-						     ((sChunkSizeInfo*)this->lz4DecompressData->data())->size :
-						     decompress_len)) {
-				if(!baseEv->decompress_ev(this->decompressBuffer, decompressLength)) {
+								  (int)compressedSize,
+								  (int)expectedSize);
+			if(decompress_rslt >= 0 && (u_int32_t)decompress_rslt == expectedSize) {
+				have_sum += expectedSize;
+				if(!baseEv->decompress_ev(this->decompressBuffer, expectedSize)) {
 					this->setError("lz4 decompress_ev failed");
 					return(false);
 				}
@@ -912,26 +1139,55 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 				return(false);
 			}
 			if(this->lz4DecompressData) {
-				this->lz4DecompressData->removeDataFromLeft(sizeof(sChunkSizeInfo) + ((sChunkSizeInfo*)this->lz4DecompressData->data())->compress_size);
+				this->lz4DecompressData->removeDataFromLeft(sizeof(sChunkSizeInfo) + compressedSize);
 			} else {
 				break;
 			}
 		}
 		if(use_len) {
-			*use_len = len;
+			*use_len = orig_len;
+		}
+		if(decompress_len_out) {
+			*decompress_len_out = have_sum;
 		}
 		#endif //HAVE_LIBLZ4
 		break;
 	case lz4_stream:
 		#ifdef HAVE_LIBLZ4
+		if(!decompress_len || len > (u_int32_t)INT_MAX || decompress_len > (u_int32_t)INT_MAX) {
+			this->setError("lz4 decompress failed - invalid length");
+			return(false);
+		}
 		if(!this->lz4StreamDecode) {
 			this->initDecompress(decompress_len);
-		}
-		if(!this->decompressBuffer) {
+			if(this->isError()) {
+				return(false);
+			}
+		} else {
 			this->createDecompressBuffer(decompress_len);
 		}
-		if(LZ4_decompress_safe_continue(this->lz4StreamDecode, data, this->decompressBuffer, len, this->decompressBufferLength) > 0) {
-			if(!baseEv->decompress_ev(this->decompressBuffer, decompress_len)) {
+		if(!this->decompressBuffer) {
+			this->setError("lz4 decompress failed - null buffer");
+			return(false);
+		}
+		{
+		LZ4_setStreamDecode(this->lz4StreamDecode, this->lz4DecodeDictBuffer, this->lz4DecodeDictSize);
+		int decompress_rslt = LZ4_decompress_safe_continue(this->lz4StreamDecode, data, this->decompressBuffer, (int)len, (int)this->decompressBufferLength);
+		if(decompress_rslt >= 0 && (u_int32_t)decompress_rslt == decompress_len) {
+			if(decompress_rslt >= 65536) {
+				memcpy(this->lz4DecodeDictBuffer, this->decompressBuffer + (decompress_rslt - 65536), 65536);
+				this->lz4DecodeDictSize = 65536;
+			} else {
+				if(this->lz4DecodeDictSize + decompress_rslt > 65536) {
+					int keep = 65536 - decompress_rslt;
+					memmove(this->lz4DecodeDictBuffer, this->lz4DecodeDictBuffer + (this->lz4DecodeDictSize - keep), keep);
+					this->lz4DecodeDictSize = keep;
+				}
+				memcpy(this->lz4DecodeDictBuffer + this->lz4DecodeDictSize, this->decompressBuffer, decompress_rslt);
+				this->lz4DecodeDictSize += decompress_rslt;
+			}
+			have_sum = (u_int32_t)decompress_rslt;
+			if(!baseEv->decompress_ev(this->decompressBuffer, (u_int32_t)decompress_rslt)) {
 				this->setError("lz4 decompress_ev failed");
 				return(false);
 			}
@@ -939,8 +1195,12 @@ bool CompressStream::decompress(char *data, u_int32_t len, u_int32_t decompress_
 			this->setError("lz4 decompress failed");
 			return(false);
 		}
+		}
 		if(use_len) {
-			*use_len = len;
+			*use_len = orig_len;
+		}
+		if(decompress_len_out) {
+			*decompress_len_out = have_sum;
 		}
 		#endif //HAVE_LIBLZ4
 		break;
@@ -992,7 +1252,9 @@ void CompressStream::createCompressBuffer() {
 		default:
 			break;
 		}
-		this->compressBuffer = new FILE_LINE(40010) char[this->compressBufferBoundLength];
+		if(this->compressBufferBoundLength) {
+			this->compressBuffer = new FILE_LINE(40010) char[this->compressBufferBoundLength];
+		}
 		break;
 	case compress_auto:
 		break;
@@ -1047,12 +1309,16 @@ bool CompressStream::compress_ev(char *data, u_int32_t len, u_int32_t /*decompre
 }
 
 CompressStream::eTypeCompress CompressStream::convTypeCompress(const char *typeCompress) {
+	if(!typeCompress) {
+		return(CompressStream::compress_na);
+	}
 	char _compress_method[20];
 	strcpy_null_term(_compress_method, typeCompress);
 	strlwr(_compress_method, sizeof(_compress_method));
-	if(!strcasecmp(_compress_method, "zip") ||
-	   !strcasecmp(_compress_method, "gzip")) {
+	if(!strcasecmp(_compress_method, "zip")) {
 		return(CompressStream::zip);
+	} else if(!strcasecmp(_compress_method, "gzip")) {
+		return(CompressStream::gzip);
 	} 
 	#ifdef HAVE_LIBLZMA
 	else if(!strcasecmp(_compress_method, "lzma")) {
@@ -1160,8 +1426,13 @@ void RecompressStream::processData(char *data, u_int32_t len) {
 }
 
 void RecompressStream::end() {
+	if(this->isError()) {
+		return;
+	}
 	this->decompress(NULL, 0, 0, true, this);
-	this->compressStream->compress(NULL, 0, true, this->compressStream);
+	if(!this->isError()) {
+		this->compressStream->compress(NULL, 0, true, this->compressStream);
+	}
 }
 
 bool RecompressStream::isError() {
@@ -1182,13 +1453,15 @@ ChunkBuffer::ChunkBuffer(int time, data_tar_time tar_time, bool need_tar_pos,
 	this->typeContent = typeContent;
 	this->indexContent =indexContent;
 	if(name) this->name = name;
-	this->fbasename = call->fbasename;
+	if(call) this->fbasename = call->fbasename;
 	this->chunkBuffer_countItems = 0;
 	this->len = 0;
 	this->chunk_fix_len = chunk_fix_len;
 	this->compress_orig_data_len = 0;
 	this->lastChunk = NULL;
 	this->compressStream = NULL;
+	this->decompress_chunkbufferIterateEv = NULL;
+	this->decompress_pos = 0;
 	this->chunkIterateProceedLen = 0;
 	this->closed = false;
 	this->decompressError = false;
@@ -1277,6 +1550,9 @@ CompressStream::eTypeCompress ChunkBuffer::getTypeCompress() {
 #include <stdio.h>
 
 string ChunkBuffer::dump() {
+	this->lock_chunkBuffer();
+	size_t chunkBufferSize = chunkBuffer.size();
+	this->unlock_chunkBuffer();
 	ostringstream outStr;
 	outStr << "time: " << sqlDateTimeString(time) << ", "
 	       << "need_tar_pos: " << need_tar_pos << ", "
@@ -1285,7 +1561,7 @@ string ChunkBuffer::dump() {
 	       << "indexContent: " << indexContent << ", "
 	       << "name: " << name << ", "
 	       << "fbasename: " << fbasename << ", "
-	       << "chunkBuffer.size(): " << chunkBuffer.size() << ", "
+	       << "chunkBuffer.size(): " << chunkBufferSize << ", "
 	       << "chunkBuffer_countItems: " << chunkBuffer_countItems << ", "
 	       << "len: " << len << ", "
 	       << "chunk_fix_len: " << chunk_fix_len << ", "
@@ -1319,7 +1595,10 @@ string ChunkBuffer::dump() {
 }
 
 void ChunkBuffer::add(char *data, u_int32_t datalen, bool flush, u_int32_t decompress_len, bool directAdd) {
-	if(!datalen) {
+	if(!directAdd && this->decompressError) {
+		return;
+	}
+	if(!datalen && !(flush && !directAdd && this->compressStream)) {
 		return;
 	}
 	if(sverb.chunk_buffer > 2) {
@@ -1340,7 +1619,7 @@ void ChunkBuffer::add(char *data, u_int32_t datalen, bool flush, u_int32_t decom
 	eAddMethod addMethod = add_na;
 	if(directAdd) {
 		if(this->chunk_fix_len) {
-			if(this->compressStream->isNativeStream()) {
+			if(!this->compressStream || this->compressStream->isNativeStream()) {
 				addMethod = add_fill_fix_len;
 			} else {
 				addMethod = add_fill_chunks;
@@ -1359,8 +1638,11 @@ void ChunkBuffer::add(char *data, u_int32_t datalen, bool flush, u_int32_t decom
 	}
 	if(addMethod == add_compress) {
 		this->lock_compress();
-		this->compressStream->compress(data, datalen, flush, this);
-		this->compress_orig_data_len += datalen;
+		bool isNative = this->compressStream->isNativeStream();
+		bool compressOk = this->compressStream->compress(data, datalen, isNative ? false : flush, this);
+		if(compressOk && datalen && isNative) {
+			this->compress_orig_data_len += datalen;
+		}
 		this->unlock_compress();
 		return;
 	}
@@ -1376,17 +1658,20 @@ void ChunkBuffer::add(char *data, u_int32_t datalen, bool flush, u_int32_t decom
 		chunk.len = datalen;
 		chunk.decompress_len = decompress_len;
 		this->chunkBuffer.push_back(chunk);
-		__SYNC_INC(this->chunkBuffer_countItems);
-		this->len += datalen;
+		this->lastChunk = &(*(--this->chunkBuffer.end()));
 		__SYNC_ADD(this->chunk_buffer_size, datalen);
 		__SYNC_ADD(ChunkBuffer::chunk_buffers_sumsize, datalen);
+		this->len += datalen;
+		if(directAdd && decompress_len) {
+			this->compress_orig_data_len += decompress_len;
+		}
+		__SYNC_INC(this->chunkBuffer_countItems);
 		}
 		break;
 	case add_fill_chunks: {
 		if(sverb.chunk_buffer > 1) {
 			cout << "chunkpos_add " << (this->lastChunk ? this->lastChunk->len : 0) << " / " << this->chunkBuffer_countItems << endl;
 		}
-		u_int32_t allcopied = 0;
 		for(int i = 0; i < 2; i++) {
 			char *_data;
 			u_int32_t _len;
@@ -1411,22 +1696,25 @@ void ChunkBuffer::add(char *data, u_int32_t datalen, bool flush, u_int32_t decom
 					chunk.len = 0;
 					chunk.decompress_len = (u_int32_t)-1;
 					this->chunkBuffer.push_back(chunk);
-					__SYNC_INC(this->chunkBuffer_countItems);
 					this->lastChunk = &(*(--this->chunkBuffer.end()));
+					__SYNC_INC(this->chunkBuffer_countItems);
 				}
-				u_int32_t copied = min(_len - pos, this->lastChunk->chunk_capacity - this->lastChunk->len);
-				memcpy_heapsafe(this->lastChunk->chunk + this->lastChunk->len, this->lastChunk->chunk,
+				u_int32_t curLen = this->lastChunk->len;
+				u_int32_t copied = min(_len - pos, this->lastChunk->chunk_capacity - curLen);
+				memcpy_heapsafe(this->lastChunk->chunk + curLen, this->lastChunk->chunk,
 						_data + pos, i ? _data : NULL,
 						copied,
 						__FILE__, __LINE__);
-				this->lastChunk->len += copied;
-				allcopied += copied;
-				pos +=copied;
+				__SYNC_ADD(this->chunk_buffer_size, copied);
+				__SYNC_ADD(ChunkBuffer::chunk_buffers_sumsize, copied);
+				this->len += copied;
+				VM_ATOMIC_STORE_RELEASE(this->lastChunk->len, curLen + copied);
+				pos += copied;
 			}
 		}
-		this->len += allcopied;
-		__SYNC_ADD(this->chunk_buffer_size, allcopied);
-		__SYNC_ADD(ChunkBuffer::chunk_buffers_sumsize, allcopied);
+		if(directAdd && decompress_len) {
+			this->compress_orig_data_len += decompress_len;
+		}
 		}
 		break;
 	case add_fill_fix_len: {
@@ -1436,21 +1724,34 @@ void ChunkBuffer::add(char *data, u_int32_t datalen, bool flush, u_int32_t decom
 				sChunk chunk;
 				chunk.chunk = cFixedBufferPool::alloc(this->chunk_fix_len, &chunk.from_pool);
 				chunk.chunk_capacity = this->chunk_fix_len;
+				u_int32_t whattocopy = MIN(chunk.chunk_capacity, datalen - copied);
+				memcpy_heapsafe(chunk.chunk, chunk.chunk,
+						data + copied, data,
+						whattocopy,
+						__FILE__, __LINE__);
+				chunk.len = whattocopy;
+				chunk.decompress_len = 0;
 				__SYNC_ADD(ChunkBuffer::chunk_buffers_sumcapacity, this->chunk_fix_len);
 				this->chunkBuffer.push_back(chunk);
-				__SYNC_INC(this->chunkBuffer_countItems);
 				this->lastChunk = &(*(--this->chunkBuffer.end()));
+				__SYNC_ADD(this->chunk_buffer_size, whattocopy);
+				__SYNC_ADD(ChunkBuffer::chunk_buffers_sumsize, whattocopy);
+				this->len += whattocopy;
+				__SYNC_INC(this->chunkBuffer_countItems);
+				copied += whattocopy;
+			} else {
+				u_int32_t curLen = this->lastChunk->len;
+				u_int32_t whattocopy = MIN(this->lastChunk->chunk_capacity - curLen, datalen - copied);
+				memcpy_heapsafe(this->lastChunk->chunk + curLen, this->lastChunk->chunk,
+						data + copied, data,
+						whattocopy,
+						__FILE__, __LINE__);
+				__SYNC_ADD(this->chunk_buffer_size, whattocopy);
+				__SYNC_ADD(ChunkBuffer::chunk_buffers_sumsize, whattocopy);
+				this->len += whattocopy;
+				VM_ATOMIC_STORE_RELEASE(this->lastChunk->len, curLen + whattocopy);
+				copied += whattocopy;
 			}
-			int whattocopy = MIN(this->lastChunk->chunk_capacity - this->lastChunk->len, datalen - copied);
-			memcpy_heapsafe(this->lastChunk->chunk + this->lastChunk->len, this->lastChunk->chunk,
-					data + copied, data,
-					whattocopy,
-					__FILE__, __LINE__);
-			copied += whattocopy;
-			this->len += whattocopy;
-			this->lastChunk->len += whattocopy;
-			__SYNC_ADD(this->chunk_buffer_size, whattocopy);
-			__SYNC_ADD(ChunkBuffer::chunk_buffers_sumsize, whattocopy);
 		} while(datalen > copied);
 		}
 		break;
@@ -1463,7 +1764,7 @@ void ChunkBuffer::add(char *data, u_int32_t datalen, bool flush, u_int32_t decom
 }
 
 bool ChunkBuffer::adoptPoolBuffer(char *buf, u_int32_t datalen, u_int32_t capacity) {
-	if(!buf || !datalen || this->compressStream || this->closed || !cFixedBufferPool::supports(capacity)) {
+	if(!buf || !datalen || this->compressStream || this->closed || this->decompressError || !cFixedBufferPool::supports(capacity)) {
 		return(false);
 	}
 	this->lock_chunkBuffer();
@@ -1496,6 +1797,11 @@ void ChunkBuffer::close() {
 		       this->getName().c_str(), (long)this,
 		       this->tar_time.getTimeString().c_str());
 	}
+	if(this->compressStream && !this->decompressError) {
+		this->lock_compress();
+		this->compressStream->compress(NULL, 0, true, this);
+		this->unlock_compress();
+	}
 	VM_ATOMIC_STORE_RELEASE(this->closed, true);
 }
 
@@ -1506,7 +1812,7 @@ bool ChunkBuffer::compress_ev(char *data, u_int32_t len, u_int32_t decompress_le
 
 bool ChunkBuffer::decompress_ev(char *data, u_int32_t len) {
 	if(decompress_chunkbufferIterateEv) {
-		decompress_chunkbufferIterateEv->chunkbuffer_iterate_ev(data, len, this->decompress_pos);
+		decompress_chunkbufferIterateEv->chunkbuffer_iterate_ev(data, len, (u_int32_t)this->decompress_pos);
 	}
 	this->decompress_pos += len;
 	if(sverb.chunk_buffer > 2) {
@@ -1519,7 +1825,7 @@ bool ChunkBuffer::decompress_ev(char *data, u_int32_t len) {
 	return(true);
 }
 
-void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bool freeChunks, bool enableContinue, u_int32_t limitLength) {
+void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bool freeChunks, bool enableContinue, u_int64_t limitLength) {
 	if(sverb.chunk_buffer > 1) {
 		cout << "### start chunkIterate " << this->chunkIterateProceedLen << endl;
 	}
@@ -1530,8 +1836,9 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 		}
 	}
 	size_t counterIterator = 0;
+	bool is_closed = ATOMIC_LOAD(this->closed);
 	size_t sizeChunkBuffer = ATOMIC_LOAD(chunkBuffer_countItems);
-	u_int32_t chunkIterateProceedLen_start = this->chunkIterateProceedLen;
+	u_int64_t chunkIterateProceedLen_start = this->chunkIterateProceedLen;
 	if(this->compressStream) {
 		this->decompress_chunkbufferIterateEv = chunkbufferIterateEv;
 		this->decompress_pos = 0;
@@ -1548,16 +1855,25 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 				cout << "### chunkIterate 01" << endl;
 			}
 			if(it->decompress_len == (u_int32_t)-1) {
-				while(this->chunkIterateCompleteBufferInfo.chunkPos < it->len && !_break) {
+				u_int32_t curLen = ATOMIC_LOAD(it->len);
+				while(this->chunkIterateCompleteBufferInfo.chunkPos < curLen && !_break) {
 					if(!this->chunkIterateCompleteBufferInfo.counter) {
-						this->chunkIterateCompleteBufferInfo.chunkLen = *(sChunkLen*)it->chunk;
+						if(curLen - this->chunkIterateCompleteBufferInfo.chunkPos < sizeof(sChunkLen)) {
+							break;
+						}
+						memcpy(&this->chunkIterateCompleteBufferInfo.chunkLen,
+						       it->chunk + this->chunkIterateCompleteBufferInfo.chunkPos,
+						       sizeof(sChunkLen));
 						++this->chunkIterateCompleteBufferInfo.counter;
 						this->chunkIterateCompleteBufferInfo.bufferLen = this->chunkIterateCompleteBufferInfo.chunkLen.len;
 						this->chunkIterateCompleteBufferInfo.bufferPos = 0;
 						this->chunkIterateCompleteBufferInfo.addPos(sizeof(sChunkLen));
+						if(this->chunkIterateCompleteBufferInfo.chunkPos >= curLen) {
+							break;
+						}
 					}
 					if(!this->chunkIterateCompleteBufferInfo.bufferPos) {
-						if(this->chunkIterateCompleteBufferInfo.bufferLen <= it->len - this->chunkIterateCompleteBufferInfo.chunkPos) {
+						if(this->chunkIterateCompleteBufferInfo.bufferLen <= curLen - this->chunkIterateCompleteBufferInfo.chunkPos) {
 							if(this->chunkIterateCompleteBufferInfo.counter % 2) {
 								if(sverb.chunk_buffer > 1) {
 									cout << "chunkpos_dec " << this->chunkIterateCompleteBufferInfo.chunkPos << " / " << counterIterator << endl;
@@ -1565,8 +1881,8 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 								if(!this->compressStream->decompress(it->chunk + this->chunkIterateCompleteBufferInfo.chunkPos, 
 												     this->chunkIterateCompleteBufferInfo.chunkLen.len, 
 												     this->chunkIterateCompleteBufferInfo.chunkLen.decompress_len, 
-												     this->closed && counterIterator == sizeChunkBuffer &&
-												      this->chunkIterateCompleteBufferInfo.allPos + this->chunkIterateCompleteBufferInfo.chunkLen.len == this->len, 
+												     is_closed && counterIterator == sizeChunkBuffer &&
+												      this->chunkIterateCompleteBufferInfo.allPos + this->chunkIterateCompleteBufferInfo.chunkLen.len == this->len,
 												     this)) {
 									syslog(LOG_ERR, "chunkbuffer decompress error in %s", this->getName().c_str());
 									this->decompressError = true;
@@ -1579,7 +1895,9 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 									cout << " d1 " << this->chunkIterateProceedLen - chunkIterateProceedLen_start << endl;
 								}
 							} else {
-								this->chunkIterateCompleteBufferInfo.chunkLen = *(sChunkLen*)(it->chunk + this->chunkIterateCompleteBufferInfo.chunkPos);
+								memcpy(&this->chunkIterateCompleteBufferInfo.chunkLen,
+								       it->chunk + this->chunkIterateCompleteBufferInfo.chunkPos,
+								       sizeof(sChunkLen));
 								this->chunkIterateCompleteBufferInfo.bufferLen = this->chunkIterateCompleteBufferInfo.chunkLen.len;
 								this->chunkIterateCompleteBufferInfo.addPos(sizeof(sChunkLen));
 								if(sverb.chunk_buffer > 1) { 
@@ -1590,11 +1908,21 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 							++this->chunkIterateCompleteBufferInfo.counter;
 							this->chunkIterateCompleteBufferInfo.bufferPos = 0;
 						} else {
+							if(!this->chunkIterateCompleteBufferInfo.bufferLen) {
+								syslog(LOG_ERR, "chunkbuffer zero bufferLen in %s", this->getName().c_str());
+								this->decompressError = true;
+								return;
+							}
+							u_int32_t copied = min(curLen - this->chunkIterateCompleteBufferInfo.chunkPos,
+									       this->chunkIterateCompleteBufferInfo.bufferLen);
+							if(!copied) {
+								break;
+							}
+							this->chunkIterateCompleteBufferInfo.freeBuffer();
 							this->chunkIterateCompleteBufferInfo.buffer = 
 								this->chunkIterateCompleteBufferInfo.counter % 2 ?
 								 new FILE_LINE(40018) char[this->chunkIterateCompleteBufferInfo.bufferLen] :
 								 (char*)&(this->chunkIterateCompleteBufferInfo.chunkLenBuff);
-							u_int32_t copied = it->len - this->chunkIterateCompleteBufferInfo.chunkPos;
 							if(sverb.chunk_buffer > 1) { 
 								cout << (this->chunkIterateCompleteBufferInfo.counter % 2 ? "chunkpos_decI " : "chunkpos_lenI ")
 								     << this->chunkIterateCompleteBufferInfo.chunkPos << " / " << this->chunkIterateCompleteBufferInfo.bufferPos << " / " << counterIterator << endl;
@@ -1609,7 +1937,7 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 							this->chunkIterateCompleteBufferInfo.addPos(copied);
 						}
 					} else {
-						u_int32_t copied = min(it->len - this->chunkIterateCompleteBufferInfo.chunkPos, 
+						u_int32_t copied = min(curLen - this->chunkIterateCompleteBufferInfo.chunkPos,
 								       this->chunkIterateCompleteBufferInfo.bufferLen - this->chunkIterateCompleteBufferInfo.bufferPos);
 						if(sverb.chunk_buffer > 1) { 
 							cout << (this->chunkIterateCompleteBufferInfo.counter % 2 ? "chunkpos_dec2 " : "chunkpos_len2 ")
@@ -1628,9 +1956,10 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 								if(!this->compressStream->decompress(this->chunkIterateCompleteBufferInfo.buffer, 
 												     this->chunkIterateCompleteBufferInfo.chunkLen.len, 
 												     this->chunkIterateCompleteBufferInfo.chunkLen.decompress_len, 
-												     this->closed && counterIterator == sizeChunkBuffer &&
-												      this->chunkIterateCompleteBufferInfo.allPos == this->len, 
+												     is_closed && counterIterator == sizeChunkBuffer &&
+												      this->chunkIterateCompleteBufferInfo.allPos == this->len,
 												     this)) {
+									this->chunkIterateCompleteBufferInfo.freeBuffer();
 									syslog(LOG_ERR, "chunkbuffer decompress error in %s", this->getName().c_str());
 									this->decompressError = true;
 									return;
@@ -1642,7 +1971,9 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 								}
 								
 							} else {
-								this->chunkIterateCompleteBufferInfo.chunkLen = *(sChunkLen*)this->chunkIterateCompleteBufferInfo.buffer;
+								memcpy(&this->chunkIterateCompleteBufferInfo.chunkLen,
+								       this->chunkIterateCompleteBufferInfo.buffer,
+								       sizeof(sChunkLen));
 								this->chunkIterateCompleteBufferInfo.bufferLen = this->chunkIterateCompleteBufferInfo.chunkLen.len;
 								if(sverb.chunk_buffer > 1) { 
 									cout << "chunkLen " << this->chunkIterateCompleteBufferInfo.chunkLen.len << " / " << this->chunkIterateCompleteBufferInfo.chunkLen.decompress_len << endl;
@@ -1650,9 +1981,7 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 							}
 							++this->chunkIterateCompleteBufferInfo.counter;
 							this->chunkIterateCompleteBufferInfo.bufferPos = 0;
-							if(this->chunkIterateCompleteBufferInfo.buffer != (char*)&(this->chunkIterateCompleteBufferInfo.chunkLenBuff)) {
-								delete [] this->chunkIterateCompleteBufferInfo.buffer;
-							}
+							this->chunkIterateCompleteBufferInfo.freeBuffer();
 						}
 					}
 					if(!(this->chunkIterateCompleteBufferInfo.counter % 2) &&
@@ -1664,7 +1993,9 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 						_break = true;
 					}
 				}
-				if(this->chunkIterateCompleteBufferInfo.chunkPos >= it->len && it->len == this->chunk_fix_len) {
+				if(this->chunkIterateCompleteBufferInfo.chunkPos >= curLen &&
+				   (curLen == this->chunk_fix_len ||
+				    (is_closed && counterIterator == sizeChunkBuffer && !this->chunkIterateCompleteBufferInfo.bufferPos))) {
 					++this->chunkIterateCompleteBufferInfo.chunkIndex;
 					this->chunkIterateCompleteBufferInfo.chunkPos = 0;
 					if(freeChunks) {
@@ -1672,16 +2003,27 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 					}
 				}
 			} else {
+				if(!is_closed && counterIterator >= sizeChunkBuffer) {
+					break;
+				}
+				u_int64_t proceedDelta = this->chunkIterateProceedLen - chunkIterateProceedLen_start;
+				if(limitLength && proceedDelta >= limitLength) {
+					break;
+				}
+				if(limitLength && it->decompress_len && proceedDelta + it->decompress_len > limitLength) {
+					break;
+				}
+				u_int32_t curLen = ATOMIC_LOAD(it->len);
 				u_int32_t decompress_len = 0;
-				if(!this->compressStream->decompress(it->chunk, it->len, it->decompress_len, 
-								     this->closed && counterIterator == sizeChunkBuffer,
+				if(!this->compressStream->decompress(it->chunk, curLen, it->decompress_len,
+								     is_closed && counterIterator == sizeChunkBuffer,
 								     this,
 								     NULL, &decompress_len)) {
 					syslog(LOG_ERR, "chunkbuffer decompress error in %s", this->getName().c_str());
 					this->decompressError = true;
 					return;
 				}
-				this->chunkIterateProceedLen += it->decompress_len ? it->decompress_len : decompress_len;
+				this->chunkIterateProceedLen += (u_int64_t)(it->decompress_len ? it->decompress_len : decompress_len);
 				if(freeChunks) {
 					it->deleteChunk(this);
 				}
@@ -1692,55 +2034,40 @@ void ChunkBuffer::chunkIterate(ChunkBuffer_baseIterate *chunkbufferIterateEv, bo
 			}
 		}
 		if(chunkbufferIterateEv) {
-			chunkbufferIterateEv->chunkbuffer_iterate_ev(NULL, 0 , this->decompress_pos);
+			chunkbufferIterateEv->chunkbuffer_iterate_ev(NULL, 0, (u_int32_t)this->decompress_pos);
 		}
 		if(!enableContinue) {
 			this->compressStream->termDecompress();
 		}
 	} else {
-		u_int32_t pos = 0;
-		if(this->closed) {
-			for(list<sChunk>::iterator it = chunkBuffer.begin(); counterIterator < sizeChunkBuffer;) {
-				if(counterIterator++) ++it;
-				if(it->chunk) {
-					if(chunkbufferIterateEv) {
-						chunkbufferIterateEv->chunkbuffer_iterate_ev(it->chunk, it->len, 0);
-					}
-					this->chunkIterateProceedLen += it->len;
-					if(freeChunks) {
-						it->deleteChunk(this);
-					}
-					pos += it->len;
-				}
+		u_int64_t pos = 0;
+		for(list<sChunk>::iterator it = chunkBuffer.begin(); counterIterator < sizeChunkBuffer;) {
+			if(counterIterator++) ++it;
+			if(!is_closed && counterIterator >= sizeChunkBuffer) {
+				break;
+			}
+			if(!it->chunk) {
+				continue;
+			}
+			u_int64_t proceedDelta = this->chunkIterateProceedLen - chunkIterateProceedLen_start;
+			if(limitLength && proceedDelta >= limitLength) {
+				break;
+			}
+			u_int32_t curLen = ATOMIC_LOAD(it->len);
+			if(limitLength && proceedDelta + curLen > limitLength) {
+				break;
 			}
 			if(chunkbufferIterateEv) {
-				chunkbufferIterateEv->chunkbuffer_iterate_ev(NULL, 0, pos);
+				chunkbufferIterateEv->chunkbuffer_iterate_ev(it->chunk, curLen, (u_int32_t)pos);
 			}
-		} else {
-			for(list<sChunk>::iterator it = chunkBuffer.begin(); counterIterator < sizeChunkBuffer;) {
-				if(counterIterator++) ++it;
-				if(!it->chunk) {
-					continue;
-				}
-				if(chunkbufferIterateEv) {
-					chunkbufferIterateEv->chunkbuffer_iterate_ev(it->chunk, it->len, pos);
-				}
-				this->chunkIterateProceedLen += it->len;
-				if(freeChunks) {
-					it->deleteChunk(this);
-				}
-				pos += it->len;
-				if(limitLength && 
-				   this->chunkIterateProceedLen - chunkIterateProceedLen_start >= limitLength) {
-					break;
-				}
-				if(!ATOMIC_LOAD(this->closed) && counterIterator >= sizeChunkBuffer - 1) {
-					break;
-				}
+			this->chunkIterateProceedLen += curLen;
+			if(freeChunks) {
+				it->deleteChunk(this);
 			}
-			if(chunkbufferIterateEv) {
-				chunkbufferIterateEv->chunkbuffer_iterate_ev(NULL, 0, pos);
-			}
+			pos += curLen;
+		}
+		if(chunkbufferIterateEv) {
+			chunkbufferIterateEv->chunkbuffer_iterate_ev(NULL, 0, (u_int32_t)pos);
 		}
 	}
 	if(sverb.chunk_buffer > 1) { 
@@ -1760,11 +2087,10 @@ bool ChunkBuffer::allChunksIsEmpty() {
 	return(true);
 }
 
-u_int32_t ChunkBuffer::getChunkIterateSafeLimitLength(u_int32_t limitLength) {
-	u_int32_t safeLimitLength = 0;
+u_int64_t ChunkBuffer::getChunkIterateSafeLimitLength(u_int64_t limitLength, bool isClosed) {
+	u_int64_t safeLimitLength = 0;
 	size_t counterIterator = 0;
 	size_t sizeChunkBuffer = ATOMIC_LOAD(chunkBuffer_countItems);
-	bool is_closed = ATOMIC_LOAD(this->closed);
 	if(this->compressStream) {
 		for(list<sChunk>::iterator it = chunkBuffer.begin(); counterIterator < sizeChunkBuffer;) {
 			if(counterIterator++) ++it;
@@ -1774,32 +2100,29 @@ u_int32_t ChunkBuffer::getChunkIterateSafeLimitLength(u_int32_t limitLength) {
 			if(it->decompress_len == (u_int32_t)-1) {
 				return(limitLength);
 			} else {
-				if(safeLimitLength + it->decompress_len > limitLength) {
+				if(!isClosed && counterIterator >= sizeChunkBuffer) {
 					break;
 				}
-				if(!is_closed && counterIterator > sizeChunkBuffer - 1) {
+				if(safeLimitLength + it->decompress_len > limitLength) {
 					break;
 				}
 				safeLimitLength += it->decompress_len;
 			}
 		}
 	} else {
-		if(is_closed) {
-			return(limitLength - this->chunkIterateProceedLen);
-		} else {
-			for(list<sChunk>::iterator it = chunkBuffer.begin(); counterIterator < sizeChunkBuffer;) {
-				if(counterIterator++) ++it;
-				if(!it->chunk) {
-					continue;
-				}
-				if(safeLimitLength + it->len > limitLength) {
-					break;
-				}
-				if(!is_closed && counterIterator > sizeChunkBuffer - 1) {
-					break;
-				}
-				safeLimitLength += it->len;
+		for(list<sChunk>::iterator it = chunkBuffer.begin(); counterIterator < sizeChunkBuffer;) {
+			if(counterIterator++) ++it;
+			if(!isClosed && counterIterator >= sizeChunkBuffer) {
+				break;
 			}
+			if(!it->chunk) {
+				continue;
+			}
+			u_int32_t curLen = ATOMIC_LOAD(it->len);
+			if(safeLimitLength + curLen > limitLength) {
+				break;
+			}
+			safeLimitLength += curLen;
 		}
 	}
 	return(safeLimitLength);
@@ -1814,8 +2137,8 @@ void ChunkBuffer::forceCreateNewEmptyChunk() {
 		chunk.chunk_capacity = this->chunk_fix_len;
 		__SYNC_ADD(ChunkBuffer::chunk_buffers_sumcapacity, this->chunk_fix_len);
 		this->chunkBuffer.push_back(chunk);
-		__SYNC_INC(this->chunkBuffer_countItems);
 		this->lastChunk = &(*(--this->chunkBuffer.end()));
+		__SYNC_INC(this->chunkBuffer_countItems);
 	}
 	this->unlock_chunkBuffer();
 }
@@ -1871,12 +2194,12 @@ void ChunkBuffer::strange_log(const char *error) {
 	       this->indexContent,
 	       this->created_at,
 	       call,
-	       call->fbasename,
-	       call->isAllocFlagOK(), call->alloc_flag,
+	       call ? call->fbasename : "(null)",
+	       call ? call->isAllocFlagOK() : 0, call ? call->alloc_flag : 0,
 	       #if DEBUG_ASYNC_TAR_WRITE
-	       call->isChunkBuffersCountSyncOK_wait(), call->chunkBuffersCount_sync,
+	       call ? call->isChunkBuffersCountSyncOK_wait() : 0, call ? call->chunkBuffersCount_sync : 0,
 	       #endif
-	       call->created_at,
+	       call ? call->created_at : (u_int64_t)0,
 	       getTimeUS()
 	       #if DEBUG_ASYNC_TAR_WRITE
 	       ,dci.c_str()

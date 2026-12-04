@@ -6116,10 +6116,10 @@ void main_term_read() {
 				delete tarQueue[i];
 				tarQueue[i] = NULL;
 			}
-			if(tarCopy) {
-				delete tarCopy;
-				tarCopy = NULL;
-			}
+		}
+		if(tarCopy) {
+			delete tarCopy;
+			tarCopy = NULL;
 		}
 		if(sverb.chunk_buffer > 1) { 
 			cout << "end destroy tar queue" << endl << flush;

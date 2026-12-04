@@ -94,6 +94,8 @@ extern MySqlStore *sqlStore;
 
 typedef map<unsigned int, octects_live_t*> t_ipacc_live;
 t_ipacc_live ipacc_live;
+volatile int ipacc_live_sync = 0;
+volatile bool ipacc_live_active = false;
 
 Ipacc *IPACC;
 
@@ -761,6 +763,10 @@ void *Ipacc::_processSave_thread(void *_threadIndex) {
 inline void ipacc_add_octets(time_t timestamp, vmIP saddr, vmIP daddr, vmPort port, int proto, int packetlen, int voippacket) {
 	IPACC->push(timestamp, saddr, daddr, port, proto, packetlen, voippacket);
  
+	if(!ipacc_live_active) {
+		return;
+	}
+	__SYNC_LOCK(ipacc_live_sync);
 	t_ipacc_live::iterator it;
 	octects_live_t *data;
 	for(it = ipacc_live.begin(); it != ipacc_live.end();) {
@@ -774,7 +780,7 @@ inline void ipacc_add_octets(time_t timestamp, vmIP saddr, vmIP daddr, vmPort po
 			if(verbosity > 0) {
 				cout << "FORCE STOP LIVE IPACC id: " << it->first << endl; 
 			}
-			free(it->second);
+			delete it->second;
 			ipacc_live.erase(it++);
 			continue;
 		} else if(data->all) {
@@ -802,6 +808,10 @@ inline void ipacc_add_octets(time_t timestamp, vmIP saddr, vmIP daddr, vmPort po
 		it++;
 		//cout << saddr << "  " << daddr << "  " << port << "  " << proto << "   " << packetlen << endl;
 	}
+	if(ipacc_live.empty()) {
+		ipacc_live_active = false;
+	}
+	__SYNC_UNLOCK(ipacc_live_sync);
 }
 
 void ipaccount(time_t timestamp, struct iphdr2 *header_ip, int packetlen, int voippacket){
@@ -812,11 +822,11 @@ void ipaccount(time_t timestamp, struct iphdr2 *header_ip, int packetlen, int vo
 		// prepare packet pointers 
 		header_udp = (udphdr2 *)((char*)header_ip + header_ip->get_hdr_size());
 		if(ipaccountportmatrix[header_udp->get_source()]) {
-			ipacc_add_octets(timestamp, header_ip->get_saddr(), header_ip->get_daddr(), header_udp->get_source(), IPPROTO_TCP, packetlen, voippacket);
+			ipacc_add_octets(timestamp, header_ip->get_saddr(), header_ip->get_daddr(), header_udp->get_source(), IPPROTO_UDP, packetlen, voippacket);
 		} else if (ipaccountportmatrix[header_udp->get_dest()]) {
-			ipacc_add_octets(timestamp, header_ip->get_saddr(), header_ip->get_daddr(), header_udp->get_dest(), IPPROTO_TCP, packetlen, voippacket);
+			ipacc_add_octets(timestamp, header_ip->get_saddr(), header_ip->get_daddr(), header_udp->get_dest(), IPPROTO_UDP, packetlen, voippacket);
 		} else {
-			ipacc_add_octets(timestamp, header_ip->get_saddr(), header_ip->get_daddr(), 0, IPPROTO_TCP, packetlen, voippacket);
+			ipacc_add_octets(timestamp, header_ip->get_saddr(), header_ip->get_daddr(), 0, IPPROTO_UDP, packetlen, voippacket);
 		}
 	} else if (header_ip->get_protocol() == IPPROTO_TCP) {
 		header_tcp = (tcphdr2*)((char*)header_ip + header_ip->get_hdr_size());

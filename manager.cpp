@@ -90,6 +90,8 @@ extern bool manager_socket_file_server_terminating;
 extern int opt_nocdr;
 extern int global_livesniffer;
 extern map<unsigned int, octects_live_t*> ipacc_live;
+extern volatile int ipacc_live_sync;
+extern volatile bool ipacc_live_active;
 extern int opt_t2_boost;
 
 extern map<unsigned int, livesnifferfilter_s*> usersniffer;
@@ -203,7 +205,8 @@ int Mgmt_params::sendString(string *str) {
 			compressStream->compress((char*)str->c_str() + processedLength, processLength, false, compressStream);
 			if(compressStream->isError()) {
 				cerr << "Error compress stream" << endl;
-			return -1;
+				delete compressStream;
+				return -1;
 			}
 		} else {
 			if(_send((char*)str->c_str() + processedLength, processLength) == -1) {
@@ -215,7 +218,12 @@ int Mgmt_params::sendString(string *str) {
 	}
 	if(compressStream) {
 		compressStream->compress(NULL, 0, true, compressStream);
+		bool err = compressStream->isError();
 		delete compressStream;
+		if(err) {
+			cerr << "Error compress stream" << endl;
+			return -1;
+		}
 	}
 	return(0);
 }
@@ -239,10 +247,13 @@ int Mgmt_params::sendFile(const char *fileName, u_int64_t tailMaxSize) {
 	}
 	RecompressStream *recompressStream = new FILE_LINE(0) RecompressStream(RecompressStream::compress_na, zip ? RecompressStream::gzip : RecompressStream::compress_na);
 	recompressStream->setSendParameters(this);
-	ssize_t nread;
+	ssize_t nread = 0;
 	size_t read_size = 0;
 	char rbuf[4096];
-	while(nread = read(fd, rbuf, sizeof(rbuf)), nread > 0) {
+	while((nread = read(fd, rbuf, sizeof(rbuf))) > 0 || (nread < 0 && errno == EINTR)) {
+		if(nread < 0) {
+			continue;
+		}
 		if(!read_size) {
 			if(nread >= 2 &&
 			   (unsigned char)rbuf[0] == 0x1f &&
@@ -260,12 +271,20 @@ int Mgmt_params::sendFile(const char *fileName, u_int64_t tailMaxSize) {
 		recompressStream->processData(rbuf, nread);
 		if(recompressStream->isError()) {
 			close(fd);
+			delete recompressStream;
 			return -1;
 		}
 	}
 	close(fd);
+	if(nread < 0) {
+		recompressStream->setError("read failed");
+		delete recompressStream;
+		return -1;
+	}
+	recompressStream->end();
+	bool err = recompressStream->isError();
 	delete recompressStream;
-	return(0);
+	return(err ? -1 : 0);
 }
 
 int Mgmt_params::sendConfigurationFile(const char *fileName, list<string> *hidePasswordForOptions) {
@@ -300,12 +319,21 @@ int Mgmt_params::sendConfigurationFile(const char *fileName, list<string> *hideP
 		}
 		if(recompressStream->isError()) {
 			fclose(file);
+			delete recompressStream;
 			return -1;
 		}
 	}
+	bool read_error = ferror(file) != 0;
 	fclose(file);
+	if(read_error) {
+		recompressStream->setError("read failed");
+		delete recompressStream;
+		return -1;
+	}
+	recompressStream->end();
+	bool err = recompressStream->isError();
 	delete recompressStream;
-	return(0);
+	return(err ? -1 : 0);
 }
 
 int Mgmt_params::sendPexecOutput(const char *cmd) {
@@ -2247,10 +2275,10 @@ void ManagerClientThread_screen_popup::onCall(int sipResponseNum, const char *ca
 }
 
 bool ManagerClientThread_screen_popup::parseUserPassword() {
-	char user[128];
-	char password[128];
-	char key[128];
-	sscanf(command.c_str(), "login_screen_popup %s %s %s", user, password, key);
+	char user[128] = "";
+	char password[128] = "";
+	char key[128] = "";
+	sscanf(command.c_str(), "login_screen_popup %127s %127s %127s", user, password, key);
 	string password_md5 = GetStringMD5(password);
 	SqlDb *sqlDb = createSqlObject();
 	sqlDb->query(
@@ -2326,9 +2354,9 @@ bool ManagerClientThread_screen_popup::parseUserPassword() {
 					rslt = false;
 					rsltString = string("login_failed error:[[") + (rsltFromPhp + 7) + "]]\n";
 				} else {
-					char key[1024];
-					int maxClients;
-					if(sscanf(rsltFromPhp, "key: %s max_clients: %i", key, &maxClients) == 2) {
+					char key[1024] = "";
+					int maxClients = 0;
+					if(sscanf(rsltFromPhp, "key: %1023s max_clients: %i", key, &maxClients) == 2) {
 						if(maxClients && ClientThreads.getCount() >= maxClients) {
 							rslt = false;
 							rsltString = "login_failed error:[[Maximum connection limit reached.]]\n";
@@ -2480,7 +2508,9 @@ int Mgmt_cleanup_registers(Mgmt_params* params) {
 		return(0);
 	}
 	char parameter[100] = "";
-	sscanf(params->buf + params->command.length() + 1, "%s", parameter);
+	if(strlen(params->buf) > params->command.length() + 1) {
+		sscanf(params->buf + params->command.length() + 1, "%99s", parameter);
+	}
 	bool force = parameter[0] && 
 		     (!strncasecmp(parameter, "closeall", 8) ||
 		      !strncasecmp(parameter, "force", 5));
@@ -2496,7 +2526,9 @@ int Mgmt_expire_registers(Mgmt_params* params) {
 	extern int opt_sip_register;
 	if(enable_register_engine) {
 		char parameter[100] = "";
-		sscanf(params->buf + params->command.length() + 1, "%s", parameter);
+		if(strlen(params->buf) > params->command.length() + 1) {
+			sscanf(params->buf + params->command.length() + 1, "%99s", parameter);
+		}
 		bool force = parameter[0] && !strncasecmp(parameter, "force", 5);
 		extern Registers registers;
 		registers.cleanup(force);
@@ -2561,7 +2593,7 @@ int Mgmt_listregisters(Mgmt_params* params) {
 		*pointer = 0;
 	}
 	extern Registers registers;
-	rslt_data = registers.getDataTableJson(params->buf + params->command.length() + 1, &params->zip);
+	rslt_data = registers.getDataTableJson(strlen(params->buf) > params->command.length() + 1 ? params->buf + params->command.length() + 1 : (char*)"", &params->zip);
 	return(params->sendString(&rslt_data));
 }
 
@@ -2577,7 +2609,7 @@ int Mgmt_list_sip_msg(Mgmt_params* params) {
 	}
 	extern cSipMsgRelations *sipMsgRelations;
 	if(sipMsgRelations) {
-		rslt_data = sipMsgRelations->getDataTableJson(params->buf + params->command.length() + 1, &params->zip);
+		rslt_data = sipMsgRelations->getDataTableJson(strlen(params->buf) > params->command.length() + 1 ? params->buf + params->command.length() + 1 : (char*)"", &params->zip);
 		return(params->sendString(&rslt_data));
 	}
 	return(0);
@@ -2595,7 +2627,7 @@ int Mgmt_list_history_sip_msg(Mgmt_params* params) {
 	}
 	extern cSipMsgRelations *sipMsgRelations;
 	if(sipMsgRelations) {
-		rslt_data = sipMsgRelations->getHistoryDataJson(params->buf + params->command.length() + 1, &params->zip);
+		rslt_data = sipMsgRelations->getHistoryDataJson(strlen(params->buf) > params->command.length() + 1 ? params->buf + params->command.length() + 1 : (char*)"", &params->zip);
 		return(params->sendString(&rslt_data));
 	}
 	return(0);
@@ -2611,7 +2643,7 @@ int Mgmt_cleanupregisters(Mgmt_params* params) {
 		*pointer = 0;
 	}
 	extern Registers registers;
-	registers.cleanupByJson(params->buf + strlen("cleanupregisters") + 1);
+	registers.cleanupByJson(strlen(params->buf) > strlen("cleanupregisters") + 1 ? params->buf + strlen("cleanupregisters") + 1 : (char*)"");
 	return(params->sendString("ok"));
 }
 
@@ -2739,15 +2771,17 @@ int Mgmt_reindexfiles(Mgmt_params *params) {
 	}
 	char sendbuf[BUFSIZE];
 	if(is_enable_cleanspool()) {
-		char date[21];
-		int hour;
+		char date[21] = "";
+		int hour = 0;
 		bool badParams = false;
 		if(strstr(params->buf, "reindexfiles_datehour")) {
-			if(sscanf(params->buf + strlen("reindexfiles_datehour") + 1, "%20s %i", date, &hour) != 2) {
+			if(strlen(params->buf) <= strlen("reindexfiles_datehour") + 1 ||
+			   sscanf(params->buf + strlen("reindexfiles_datehour") + 1, "%20s %i", date, &hour) != 2) {
 				badParams = true;
 			}
 		} else if(strstr(params->buf, "reindexfiles_date")) {
-			if(sscanf(params->buf + strlen("reindexfiles_date") + 1, "%20s", date) != 1) {
+			if(strlen(params->buf) <= strlen("reindexfiles_date") + 1 ||
+			   sscanf(params->buf + strlen("reindexfiles_date") + 1, "%20s", date) != 1) {
 				badParams = true;
 			}
 		}
@@ -3182,8 +3216,8 @@ int Mgmt_d_pointer_to_call(Mgmt_params *params) {
 		params->registerCommand("d_pointer_to_call", "d_pointer_to_call");
 		return(0);
 	}
-	char fbasename[256];
-	sscanf(params->buf, "d_pointer_to_call %s", fbasename);
+	char fbasename[256] = "";
+	sscanf(params->buf, "d_pointer_to_call %255s", fbasename);
 	ostringstream outStr;
 	calltable->lock_calls_listMAP();
 	if(opt_call_id_alternative[0]) {
@@ -3215,8 +3249,8 @@ int Mgmt_d_close_call(Mgmt_params *params) {
 		params->registerCommand("d_close_call", "d_close_call");
 		return(0);
 	}
-	char fbasename[100];
-	sscanf(params->buf, "d_close_call %s", fbasename);
+	char fbasename[100] = "";
+	sscanf(params->buf, "d_close_call %99s", fbasename);
 	string rslt = fbasename + string(" missing");
 	calltable->lock_calls_listMAP();
 	if(opt_call_id_alternative[0]) {
@@ -3249,12 +3283,14 @@ int Mgmt_getipaccount(Mgmt_params *params) {
 	char sendbuf[BUFSIZE];
 	u_int32_t uid = 0;
 	sscanf(params->buf, "getipaccount %u", &uid);
+	__SYNC_LOCK(ipacc_live_sync);
 	map<unsigned int, octects_live_t*>::iterator it = ipacc_live.find(uid);
 	if(it != ipacc_live.end()) {
 		snprintf(sendbuf, BUFSIZE, "%d", 1);
 	} else {
 		snprintf(sendbuf, BUFSIZE, "%d", 0);
 	}
+	__SYNC_UNLOCK(ipacc_live_sync);
 	return(params->sendString(sendbuf));
 }
 
@@ -3264,6 +3300,9 @@ int Mgmt_ipaccountfilter(Mgmt_params *params) {
 		return(0);
 	}
 
+	if(strncmp(params->buf, "ipaccountfilter set ", strlen("ipaccountfilter set ")) != 0) {
+		return(0);
+	}
 	string ipfilter;
 	u_int32_t id = atol(params->buf + strlen("ipaccountfilter set "));
 	char *pointToSeparatorBefereIpfilter = strchr(params->buf + strlen("ipaccountfilter set "), ' ');
@@ -3271,28 +3310,44 @@ int Mgmt_ipaccountfilter(Mgmt_params *params) {
 		ipfilter = pointToSeparatorBefereIpfilter + 1;
 	}
 	if(!ipfilter.length() || ipfilter.find("ALL") != string::npos) {
+		__SYNC_LOCK(ipacc_live_sync);
 		map<unsigned int, octects_live_t*>::iterator it = ipacc_live.find(id);
 		octects_live_t* filter;
 		if(it != ipacc_live.end()) {
 			filter = it->second;
+			filter->all = 1;
+			filter->fetch_timestamp = time(NULL);
 		} else {
 			filter = new FILE_LINE(13007) octects_live_t;
-			memset(CAST_OBJ_TO_VOID(filter), 0, sizeof(octects_live_t));
 			filter->all = 1;
 			filter->fetch_timestamp = time(NULL);
 			ipacc_live[id] = filter;
+			ipacc_live_active = true;
 			if(verbosity > 0) {
 				cout << "START LIVE IPACC " << "id: " << id << " ipfilter: " << "ALL" << endl;
 			}
 		}
+		__SYNC_UNLOCK(ipacc_live_sync);
 		return 0;
 	} else {
 		octects_live_t* filter;
 		filter = new FILE_LINE(13008) octects_live_t;
-		memset(CAST_OBJ_TO_VOID(filter), 0, sizeof(octects_live_t));
 		filter->setFilter(ipfilter.c_str());
 		filter->fetch_timestamp = time(NULL);
-		ipacc_live[id] = filter;
+		octects_live_t *old_filter = NULL;
+		__SYNC_LOCK(ipacc_live_sync);
+		map<unsigned int, octects_live_t*>::iterator it = ipacc_live.find(id);
+		if(it != ipacc_live.end()) {
+			old_filter = it->second;
+			it->second = filter;
+		} else {
+			ipacc_live[id] = filter;
+		}
+		ipacc_live_active = true;
+		__SYNC_UNLOCK(ipacc_live_sync);
+		if(old_filter) {
+			delete old_filter;
+		}
 		if(verbosity > 0) {
 			cout << "START LIVE IPACC " << "id: " << id << " ipfilter: " << ipfilter << endl;
 		}
@@ -3307,10 +3362,19 @@ int Mgmt_stopipaccount(Mgmt_params *params) {
 	}
 	u_int32_t id = 0;
 	sscanf(params->buf, "stopipaccount %u", &id);
+	octects_live_t *old_filter = NULL;
+	__SYNC_LOCK(ipacc_live_sync);
 	map<unsigned int, octects_live_t*>::iterator it = ipacc_live.find(id);
 	if(it != ipacc_live.end()) {
-		delete it->second;
+		old_filter = it->second;
 		ipacc_live.erase(it);
+		if(ipacc_live.empty()) {
+			ipacc_live_active = false;
+		}
+	}
+	__SYNC_UNLOCK(ipacc_live_sync);
+	if(old_filter) {
+		delete old_filter;
 		if(verbosity > 0) {
 			cout << "STOP LIVE IPACC " << "id:" << id << endl;
 		}
@@ -3325,6 +3389,7 @@ int Mgmt_fetchipaccount(Mgmt_params *params) {
 	}
 	u_int32_t id = 0;
 	sscanf(params->buf, "fetchipaccount %u", &id);
+	__SYNC_LOCK(ipacc_live_sync);
 	map<unsigned int, octects_live_t*>::iterator it = ipacc_live.find(id);
 	char sendbuf[1024];
 	if(it == ipacc_live.end()) {
@@ -3341,6 +3406,7 @@ int Mgmt_fetchipaccount(Mgmt_params *params) {
 				data->voipall_octects, data->voipall_numpackets);
 		data->fetch_timestamp = time(NULL);
 	}
+	__SYNC_UNLOCK(ipacc_live_sync);
 	return(params->sendString(sendbuf));
 }
 
@@ -3433,7 +3499,7 @@ int Mgmt_startlivesniffer(Mgmt_params *params) {
 	}
 
 	char parameters[10000] = "";
-	sscanf(params->buf, "startlivesniffer %[^\n\r]", parameters);
+	sscanf(params->buf, "startlivesniffer %9999[^\n\r]", parameters);
 	if(verbosity > 0) {
 		syslog(LOG_NOTICE, "start livesniffer - parameters: %s", parameters);
 	}
@@ -3559,7 +3625,7 @@ int Mgmt_livefilter(Mgmt_params *params) {
 	char search[1024] = "";
 	char value[1024] = "";
 	u_int32_t uid = 0;
-	sscanf(params->buf, "livefilter set %u %s %[^\n\r]", &uid, search, value);
+	sscanf(params->buf, "livefilter set %u %1023s %1023[^\n\r]", &uid, search, value);
 	if(verbosity > 0) {
 		syslog(LOG_NOTICE, "set livesniffer - uid: %u search: %s value: %s", uid, search, value);
 	}
@@ -3821,10 +3887,10 @@ int Mgmt_listen_stop(Mgmt_params *params) {
 	long long callreference = 0;
 	char listen_id[20] = "";
 	string error;
-	sscanf(params->buf, "listen_stop %llu %s", &callreference, listen_id);
+	sscanf(params->buf, "listen_stop %llu %19s", &callreference, listen_id);
 	if(!callreference) {
 		listen_id[0] = 0;
-		sscanf(params->buf, "listen_stop %llx %s", &callreference, listen_id);
+		sscanf(params->buf, "listen_stop %llx %19s", &callreference, listen_id);
 	}
 	listening_master_lock();
 	c_listening_clients::s_client *l_client = listening_clients.get(listen_id, (Call*)callreference);
@@ -3858,10 +3924,10 @@ int Mgmt_listen(Mgmt_params *params) {
 	if(opt_liveaudio) {
 		long long callreference = 0;
 		char listen_id[20] = "";
-		sscanf(params->buf, "listen %llu %s", &callreference, listen_id);
+		sscanf(params->buf, "listen %llu %19s", &callreference, listen_id);
 		if(!callreference) {
 			listen_id[0] = 0;
-			sscanf(params->buf, "listen %llx %s", &callreference, listen_id);
+			sscanf(params->buf, "listen %llx %19s", &callreference, listen_id);
 		}
 		listening_master_lock();
 		Call *call = calltable->find_by_reference(callreference, false);
@@ -3912,10 +3978,10 @@ int Mgmt_readaudio(Mgmt_params *params) {
 	string error;
 	string information;
 	int rslt = 0;
-	sscanf(params->buf, "readaudio %llu %s", &callreference, listen_id);
+	sscanf(params->buf, "readaudio %llu %19s", &callreference, listen_id);
 	if(!callreference) {
 		listen_id[0] = 0;
-		sscanf(params->buf, "readaudio %llx %s", &callreference, listen_id);
+		sscanf(params->buf, "readaudio %llx %19s", &callreference, listen_id);
 	}
 	listening_master_lock();
 	Call *call = calltable->find_by_reference(callreference, false);
@@ -4131,7 +4197,7 @@ int Mgmt_active_call_pcap(Mgmt_params *params) {
 				Tar tar;
 				if(!tar.tar_open(tar_pathname, O_RDONLY)) {
 					string filename_conv = filename_in_tar;
-					prepare_string_to_filename((char*)filename_conv.c_str());
+					prepare_string_to_filename(&filename_conv);
 					tar.tar_read_send_parameters(params);
 					tar.tar_read(filename_conv.c_str(), 0, NULL, tar_pos_string.empty() ? NULL : tar_pos_string.c_str());
 					if(!end_string.empty()) {
@@ -4245,7 +4311,7 @@ int Mgmt_set_json_config(Mgmt_params *params) {
 		params->registerCommand("set_json_config", "set JSON config");
 		return(0);
 	}
-	hot_restart_with_json_config(params->buf + 16);
+	hot_restart_with_json_config(strlen(params->buf) > 16 ? params->buf + 16 : "");
 	return(params->sendString("ok"));
 }
 
@@ -4325,7 +4391,7 @@ int Mgmt_custom_headers_dump(Mgmt_params *params) {
 	}
 	char ch_type[100] = "";
 	if(strlen(params->buf) > params->command.length() + 1) {
-		sscanf(params->buf + params->command.length() + 1, "%s", ch_type);
+		sscanf(params->buf + params->command.length() + 1, "%99s", ch_type);
 	}
 	extern CustomHeaders *custom_headers_cdr;
 	extern CustomHeaders *custom_headers_message;
@@ -4386,11 +4452,11 @@ int Mgmt_getfile_in_tar_check_complete(Mgmt_params *params) {
 		params->registerCommand("getfile_in_tar_check_complete", "getfile in tar check complete");
 		return(0);
 	}
-	char tar_filename[2048];
-	char filename[2048];
-	char dateTimeKey[2048];
+	char tar_filename[2048] = "";
+	char filename[2048] = "";
+	char dateTimeKey[2048] = "";
 
-	sscanf(params->buf, "getfile_in_tar_check_complete %s %s %s", tar_filename, filename, dateTimeKey);
+	sscanf(params->buf, "getfile_in_tar_check_complete %2047s %2047s %2047s", tar_filename, filename, dateTimeKey);
 
 	const char *rslt = getfile_in_tar_completed.check(tar_filename, filename, dateTimeKey) ? "OK" : "uncomplete";
 
@@ -4411,10 +4477,10 @@ int Mgmt_getfile_in_tar(Mgmt_params *params) {
 	bool zip = strstr(params->buf, "getfile_in_tar_zip");
 	params->zip = zip;
 
-	char tar_filename[2048];
-	char filename[2048];
-	char dateTimeKey[2048];
-	u_int32_t recordId = 0;
+	char tar_filename[2048] = "";
+	char filename[2048] = "";
+	char dateTimeKey[2048] = "";
+	u_int64_t recordId = 0;
 	char tableType[100] = "";
 	char *tarPosI = new FILE_LINE(13011) char[1000000];
 	unsigned spool_index = 0;
@@ -4422,7 +4488,7 @@ int Mgmt_getfile_in_tar(Mgmt_params *params) {
 	char end_string[100] = "";
 	*tarPosI = 0;
 
-	sscanf(params->buf, (string(zip ? "getfile_in_tar_zip" : "getfile_in_tar") + " %s %s %s %u %s %s %u %i %s").c_str(), 
+	sscanf(params->buf, (string(zip ? "getfile_in_tar_zip" : "getfile_in_tar") + " %2047s %2047s %2047s %" int_64_format_prefix "lu %99s %999999s %u %i %99s").c_str(),
 	       tar_filename, filename, dateTimeKey, &recordId, tableType, tarPosI, &spool_index, &type_spool_file, end_string);
 	if(type_spool_file == tsf_na) {
 		type_spool_file = findTypeSpoolFile(spool_index, tar_filename);
@@ -4453,7 +4519,7 @@ int Mgmt_getfile_in_tar(Mgmt_params *params) {
 	Tar tar;
 	if(!tar.tar_open(tar_filepathname, O_RDONLY)) {
 		string filename_conv = filename;
-		prepare_string_to_filename((char*)filename_conv.c_str());
+		prepare_string_to_filename(&filename_conv);
 		tar.tar_read_send_parameters(params);
 		tar.tar_read(filename_conv.c_str(), recordId, tableType, tarPosI);
 		if(tar.isReadEnd()) {
@@ -4486,11 +4552,11 @@ int Mgmt_getfile(Mgmt_params *params) {
 	}
 	params->zip = strstr(params->buf, "getfile_zip");
 
-	char filename[2048];
+	char filename[2048] = "";
 	unsigned spool_index = 0;
 	int type_spool_file = (int)tsf_na;
 
-	sscanf(params->buf, params->zip ? "getfile_zip %s %u %i" : "getfile %s %u %i", filename, &spool_index, &type_spool_file);
+	sscanf(params->buf, params->zip ? "getfile_zip %2047s %u %i" : "getfile %2047s %u %i", filename, &spool_index, &type_spool_file);
 	if(strstr(filename, "../")) {
 		return(params->sendString("access denied"));
 	}
@@ -4512,12 +4578,13 @@ int Mgmt_file_exists(Mgmt_params *params) {
 	}
 
 	char *filename = new FILE_LINE(0) char[1024 * 100];
+	filename[0] = 0;
 	unsigned spool_index = 0;
 	int type_spool_file = (int)tsf_na;
 	u_int64_t size;
 	string rslt;
 
-	sscanf(params->buf, "file_exists %s %u %i", filename, &spool_index, &type_spool_file);
+	sscanf(params->buf, "file_exists %102399s %u %i", filename, &spool_index, &type_spool_file);
 	int type_spool_file_orig = type_spool_file;
 
 	if(strchr(filename, '|')) {
@@ -4603,13 +4670,13 @@ int Mgmt_fileexists(Mgmt_params *params) {
 		params->registerCommand("fileexists", "file exists 2");
 		return(0);
 	}
-	char filename[2048];
-	unsigned int size;
+	char filename[2048] = "";
+	u_int64_t size;
 	char buf_output[1024];
 
-	sscanf(params->buf, "fileexists %s", filename);
+	sscanf(params->buf, "fileexists %2047s", filename);
 	size = file_size(filename);
-	snprintf(buf_output, sizeof(buf_output), "%d", size);
+	snprintf(buf_output, sizeof(buf_output), "%" int_64_format_prefix "lu", size);
 	return(params->sendString(buf_output));
 }
 
@@ -4618,8 +4685,8 @@ int Mgmt_flush_tar(Mgmt_params *params) {
 		params->registerCommand("flush_tar", "flush_tar");
 		return(0);
 	}
-	char filename[2048];
-	sscanf(params->buf, "flush_tar %s", filename);
+	char filename[2048] = "";
+	sscanf(params->buf, "flush_tar %2047s", filename);
 	flushTar(filename);
 	return(params->sendString("OK"));
 }
@@ -4630,10 +4697,11 @@ int Mgmt_genhttppcap(Mgmt_params *params) {
 		return(0);
 	}
 
-	char timestamp_from[100];
-	char timestamp_to[100];
+	char timestamp_from[100] = "";
+	char timestamp_to[100] = "";
 	char *ids = new FILE_LINE(13012) char [1000000];
-	sscanf(params->buf, "genhttppcap %19[T0-9--: ] %19[T0-9--: ] %s", timestamp_from, timestamp_to, ids);
+	ids[0] = 0;
+	sscanf(params->buf, "genhttppcap %19[T0-9--: ] %19[T0-9--: ] %999999s", timestamp_from, timestamp_to, ids);
 	/*
 	   cout << timestamp_from << endl
 	   << timestamp_to << endl
@@ -4693,8 +4761,8 @@ int Mgmt_custipcache_get_cust_id(Mgmt_params *params) {
 		params->registerCommand("custipcache_get_cust_id", "custipcache_get_cust_id");
 		return(0);
 	}
-	char ip[INET6_ADDRSTRLEN];
-	sscanf(params->buf, "custipcache_get_cust_id %s", ip);
+	char ip[INET6_ADDRSTRLEN] = "";
+	sscanf(params->buf, "custipcache_get_cust_id %45s", ip);
 	CustIpCache *custIpCache = getCustIpCache();
 	if(custIpCache) {
 		unsigned int cust_id = custIpCache->getCustByIp(str_2_vmIP(ip));
@@ -4886,7 +4954,7 @@ int Mgmt_gitUpgrade(Mgmt_params *params) {
 		params->registerCommand("gitUpgrade", "do upgrade from git");
 		return(0);
 	}
-	char cmd[1024];
+	char cmd[1024] = "";
 	sscanf(params->buf, "gitUpgrade %1023s", cmd);
 	RestartUpgrade upgrade;
 	bool rslt = upgrade.runGitUpgrade(cmd);
@@ -5514,7 +5582,7 @@ int Mgmt_thread(Mgmt_params *params) {
 		thread_params[i][0] = 0;
 	}
 	if(strlen(params->buf) > params->command.length() + 1) {
-		sscanf(params->buf + params->command.length() + 1, "%s %s %s %s %s",
+		sscanf(params->buf + params->command.length() + 1, "%99s %99s %99s %99s %99s",
 		       thread_params[0], thread_params[1], thread_params[2], thread_params[3], thread_params[4]);
 	}
 	if(!strcasecmp(thread_params[0], "rtp")) {
@@ -5658,7 +5726,7 @@ int Mgmt_usleep(Mgmt_params *params) {
 		us_params[i][0] = 0;
 	}
 	if(strlen(params->buf) > params->command.length() + 1) {
-		sscanf(params->buf + params->command.length() + 1, "%s %s %s %s %s",
+		sscanf(params->buf + params->command.length() + 1, "%99s %99s %99s %99s %99s",
 		       us_params[0], us_params[1], us_params[2], us_params[3], us_params[4]);
 	}
 	extern string usleep_stats(unsigned int useconds_lt);
@@ -5860,7 +5928,7 @@ int Mgmt_memalloc_test(Mgmt_params *params) {
 	}
 	static queue<char*> alloc_queue;
 	if(!strncmp(params->buf, "memalloc_alloc", 14)) {
-		unsigned size = atoi(params->buf + 15);
+		unsigned size = strlen(params->buf) > 15 ? atoi(params->buf + 15) : 0;
 		if(size > 0) {
 			char *block = new FILE_LINE(0) char[size];
 			if(block) {
@@ -5919,7 +5987,9 @@ int Mgmt_get_sensor_information(Mgmt_params *params) {
 	for(unsigned i = 0; i < sizeof(next_params) / sizeof(next_params[0]); i++) {
 		next_params[i][0] = 0;
 	}
-	sscanf(params->buf + params->command.length() + 1, "%s %s %s %s", type_information, next_params[0], next_params[1], next_params[2]);
+	if(strlen(params->buf) > params->command.length() + 1) {
+		sscanf(params->buf + params->command.length() + 1, "%255s %255s %255s %255s", type_information, next_params[0], next_params[1], next_params[2]);
+	}
 	if(string(next_params[0]) == "zip") {
 		params->zip = true;
 	}
@@ -6153,7 +6223,7 @@ int Mgmt_set_pcap_stat_period(Mgmt_params *params) {
 		params->registerCommand("set_pcap_stat_period", "set_pcap_stat_period");
 		return(0);
 	}
-	int new_pcap_stat_period = atoi(params->buf + 21);
+	int new_pcap_stat_period = strlen(params->buf) > 21 ? atoi(params->buf + 21) : 0;
 	if(new_pcap_stat_period > 0 && new_pcap_stat_period < 600) {
 		sverb.pcap_stat_period = new_pcap_stat_period;
 	}
@@ -6167,7 +6237,7 @@ int Mgmt_setverbparam(Mgmt_params *params) {
 	}
 
 	extern void parse_verb_param(string verbParam);
-	string verbparam = params->buf + 13;
+	string verbparam = strlen(params->buf) > 13 ? params->buf + 13 : "";
 	size_t posEndLine = verbparam.find("\n");
 	if(posEndLine != string::npos) {
 		verbparam.resize(posEndLine);

@@ -2916,7 +2916,7 @@ unsigned int CleanSpool::get_reduk_maxpoolsize(unsigned int maxpoolsize) {
 	if(opt_cleanspool_use_files) {
 		extern TarQueue *tarQueue[2];
 		if(tarQueue[spoolIndex]) {
-			unsigned int open_tars_size = tarQueue[spoolIndex]->sumSizeOpenTars() / (1204 * 1024);
+			unsigned int open_tars_size = tarQueue[spoolIndex]->sumSizeOpenTars() / (1024 * 1024);
 			if(open_tars_size < reduk_maxpoolsize) {
 				reduk_maxpoolsize -= open_tars_size;
 			} else {

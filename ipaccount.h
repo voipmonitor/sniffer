@@ -27,6 +27,22 @@ struct octects_t {
 };
 
 struct octects_live_t {
+	octects_live_t() {
+		all = 0;
+		dst_octects = 0;
+		dst_numpackets = 0;
+		src_octects = 0;
+		src_numpackets = 0;
+		voipdst_octects = 0;
+		voipdst_numpackets = 0;
+		voipsrc_octects = 0;
+		voipsrc_numpackets = 0;
+		all_octects = 0;
+		voipall_octects = 0;
+		all_numpackets = 0;
+		voipall_numpackets = 0;
+		fetch_timestamp = 0;
+	}
 	int all;
 	unsigned long long int dst_octects;
 	unsigned int dst_numpackets;
