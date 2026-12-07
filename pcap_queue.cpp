@@ -1041,7 +1041,11 @@ bool pcap_block_store::compress_lz4() {
 		syslog(LOG_ERR, "packetbuffer: lz4_compress: lz4 buffer allocation failed - PACKETBUFFER BLOCK DROPPED!");
 		return(false);
 	}
+	#if LZ4_VERSION_NUMBER >= 11100 // lz4 >= 1.11.0: LZ4_compress() is no longer declared in lz4.h
+	int lz4_size = LZ4_compress_default((char*)this->block, (char*)lz4Buff, (int)this->size, (int)lz4BuffSize);
+	#else
 	int lz4_size = LZ4_compress((char*)this->block, (char*)lz4Buff, this->size);
+	#endif
 	if(lz4_size > 0) {
 		delete [] this->block;
 		this->block = new FILE_LINE(15016) u_char[lz4_size];
