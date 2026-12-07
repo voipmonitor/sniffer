@@ -13206,7 +13206,7 @@ void Calltable::processCallsInChartsCache_thread(int threadIndex) {
 				processCallsInChartsCache_batch(threadIndex);
 				if(chc_threads_count > 1) {
 					for(int i = 1; i < chc_threads_count; i++) {
-						sem_wait(&chc_threads[i].sem[1]);
+						vm_sem_wait(&chc_threads[i].sem[1]);
 					}
 				}
 				u_int64_t _end = getTimeUS();
@@ -13251,7 +13251,7 @@ void Calltable::processCallsInChartsCache_thread(int threadIndex) {
 			 chc_threads_count_mod = 0;
 		}
 		while(terminating_charts_cache < 2) {
-			sem_wait(&chc_threads[threadIndex].sem[0]);
+			vm_sem_wait(&chc_threads[threadIndex].sem[0]);
 			if(terminating_charts_cache == 2) {
 				break;
 			}

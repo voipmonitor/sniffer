@@ -111,9 +111,9 @@ void HeapSafeMemcpyError(const char *errorString, const char *file = NULL, unsig
 void HeapSafeMemsetError(const char *errorString, const char *file = NULL, unsigned int line = 0);
 
 
-inline void *memcpy_heapsafe(void *destination, const void *destination_begin, const void *source, const void *source_begin, size_t length,
-			     const char *file = NULL, unsigned int line = 0) {
-	#if HEAPSAFE
+#if HEAPSAFE
+inline void _heapsafe_check_copy(const void *destination, const void *destination_begin, const void *source, const void *source_begin, size_t length,
+				 const char *file, unsigned int line) {
 	extern unsigned int HeapSafeCheck;
 	if(HeapSafeCheck & _HeapSafeErrorBeginEnd) {
 		bool error = false;
@@ -158,6 +158,13 @@ inline void *memcpy_heapsafe(void *destination, const void *destination_begin, c
 			}
 		}
 	}
+}
+#endif
+
+inline void *memcpy_heapsafe(void *destination, const void *destination_begin, const void *source, const void *source_begin, size_t length,
+			     const char *file = NULL, unsigned int line = 0) {
+	#if HEAPSAFE
+	_heapsafe_check_copy(destination, destination_begin, source, source_begin, length, file, line);
 	#endif
 	return(memcpy(destination, source, length));
 }
@@ -166,6 +173,20 @@ inline void *memcpy_heapsafe(void *destination, const void *source, size_t lengt
 			     const char *file = NULL, unsigned int line = 0) {
 	return(memcpy_heapsafe(destination, destination, source, source, length,
 			       file, line));
+}
+
+inline void *memmove_heapsafe(void *destination, const void *destination_begin, const void *source, const void *source_begin, size_t length,
+			      const char *file = NULL, unsigned int line = 0) {
+	#if HEAPSAFE
+	_heapsafe_check_copy(destination, destination_begin, source, source_begin, length, file, line);
+	#endif
+	return(memmove(destination, source, length));
+}
+
+inline void *memmove_heapsafe(void *destination, const void *source, size_t length,
+			      const char *file = NULL, unsigned int line = 0) {
+	return(memmove_heapsafe(destination, destination, source, source, length,
+				file, line));
 }
 
 inline void *memset_heapsafe(void *ptr, void *ptr_begin, int value, size_t length,

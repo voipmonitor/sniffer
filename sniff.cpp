@@ -11184,7 +11184,7 @@ void *PreProcessPacket::nextThreadFunction(int next_thread_index_plus) {
 		#endif
 	 
 		if(opt_preprocess_packets_next_thread_sem_sync) {
-			sem_wait(&next_thread->sem_sync);
+			vm_sem_wait(&next_thread->sem_sync);
 		} else {
 			while(!this->term_preProcess && !next_thread_data->data_ready && !next_thread->terminate) {
 				extern unsigned int opt_sip_batch_usleep;
@@ -11612,7 +11612,7 @@ void *PreProcessPacket::outThreadFunction() {
 									++completed;
 									sem_trywait(&this->sem_items_ready);
 								} else {
-									sem_wait(&this->sem_items_ready);
+									vm_sem_wait(&this->sem_items_ready);
 								}
 							}
 						} else {
@@ -11644,7 +11644,7 @@ void *PreProcessPacket::outThreadFunction() {
 					if(!_process_only_in_next_threads) {
 						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
 							for(int i = 0; i < _next_threads_count; i++) {
-								sem_wait(&this->next_threads[i].sem_done);
+								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
 							for(int i = 0; i < _next_threads_count; i++) {
@@ -11742,7 +11742,7 @@ void *PreProcessPacket::outThreadFunction() {
 									++completed;
 									sem_trywait(&this->sem_items_ready);
 								} else {
-									sem_wait(&this->sem_items_ready);
+									vm_sem_wait(&this->sem_items_ready);
 								}
 							}
 						} else {
@@ -11780,7 +11780,7 @@ void *PreProcessPacket::outThreadFunction() {
 					if(!_process_only_in_next_threads) {
 						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
 							for(int i = 0; i < _next_threads_count; i++) {
-								sem_wait(&this->next_threads[i].sem_done);
+								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
 							for(int i = 0; i < _next_threads_count; i++) {
@@ -11978,7 +11978,7 @@ void *PreProcessPacket::outThreadFunction() {
 								++completed;
 								sem_trywait(&this->sem_items_ready);
 							} else {
-								sem_wait(&this->sem_items_ready);
+								vm_sem_wait(&this->sem_items_ready);
 							}
 						}
 					} else {
@@ -12016,7 +12016,7 @@ void *PreProcessPacket::outThreadFunction() {
 					if(!_process_only_in_next_threads) {
 						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
 							for(int i = 0; i < _next_threads_count; i++) {
-								sem_wait(&this->next_threads[i].sem_done);
+								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
 							for(int i = 0; i < _next_threads_count; i++) {
@@ -12131,7 +12131,7 @@ void *PreProcessPacket::outThreadFunction() {
 							if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
 								if(_lock_calls_listMAP) {
 									for(int i = 0; i < _next_threads_count; i++) {
-										sem_wait(&this->sem_items_ready);
+										vm_sem_wait(&this->sem_items_ready);
 									}
 									calltable->unlock_calls_listMAP();
 									_lock_calls_listMAP = false;
@@ -12141,7 +12141,7 @@ void *PreProcessPacket::outThreadFunction() {
 										++completed;
 										sem_trywait(&this->sem_items_ready);
 									} else {
-										sem_wait(&this->sem_items_ready);
+										vm_sem_wait(&this->sem_items_ready);
 									}
 								}
 							} else {
@@ -12189,7 +12189,7 @@ void *PreProcessPacket::outThreadFunction() {
 						if(!_process_only_in_next_threads) {
 							if(opt_preprocess_packets_next_thread_sem_sync == 2) {
 								for(int i = 0; i < _next_threads_count; i++) {
-									sem_wait(&this->next_threads[i].sem_done);
+									vm_sem_wait(&this->next_threads[i].sem_done);
 								}
 							} else {
 								for(int i = 0; i < _next_threads_count; i++) {
@@ -12256,7 +12256,7 @@ void *PreProcessPacket::outThreadFunction() {
 										++completed;
 										sem_trywait(&this->sem_items_ready);
 									} else {
-										sem_wait(&this->sem_items_ready);
+										vm_sem_wait(&this->sem_items_ready);
 									}
 								}
 							} else {
@@ -12288,7 +12288,7 @@ void *PreProcessPacket::outThreadFunction() {
 						if(!_process_only_in_next_threads) {
 							if(opt_preprocess_packets_next_thread_sem_sync == 2) {
 								for(int i = 0; i < _next_threads_count; i++) {
-									sem_wait(&this->next_threads[i].sem_done);
+									vm_sem_wait(&this->next_threads[i].sem_done);
 								}
 							} else {
 								for(int i = 0; i < _next_threads_count; i++) {
@@ -12401,7 +12401,7 @@ void *PreProcessPacket::outThreadFunction() {
 									++completed;
 									sem_trywait(&this->sem_items_ready);
 								} else {
-									sem_wait(&this->sem_items_ready);
+									vm_sem_wait(&this->sem_items_ready);
 								}
 							}
 						} else {
@@ -12442,7 +12442,7 @@ void *PreProcessPacket::outThreadFunction() {
 					if(!_process_only_in_next_threads) {
 						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
 							for(int i = 0; i < _next_threads_count; i++) {
-								sem_wait(&this->next_threads[i].sem_done);
+								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
 							for(int i = 0; i < _next_threads_count; i++) {
@@ -12537,7 +12537,7 @@ void *PreProcessPacket::outThreadFunction() {
 									++completed;
 									sem_trywait(&this->sem_items_ready);
 								} else {
-									sem_wait(&this->sem_items_ready);
+									vm_sem_wait(&this->sem_items_ready);
 								}
 							}
 						} else {
@@ -12569,7 +12569,7 @@ void *PreProcessPacket::outThreadFunction() {
 					if(!_process_only_in_next_threads) {
 						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
 							for(int i = 0; i < _next_threads_count; i++) {
-								sem_wait(&this->next_threads[i].sem_done);
+								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
 							for(int i = 0; i < _next_threads_count; i++) {
@@ -15398,7 +15398,7 @@ void *ProcessRtpPacket::nextThreadFunction(int next_thread_index_plus) {
 	s_hash_thread_data *hash_thread_data = &hash_thread->hash_data;
 	while(!hash_thread->terminate) {
 		if(opt_process_rtp_packets_hash_next_thread_sem_sync) {
-			if(sem_wait(&hash_thread->sem_sync) != 0) {
+			if(vm_sem_wait(&hash_thread->sem_sync) != 0) {
 				continue;
 			}
 		} else {
@@ -15533,7 +15533,7 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 							++batch_index_distribute;
 							sem_trywait(&this->sem_items_ready);
 						} else {
-							sem_wait(&this->sem_items_ready);
+							vm_sem_wait(&this->sem_items_ready);
 						}
 					}
 				} else {
@@ -15579,7 +15579,7 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 				batch_unlock.flush();
 				if(opt_process_rtp_packets_hash_next_thread_sem_sync == 2) {
 					for(int i = 0; i < _process_rtp_packets_hash_next_threads; i++) {
-						sem_wait(&this->hash_next_threads[i].sem_done);
+						vm_sem_wait(&this->hash_next_threads[i].sem_done);
 					}
 				} else {
 					for(int i = 0; i < _process_rtp_packets_hash_next_threads; i++) {

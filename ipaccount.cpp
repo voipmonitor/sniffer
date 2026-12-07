@@ -220,7 +220,7 @@ inline void Ipacc::push(time_t timestamp, vmIP saddr, vmIP daddr, vmPort port, i
 	extern int opt_ipacc_qring_sem_sync;
 	if(opt_ipacc_qring_sem_sync) {
 		if(sem_trywait(&this->sem_qring_free_count) == -1) {
-			sem_wait(&this->sem_qring_free_count);
+			vm_sem_wait(&this->sem_qring_free_count);
 		}
 	} else {
 		while(this->qring[this->writeit].used != 0) {
@@ -732,7 +732,7 @@ void Ipacc::processSave_thread(int threadIndex) {
 				delete save_thread_data[threadIndex].data;
 				if(data_counter > 1) {
 					for(unsigned i = 1; i < data_counter; i++) {
-						sem_wait(&save_thread_data[i].sem[1]);
+						vm_sem_wait(&save_thread_data[i].sem[1]);
 					}
 				}
 			} else {
@@ -742,7 +742,7 @@ void Ipacc::processSave_thread(int threadIndex) {
 		terminating_save_threads = 2;
 	} else {
 		while(terminating_save_threads < 2) {
-			sem_wait(&save_thread_data[threadIndex].sem[0]);
+			vm_sem_wait(&save_thread_data[threadIndex].sem[0]);
 			if(terminating_save_threads == 2) {
 				break;
 			}

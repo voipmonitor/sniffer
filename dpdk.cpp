@@ -1217,7 +1217,7 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 	}
 	#endif
 	if(config->type_read_thread == _dpdk_trt_rte) {
-		u_int16_t nb_rte_read_threads = count_rte_read_threads();
+		u_int16_t nb_rte_read_threads = dpdk->rx_queues ? count_rte_read_threads() : 1;
 		for(uint16_t rte_read_thread_id = 0; rte_read_thread_id < nb_rte_read_threads; rte_read_thread_id++) {
 			int lcore_id = dpdk_tools->getFreeLcore(cDpdkTools::_tlc_read, numa_node);
 			dpdk_eval_res(lcore_id, lcore_id < 0 ? "not available free lcore for read thread" : NULL, 2, error,
@@ -1251,6 +1251,7 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 				      cores_info.c_str());
 			if(ret < 0) {
 				__SYNC_DEC(dpdk->rte_threads_running);
+				delete arg;
 				return(PCAP_ERROR);
 			}
 			dpdk_tools->setUseLcore(lcore_id);
@@ -1397,33 +1398,44 @@ void dpdk_reset_statistics(sDpdkHandle *dpdk, bool flush_buffer) {
 int dpdk_read_proc(sDpdk *dpdk) {
 	rte_mbuf *pkts_burst[MAX_PKT_BURST];
 	u_int64_t timestamp_us;
+	uint16_t nb_rxq = dpdk->nb_rxq > 0 ? dpdk->nb_rxq : 1;
 	if(dpdk->rx_queues) {
 		sDpdkRxToWorkerQueue *rx_queue = &dpdk->rx_queues[0];
 		int nb_rx_sum = 0;
 		cDpdkIdleWait idle_wait(dpdk->config.read_usleep_if_no_packet, dpdk->config.read_usleep_type, cDpdkIdleWait::READ_MAX_IDLE_SLEEP_US);
-		for(int i = 0; i < dpdk->config.iterations_per_call; i++) {
-			int nb_rx = (int)rte_eth_rx_burst(dpdk->portid, 0, pkts_burst, MAX_PKT_BURST);
-			if(likely(nb_rx)) {
-				timestamp_us = dpdk->timer.getTimestampUs();
-				rx_queue->enqueue_burst(pkts_burst, (uint16_t)nb_rx, timestamp_us);
-				nb_rx_sum += nb_rx;
-				idle_wait.onPackets((uint16_t)nb_rx);
+		for(int i = 0; i < dpdk->config.iterations_per_call && !dpdk->terminating; i++) {
+			uint32_t iter_rx_total = 0;
+			for(uint16_t q = 0; q < nb_rxq; q++) {
+				int nb_rx = (int)rte_eth_rx_burst(dpdk->portid, q, pkts_burst, MAX_PKT_BURST);
+				if(likely(nb_rx)) {
+					timestamp_us = dpdk->timer.getTimestampUs();
+					rx_queue->enqueue_burst(pkts_burst, (uint16_t)nb_rx, timestamp_us);
+					iter_rx_total += (uint32_t)nb_rx;
+					nb_rx_sum += nb_rx;
+				}
+			}
+			if(likely(iter_rx_total > 0)) {
+				idle_wait.onPackets(iter_rx_total);
 			} else {
 				idle_wait.wait();
 			}
 		}
 		return(nb_rx_sum);
 	} else {
-		int nb_rx = (int)rte_eth_rx_burst(dpdk->portid, 0, pkts_burst, MAX_PKT_BURST);
-		if(likely(nb_rx)) {
-			timestamp_us = dpdk->timer.getTimestampUs();
-			u_int32_t tv_sec = (u_int32_t)(timestamp_us / 1000000ULL);
-			u_int32_t tv_usec = (u_int32_t)(timestamp_us % 1000000ULL);
-			for(int i = 0; i < nb_rx; i++) {
-				dpdk_process_packet(dpdk, pkts_burst[i], tv_sec, tv_usec);
+		int nb_rx_sum = 0;
+		for(uint16_t q = 0; q < nb_rxq; q++) {
+			int nb_rx = (int)rte_eth_rx_burst(dpdk->portid, q, pkts_burst, MAX_PKT_BURST);
+			if(likely(nb_rx)) {
+				timestamp_us = dpdk->timer.getTimestampUs();
+				u_int32_t tv_sec = (u_int32_t)(timestamp_us / 1000000ULL);
+				u_int32_t tv_usec = (u_int32_t)(timestamp_us % 1000000ULL);
+				for(int i = 0; i < nb_rx; i++) {
+					dpdk_process_packet(dpdk, pkts_burst[i], tv_sec, tv_usec);
+				}
+				nb_rx_sum += nb_rx;
 			}
 		}
-		return(nb_rx);
+		return(nb_rx_sum);
 	}
 }
 
@@ -1620,7 +1632,8 @@ u_int16_t count_rte_read_threads() {
 	#endif
 	extern int opt_dpdk_nb_rxq;
 	extern bool opt_dpdk_rxq_per_thread;
-	return(opt_dpdk_rxq_per_thread && opt_dpdk_nb_rxq > 1 ? opt_dpdk_nb_rxq : 1);
+	extern int opt_dpdk_worker_thread;
+	return(opt_dpdk_worker_thread && opt_dpdk_rxq_per_thread && opt_dpdk_nb_rxq > 1 ? opt_dpdk_nb_rxq : 1);
 }
 
 double rte_read_thread_cpu_usage(sDpdk *dpdk, u_int16_t rte_read_thread_id) {
@@ -1822,16 +1835,23 @@ static int rte_read_thread(void *arg) {
 				pkts_burst_cnt = 0;
 				uint32_t total_rx = 0;
 				while(pkts_burst_cnt < (unsigned)opt_dpdk_batch_read) {
-					nb_rx[pkts_burst_cnt] = rte_eth_rx_burst(dpdk->portid, 0, pkts_burst[pkts_burst_cnt], MAX_PKT_BURST);
-					if(!nb_rx[pkts_burst_cnt]) {
+					bool got_any = false;
+					for(uint16_t q = 0; q < nb_rxq && pkts_burst_cnt < (unsigned)opt_dpdk_batch_read; q++) {
+						nb_rx[pkts_burst_cnt] = rte_eth_rx_burst(dpdk->portid, q, pkts_burst[pkts_burst_cnt], MAX_PKT_BURST);
+						if(!nb_rx[pkts_burst_cnt]) {
+							continue;
+						}
+						got_any = true;
+						total_rx += nb_rx[pkts_burst_cnt];
+						#if LOG_PACKETS_SUM
+						dpdk->count_packets[0] += nb_rx[pkts_burst_cnt];
+						#endif
+						timestamp_us[pkts_burst_cnt] = dpdk->timer.getTimestampUs();
+						++pkts_burst_cnt;
+					}
+					if(!got_any) {
 						break;
 					}
-					total_rx += nb_rx[pkts_burst_cnt];
-					#if LOG_PACKETS_SUM
-					dpdk->count_packets[0] += nb_rx[pkts_burst_cnt];
-					#endif
-					timestamp_us[pkts_burst_cnt] = dpdk->timer.getTimestampUs();
-					++pkts_burst_cnt;
 				}
 				if(likely(pkts_burst_cnt)) {
 					for(unsigned i = 0; i < pkts_burst_cnt; i++) {
@@ -1908,31 +1928,39 @@ static int rte_read_thread(void *arg) {
 				#endif
 			}
 		} else {
+			extern int opt_dpdk_nb_rxq;
+			uint16_t nb_rxq = opt_dpdk_nb_rxq > 0 ? opt_dpdk_nb_rxq : 1;
 			while(!dpdk->terminating) {
 				#if DEBUG_CYCLES
 				dpdk->cycles[0].setBegin();
 				dpdk->cycles[1].setBegin();
 				#endif
-				nb_rx = rte_eth_rx_burst(dpdk->portid, 0, pkts_burst, MAX_PKT_BURST);
-				#if DEBUG_CYCLES
-				dpdk->cycles[1].setEnd();
-				dpdk->cycles[2].setBegin();
-				#endif
-				if(likely(nb_rx)) {
-					#if LOG_PACKETS_SUM
-					dpdk->count_packets[0] += nb_rx;
+				uint32_t iter_rx_total = 0;
+				for(uint16_t q = 0; q < nb_rxq; q++) {
+					nb_rx = rte_eth_rx_burst(dpdk->portid, q, pkts_burst, MAX_PKT_BURST);
+					#if DEBUG_CYCLES
+					dpdk->cycles[1].setEnd();
+					dpdk->cycles[2].setBegin();
 					#endif
-					timestamp_us = dpdk->timer.getTimestampUs();
-					u_int32_t tv_sec = (u_int32_t)(timestamp_us / 1000000ULL);
-					u_int32_t tv_usec = (u_int32_t)(timestamp_us % 1000000ULL);
-					for(uint16_t i = 0; i < nb_rx; i++) {
-						dpdk_process_packet_2(dpdk, pkts_burst[i], tv_sec, tv_usec
-								      #if WORKER2_THREAD_SUPPORT
-								      ,true 
-								      #endif
-								      );
+					if(likely(nb_rx)) {
+						iter_rx_total += nb_rx;
+						#if LOG_PACKETS_SUM
+						dpdk->count_packets[0] += nb_rx;
+						#endif
+						timestamp_us = dpdk->timer.getTimestampUs();
+						u_int32_t tv_sec = (u_int32_t)(timestamp_us / 1000000ULL);
+						u_int32_t tv_usec = (u_int32_t)(timestamp_us % 1000000ULL);
+						for(uint16_t i = 0; i < nb_rx; i++) {
+							dpdk_process_packet_2(dpdk, pkts_burst[i], tv_sec, tv_usec
+									      #if WORKER2_THREAD_SUPPORT
+									      ,true 
+									      #endif
+									      );
+						}
 					}
-					idle_wait.onPackets(nb_rx);
+				}
+				if(likely(iter_rx_total > 0)) {
+					idle_wait.onPackets(iter_rx_total);
 				} else {
 					idle_wait.wait();
 				}
@@ -2205,8 +2233,9 @@ static inline void dpdk_process_packet_2__mbufs_in_packetbuffer(sDpdk *dpdk, rte
 	pcap_pkthdr pcap_header;
 	pcap_header.ts.tv_sec = tv_sec;
 	pcap_header.ts.tv_usec = tv_usec;
+	uint32_t data_len = rte_pktmbuf_data_len(mbuff);
 	uint32_t pkt_len = get_len(mbuff);
-	uint32_t caplen = get_caplen(pkt_len, dpdk);
+	uint32_t caplen = get_caplen(data_len, dpdk);
 	pcap_header.caplen = caplen;
 	pcap_header.len = pkt_len;
 	rte_prefetch0(rte_pktmbuf_mtod(mbuff, void *));
@@ -3475,7 +3504,7 @@ unsigned cGlobalDpdkTools::get_planned_memory_consumption_mb(string *log) {
 	// ring buffer for worker thread
 	extern int opt_dpdk_read_thread;
 	extern int opt_dpdk_worker_thread;
-	if(opt_dpdk_worker_thread == 2) {
+	if(opt_dpdk_worker_thread == 1 || opt_dpdk_worker_thread == 2) {
 		uint16_t nb_rx_queues = opt_dpdk_read_thread == _dpdk_trt_rte ? count_rte_read_threads() : 1;
 		unsigned int per_queue_ring_size = sDpdkRxToWorkerQueue::calcPerQueueRingSize(RING_SIZE, nb_rx_queues);
 		u_int64_t memory_consumption_ring_buffer_worker_thread = (u_int64_t)nb_rx_queues * per_queue_ring_size * 8;
@@ -3495,7 +3524,9 @@ unsigned cGlobalDpdkTools::get_planned_memory_consumption_mb(string *log) {
 		}
 	}
 	#endif
-	*log += "SUM: " + intToString(memory_consumption_sum / 1024 / 1024) + "MB";
+	if(log) {
+		*log += "SUM: " + intToString(memory_consumption_sum / 1024 / 1024) + "MB";
+	}
 #endif
 	return(memory_consumption_sum / 1024 / 1024);
 }

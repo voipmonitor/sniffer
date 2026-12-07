@@ -681,7 +681,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					return(0);
 				}
 				// packet is fragmented
-				if(ppd->ip_defrag->defrag(ppd->header_ip, header_packet, NULL, 0, pushToStack_queue_index) > 0) {
+				if(ppd->get_ip_defrag()->defrag(ppd->header_ip, header_packet, NULL, 0, pushToStack_queue_index) > 0) {
 					// packets are reassembled
 					ppd->header_ip = (iphdr2*)(HPP(*header_packet) + ppd->header_ip_offset);
 					ppd->pid.flags |= FLAG_FRAGMENTED;
@@ -769,7 +769,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 						}
 						return(0);
 					}
-					if(ppd->ip_defrag->defrag(ppd->header_ip, header_packet, NULL, 0, pushToStack_queue_index) > 0) {
+					if(ppd->get_ip_defrag()->defrag(ppd->header_ip, header_packet, NULL, 0, pushToStack_queue_index) > 0) {
 						ppd->header_ip = (iphdr2*)(HPP(*header_packet) + ppd->header_ip_offset);
 						ppd->header_ip->clear_frag_data();
 						for(unsigned i = 0; i < headers_ip_counter; i++) {
@@ -821,7 +821,9 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 	if((ppf & ppf_defrag) && ppd->header_ip) {
 		// if IP defrag is enabled, run each 10 seconds cleaning 
 		if(opt_udpfrag && (ppd->ipfrag_lastprune + 10) < HPH(*header_packet)->ts.tv_sec) {
-			ppd->ip_defrag->cleanup(HPH(*header_packet)->ts.tv_sec, false, pushToStack_queue_index, -1);
+			if(ppd->ip_defrag) {
+				ppd->ip_defrag->cleanup(HPH(*header_packet)->ts.tv_sec, false, pushToStack_queue_index, -1);
+			}
 			ppd->ipfrag_lastprune = HPH(*header_packet)->ts.tv_sec;
 			//TODO it would be good to still pass fragmented packets even it does not contain the last semant, the ipgrad_prune just wipes all unfinished frags
 		}
@@ -956,7 +958,6 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 	if(((ppf & ppf_calcMD5) || (ppf & ppf_dedup)) && ppd->header_ip) {
 		// check for duplicate packets (md5 is expensive operation - enable only if you really need it
 		if(opt_dup_check_type != _dedup_na && 
-		   ppd->dedup_buffer != NULL && 
 		   (((ppf & ppf_defragInPQout) && is_ip_frag == 1) ||
 		    (ppd->datalen > 0 && (opt_dup_check_ipheader || ppd->traillen < ppd->datalen))) &&
 		   !(ppd->flags.get_tcp() && opt_enable_http && (httpportmatrix[ppd->header_tcp->get_source()] || httpportmatrix[ppd->header_tcp->get_dest()])) &&
@@ -1095,10 +1096,10 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				*/
 				bool dupl_ct_md5 = false;
 				if(opt_dup_check_collision_test) {
-					dupl_ct_md5 = ppd->dedup_buffer_ct_md5->check_dupl(_dc_ct_md5, (eDedupType)opt_dup_check_type);
+					dupl_ct_md5 = ppd->get_dedup_buffer_ct_md5()->check_dupl(_dc_ct_md5, (eDedupType)opt_dup_check_type);
 				}
 				#endif
-				if(ppd->dedup_buffer->check_dupl(_dc, (eDedupType)opt_dup_check_type)) {
+				if(ppd->get_dedup_buffer()->check_dupl(_dc, (eDedupType)opt_dup_check_type)) {
 					#if DEDUPLICATE_COLLISION_TEST
 					if(opt_dup_check_collision_test && !dupl_ct_md5) {
 						extern u_int64_t duplicate_counter_collisions;

@@ -38,19 +38,20 @@ public:
 	pcap_block_store_queue();
 	~pcap_block_store_queue();
 	void push(pcap_block_store* blockStore) {
-		if(this->queueBlock->push(&blockStore, true)) {
-			this->add_sizeOfBlocks(blockStore->getUseSize());
+		size_t blockSize = blockStore->getUseSize();
+		this->add_sizeOfBlocks(blockSize);
+		if(!this->queueBlock->push(&blockStore, true)) {
+			this->sub_sizeOfBlocks(blockSize);
 		}
 	}
-	pcap_block_store* pop(bool removeFromFront = true, size_t blockSize = 0) {
+	pcap_block_store* pop(bool removeFromFront = true, size_t blockSize = (size_t)-1) {
 		pcap_block_store* blockStore = NULL;
 		if(this->queueBlock->get(&blockStore)) {
 			if(removeFromFront) {
+				size_t subSize = blockSize != (size_t)-1 ? blockSize : blockStore->getUseSize();
 				this->queueBlock->moveReadit();
+				this->sub_sizeOfBlocks(subSize);
 			}
-		}
-		if(blockStore && removeFromFront) {
-			this->sub_sizeOfBlocks(blockSize ? blockSize : blockStore->getUseSize());
 		}
 		return(blockStore);
 	}
@@ -95,7 +96,7 @@ public:
 	enum eTypeHandle {
 		typeHandlePush 	= 1,
 		typeHandlePop 	= 2,
-		typeHandleAll 	= 4
+		typeHandleAll 	= typeHandlePush | typeHandlePop
 	};
 public:
 	pcap_file_store(u_int id = 0, const char *folder = NULL);
@@ -108,8 +109,12 @@ public:
 		}
 		extern size_t opt_pcap_queue_file_store_max_size;
 		extern u_int opt_pcap_queue_file_store_max_time_ms;
+		u_int64_t now_ms = this->fileSize ? getTimeMS_rdtsc() : 0;
+		if(this->fileSize && now_ms < this->timestampMS) {
+			this->timestampMS = now_ms;
+		}
 		if(this->fileSize >= opt_pcap_queue_file_store_max_size ||
-		   (this->fileSize && getTimeMS_rdtsc() > (this->timestampMS + opt_pcap_queue_file_store_max_time_ms)) ||
+		   (this->fileSize && now_ms > (this->timestampMS + opt_pcap_queue_file_store_max_time_ms)) ||
 		   (this->fileSize && forceSetFull)) {
 			this->close(typeHandlePush);
 			this->full = true;
@@ -183,6 +188,8 @@ private:
 	std::string fileStoreFolder;
 	std::deque<pcap_block_store*> queueStore;
 	std::deque<pcap_file_store*> fileStore;
+	uint64_t fileStoreUseSize;
+	volatile u_int32_t fileStoreCount;
 	u_int lastFileStoreId;
 	volatile int _sync_queue;
 	volatile int _sync_fileStore;
@@ -211,6 +218,7 @@ struct sPcapStatData {
 		vector<sValue> childs;
 		sValue() {}
 		sValue(const string &name, const string &value, const string &unit = "") : name(name), value(value), unit(unit) {}
+		void add_json(JsonExport *arr) const;
 	};
 	struct sSectionValues {
 		string sect_id;
@@ -506,7 +514,7 @@ struct sPcapStatData {
 		bool packets_sum_valid;
 		bool valid;
 		sTraffic() { memset((void*)this, 0, sizeof(*this)); }
-		void load(class PcapQueue *instance);
+		void load(class PcapQueue *instance, int statPeriod = 1);
 		string title() const { return(""); }
 		string name() const { return("total_traffic"); }
 		string render(bool with_title = true) const;
@@ -642,7 +650,7 @@ struct sPcapStatData {
 		double sum_max;
 		int count_threads_sum_max;
 		sReadThreads() : sum_max(0), count_threads_sum_max(0) {}
-		void load(class PcapQueue *instance, int pstatDataIndex);
+		void load(class PcapQueue *instance, int pstatDataIndex, int statPeriod = 1);
 		string title() const { return("..."); }
 		string render(bool with_title = true) const;
 		void get_sections(vector<sValue> &out) const;
@@ -1134,6 +1142,12 @@ public:
 	void setEnableAutoTerminate(bool enableAutoTerminate);
 	bool start();
 	virtual void terminate();
+	void joinWriteThread() {
+		if(this->writeThreadHandle) {
+			pthread_join(this->writeThreadHandle, NULL);
+			this->writeThreadHandle = 0;
+		}
+	}
 	bool isInitOk();
 	bool isTerminated();
 	void setInstancePcapHandle(PcapQueue *pcapQueue);
@@ -1145,7 +1159,20 @@ public:
 	inline u_int16_t getPcapHandleIndex(int dlt);
 	void pcapStat(pcapStatTask task, int statPeriod = 1);
 	string pcapDropCountStat();
-	string externalError;
+	void setExternalError(const string &error) {
+		__SYNC_LOCK(this->_sync_externalError);
+		this->externalError = error;
+		__SYNC_UNLOCK(this->_sync_externalError);
+	}
+	string getExternalError(bool clear = false) {
+		__SYNC_LOCK(this->_sync_externalError);
+		string rslt = this->externalError;
+		if(clear) {
+			this->externalError.erase();
+		}
+		__SYNC_UNLOCK(this->_sync_externalError);
+		return(rslt);
+	}
 	void initStat();
 	void getThreadCpuUsage(bool writeThread = false);
 	bool threadInitIsOk() { return(isInitOk()); }
@@ -1235,6 +1262,8 @@ private:
 	u_int64_t lastTimeLogErrPcapNextExErrorReading;
 	u_long pcapStatLogCounter;
 	u_long pcapStatCpuCheckCounter;
+	string externalError;
+	volatile int _sync_externalError;
 friend struct sPcapStatData::sReadThreads;
 friend struct sPcapStatData::sTraffic;
 friend void *_PcapQueue_threadFunction(void *arg);
@@ -1244,30 +1273,11 @@ friend void *_PcapQueue_writeThreadFunction(void *arg);
 struct pcapProcessData {
 	pcapProcessData() {
 		null();
-		extern int opt_dup_check_type;
-		if(opt_dup_check_type != _dedup_na) {
-			extern int opt_dup_check_check_type;
-			this->dedup_buffer = new FILE_LINE(0) cPacketDuplBuffer((cPacketDuplBuffer::eType)opt_dup_check_check_type, (eDedupType)opt_dup_check_type);
-			#if DEDUPLICATE_COLLISION_TEST
-			extern bool opt_dup_check_collision_test;
-			if(opt_dup_check_collision_test) {
-				this->dedup_buffer_ct_md5 = new FILE_LINE(0) cPacketDuplBuffer(cPacketDuplBuffer::_hashtable, _dedup_md5);
-			} else {
-				this->dedup_buffer_ct_md5 = NULL;
-			}
-			#endif
-		} else {
-			this->dedup_buffer = NULL;
-			#if DEDUPLICATE_COLLISION_TEST
-			this->dedup_buffer_ct_md5 = new FILE_LINE(0) cPacketDuplBuffer(cPacketDuplBuffer::_hashtable, _dedup_md5);
-			#endif
-		}
-		extern int opt_udpfrag;
-		if(opt_udpfrag) {
-			ip_defrag = new FILE_LINE(0) cIpFrag();
-		} else {
-			ip_defrag = NULL;
-		}
+		this->dedup_buffer = NULL;
+		#if DEDUPLICATE_COLLISION_TEST
+		this->dedup_buffer_ct_md5 = NULL;
+		#endif
+		this->ip_defrag = NULL;
 	}
 	~pcapProcessData() {
 		if(this->dedup_buffer) {
@@ -1278,10 +1288,31 @@ struct pcapProcessData {
 			delete this->dedup_buffer_ct_md5;
 		}
 		#endif
-		extern int opt_udpfrag;
-		if(opt_udpfrag) {
-			delete ip_defrag;
+		if(this->ip_defrag) {
+			delete this->ip_defrag;
 		}
+	}
+	inline cPacketDuplBuffer *get_dedup_buffer() {
+		if(if_unlikely(!this->dedup_buffer)) {
+			extern int opt_dup_check_type;
+			extern int opt_dup_check_check_type;
+			this->dedup_buffer = new FILE_LINE(0) cPacketDuplBuffer((cPacketDuplBuffer::eType)opt_dup_check_check_type, (eDedupType)opt_dup_check_type);
+		}
+		return(this->dedup_buffer);
+	}
+	#if DEDUPLICATE_COLLISION_TEST
+	inline cPacketDuplBuffer *get_dedup_buffer_ct_md5() {
+		if(if_unlikely(!this->dedup_buffer_ct_md5)) {
+			this->dedup_buffer_ct_md5 = new FILE_LINE(0) cPacketDuplBuffer(cPacketDuplBuffer::_hashtable, _dedup_md5);
+		}
+		return(this->dedup_buffer_ct_md5);
+	}
+	#endif
+	inline cIpFrag *get_ip_defrag() {
+		if(if_unlikely(!this->ip_defrag)) {
+			this->ip_defrag = new FILE_LINE(0) cIpFrag();
+		}
+		return(this->ip_defrag);
 	}
 	void null() {
 		int not_null_size = 0;
@@ -1329,10 +1360,11 @@ public:
 		u_int16_t vlan;
 	};
 public:
-	PcapQueue_readFromInterface_base(sInterface *interface = NULL);
+	PcapQueue_readFromInterface_base(sInterface *interface = NULL, bool init_filter_ip = true);
 	virtual ~PcapQueue_readFromInterface_base();
 protected:
 	virtual bool startCapture(string *error, sDpdkConfig *dpdkConfig);
+	static void initDiskIOMonitor();
 	inline int pcap_next_ex_iface(pcap_t *pcapHandle, pcap_pkthdr** header, u_char** packet,
 				      bool checkProtocol = false, sCheckProtocolData *checkProtocolData = NULL);
 	inline bool check_protocol(pcap_pkthdr* header, u_char* packet, sCheckProtocolData *checkProtocolData);
@@ -1401,6 +1433,7 @@ private:
 	bool waitForPacketTime;
 	pcap_pkthdr* wait_header;
 	u_char *wait_packet;
+	volatile int _sync_pcapHandle;
 friend class PcapQueue_readFromInterfaceThread;
 };
 
@@ -1600,7 +1633,7 @@ public:
 		~hpi_batch() {
 			for(unsigned i = 0; i < max_count; i++) {
 				if(hpis[i].header_packet) {
-					delete hpis[i].header_packet;
+					DESTROY_HP(&hpis[i].header_packet);
 				}
 			}
 			delete [] hpis;
@@ -1701,7 +1734,7 @@ protected:
 	inline pcap_block_store *POP_BLOCK();
 	u_int64_t getTime_usec() {
 		if(!readIndex) {
-			unsigned int _readIndex = readit % qringmax;
+			unsigned int _readIndex = readit;
 			if(qring[_readIndex]->used) {
 				readIndex = _readIndex + 1;
 				readIndexPos = 0;
@@ -1717,9 +1750,18 @@ protected:
 		return(this->dedupThread ? this->dedupThread->getTime_usec() : this->getTime_usec());
 	}
 	unsigned getSize() {
-		unsigned int _readit = readit;
-		unsigned int _writeit = writeit;
+		unsigned int _readit = VM_ATOMIC_LOAD_RELAXED(readit);
+		unsigned int _writeit = VM_ATOMIC_LOAD_RELAXED(writeit);
 		int size = _writeit >= _readit ? _writeit - _readit : _writeit + qringmax - _readit;
+		if(!size && qringmax) {
+			unsigned int idx = _readit < qringmax ? _readit : _readit % qringmax;
+			if(qring_blocks_used && qring_blocks_used[idx]) {
+				return(qringmax);
+			}
+			if(qring && qring[idx]->used) {
+				return(qringmax);
+			}
+		}
 		return(size > 0 ? size : 0);
 	}
 	unsigned getSIZE() {
@@ -1895,6 +1937,7 @@ private:
 	void preparePstatData(int pstatDataIndex);
 	double getCpuUsagePerc(int pstatDataIndex, bool preparePstatData = true);
 	void terminate();
+	void joinAndDeleteChildThread(PcapQueue_readFromInterfaceThread *&child, bool allow_join = true);
 	const char *getTypeThreadName();
 	void prepareLogTraffic();
 	double getTraffic(u_int64_t divide_ms);
@@ -1907,16 +1950,19 @@ private:
 	pcap_block_store **qring_blocks;
 	volatile int *qring_blocks_used;
 	unsigned int qringmax;
+	char _pad_readit[VM_CACHELINE_SIZE];
 	volatile unsigned int readit;
-	volatile unsigned int writeit;
-	volatile int qring_sync;
-	sem_t sem_qring_free_count;
-	sem_t sem_qring_filled_count;
 	unsigned int readIndex;
 	unsigned int readIndexPos;
 	unsigned int readIndexCount;
+	char _pad_writeit[VM_CACHELINE_SIZE];
+	volatile unsigned int writeit;
 	unsigned int writeIndex;
 	unsigned int writeIndexCount;
+	char _pad_qring_end[VM_CACHELINE_SIZE];
+	volatile int qring_sync;
+	sem_t sem_qring_free_count;
+	sem_t sem_qring_filled_count;
 	volatile u_char *detachBuffer[2];
 	volatile u_char *activeDetachBuffer;
 	unsigned int detachBufferLength;
@@ -1953,6 +1999,7 @@ private:
 	unsigned long long sumPacketsSize[3];
 	bool prepareHeaderPacketPool; // experimental option
 	pcap_dispatch_data dispatch_data;
+	sDpdkFastIpv4Config dpdk_fast_ipv4_cfg;
 	cThreadMonitor::sThread *thread_data;
 	#if DEBUG_PB_BLOCKS_SEQUENCE
 	u_int64_t pb_blocks_sequence_last;
@@ -2005,6 +2052,7 @@ private:
 	inline void check_bypass_buffer();
 	inline void push_blockstore(pcap_block_store **block_store);
 	inline pcap_block_store *new_blockstore(int index_read_thread);
+	void destroyReadThreads();
 protected:
 	PcapQueue_readFromInterfaceThread *readThreads[READ_THREADS_MAX];
 	int readThreadsCount;
@@ -2013,6 +2061,7 @@ protected:
 private:
 	sem_t sem_blocks_available;
 	rqueue_quick<pcap_block_store*> *block_qring;
+	volatile int _sync_readThreads;
 friend class PcapQueue_readFromInterfaceThread;
 };
 
@@ -2037,7 +2086,7 @@ public:
 			this->block_counter = 0;
 		}
 		~sPacketServerConnection() {
-			if(this->socketClient) {
+			if(this->socketClient > 0) {
 				close(this->socketClient);
 			}
 		}
@@ -2052,14 +2101,6 @@ public:
 		pstat_data threadPstatData[2][2];
 		u_int32_t block_counter;
 	};
-	struct sPacketTimeInfo {
-		pcap_block_store *blockStore;
-		size_t blockStoreIndex;
-		pcap_pkthdr_plus *header;
-		u_char *packet;
-		u_int64_t utime;
-		u_int64_t at;
-	};
 	struct sBlockInfo {
 		pcap_block_store *blockStore;
 		size_t pos_first;
@@ -2068,6 +2109,7 @@ public:
 		u_int64_t utime_first;
 		u_int64_t utime_last;
 		u_int64_t at;
+		int prev_block;
 		int next_block;
 		inline bool set_first_last() {
 			pos_first = 0;
@@ -2150,13 +2192,17 @@ public:
 			this->blockInfoMax = blockInfoMax;
 			blocks = new FILE_LINE(0) sBlockInfo[blockInfoMax];
 			for(int i = 0; i < blockInfoMax - 1; i++) {
+				blocks[i].prev_block = -1;
 				blocks[i].next_block = i + 1;
 			}
+			blocks[blockInfoMax - 1].prev_block = -1;
 			blocks[blockInfoMax - 1].next_block = -1;
 			minHeap = new FILE_LINE(0) cMinHeap<sMinHeapData>(blockInfoMax, blocks);
 			freeHead = 0;
 			usedHead = -1;
+			usedTail = -1;
 			usedCount = 0;
+			at_monotonic = true;
 			clean_times();
 		}
 		~sBlocksInfo() {
@@ -2169,8 +2215,14 @@ public:
 			}
 			int _new = freeHead;
 			freeHead = blocks[freeHead].next_block;
-			blocks[_new].next_block = usedHead;
-			usedHead = _new;
+			blocks[_new].next_block = -1;
+			blocks[_new].prev_block = usedTail;
+			if(usedTail != -1) {
+				blocks[usedTail].next_block = _new;
+			} else {
+				usedHead = _new;
+			}
+			usedTail = _new;
 			++usedCount;
 			return(_new);
 		}
@@ -2178,21 +2230,28 @@ public:
 			if(index < 0 || index >= blockInfoMax) {
 				return;
 			}
-			int *prev = &usedHead;
-			while(*prev != -1) {
-				if(*prev == index) {
-					*prev = blocks[index].next_block;
-					break;
-				}
-				prev = &blocks[*prev].next_block;
+			int prev = blocks[index].prev_block;
+			int next = blocks[index].next_block;
+			if(prev != -1) {
+				blocks[prev].next_block = next;
+			} else {
+				usedHead = next;
 			}
+			if(next != -1) {
+				blocks[next].prev_block = prev;
+			} else {
+				usedTail = prev;
+			}
+			blocks[index].prev_block = -1;
 			blocks[index].next_block = freeHead;
 			freeHead = index;
 			--usedCount;
 		}
 		inline void set(int index, sBlockInfo *set_data) {
+			int _prev_block = blocks[index].prev_block;
 			int _next_block = blocks[index].next_block;
 			blocks[index] = *set_data;
+			blocks[index].prev_block = _prev_block;
 			blocks[index].next_block = _next_block;
 		}
 		inline bool is_full() {
@@ -2212,6 +2271,9 @@ public:
 			at_last = 0;
 		}
 		inline void update_times(int index) {
+			if(at_last && blocks[index].at < at_last) {
+				at_monotonic = false;
+			}
 			if(!utime_first || blocks[index].utime_first < utime_first) {
 				utime_first = blocks[index].utime_first;
 			}
@@ -2227,10 +2289,26 @@ public:
 		}
 		inline void update_times() {
 			clean_times();
+			at_monotonic = true;
 			int index = usedHead;
 			while(index != -1) {
 				update_times(index);
 				index = blocks[index].next_block;
+			}
+		}
+		inline void update_times_after_free(u_int64_t freed_utime_last) {
+			if(!usedCount) {
+				clean_times();
+				at_monotonic = true;
+				return;
+			}
+			if(at_monotonic && freed_utime_last < utime_last) {
+				int min_idx = minHeap->getMin();
+				utime_first = min_idx >= 0 ? blocks[min_idx].utime_first : 0;
+				at_first = usedHead >= 0 ? blocks[usedHead].at : 0;
+				at_last = usedTail >= 0 ? blocks[usedTail].at : 0;
+			} else {
+				update_times();
 			}
 		}
 		sBlockInfo *blocks;
@@ -2238,7 +2316,9 @@ public:
 		int blockInfoMax;
 		int freeHead;
 		int usedHead;
+		int usedTail;
 		int usedCount;
+		bool at_monotonic;
 		u_int64_t utime_first;
 		u_int64_t utime_last;
 		u_int64_t at_first;
@@ -2255,7 +2335,7 @@ public:
 	inline void addBlockStoreToPcapStoreQueue(pcap_block_store *blockStore);
 	void addBlockStoreToPcapStoreQueue_ext(pcap_block_store *blockStore);
 	inline unsigned long long getLastUS() {
-		return(getTimeUS(_last_ts));
+		return(VM_ATOMIC_LOAD_RELAXED(_last_ts_us));
 	}
 	string debugBlockStoreTrash();
 	string saveBlockStoreTrash(const char *filter, const char *destFile);
@@ -2285,14 +2365,15 @@ protected:
 	pcap_t* __getPcapHandle(int dlt, u_int16_t *index) {
 		extern pcap_t *global_pcap_handle;
 		extern u_int16_t global_pcap_handle_index;
-		if(this->pcapDeadHandles_count) {
+		int count = VM_ATOMIC_LOAD_ACQUIRE(this->pcapDeadHandles_count);
+		if(count) {
 			if(!dlt) {
 				if(index) {
 					*index = this->pcapDeadHandlesIndex[0];
 				}
 				return(this->pcapDeadHandles[0]);
 			}
-			for(int i = 0; i < this->pcapDeadHandles_count; i++) {
+			for(int i = 0; i < count; i++) {
 				if(this->pcapDeadHandles_dlt[i] == dlt) {
 					if(index) {
 						*index = this->pcapDeadHandlesIndex[i];
@@ -2301,13 +2382,17 @@ protected:
 				}
 			}
 			if(openPcapDeadHandle(dlt)) {
-				if(index) {
-					*index = this->pcapDeadHandlesIndex[this->pcapDeadHandles_count - 1];
+				count = VM_ATOMIC_LOAD_ACQUIRE(this->pcapDeadHandles_count);
+				for(int i = 0; i < count; i++) {
+					if(this->pcapDeadHandles_dlt[i] == dlt) {
+						if(index) {
+							*index = this->pcapDeadHandlesIndex[i];
+						}
+						return(this->pcapDeadHandles[i]);
+					}
 				}
-				return(this->pcapDeadHandles[this->pcapDeadHandles_count - 1]);
-			} else {
-				return(NULL);
 			}
+			return(NULL);
 		}
 		if(index) {
 			*index = global_pcap_handle_index;
@@ -2343,6 +2428,7 @@ private:
 	inline void processPacket(sHeaderPacketPQout *hp);
 	inline bool processPacket_analysis(sHeaderPacketPQout *hp);
 	inline bool processPacket_push(sHeaderPacketPQout *hp);
+	void updateLastTs(pcap_pkthdr *header);
 	void pushBatchProcessPacket();
 	void checkFreeSizeCachedir();
 	void cleanupBlockStoreTrash(bool all = false);
@@ -2353,14 +2439,14 @@ private:
 		__SYNC_UNLOCK(this->_sync_packetServerConnections);
 	}
 	void blockStoreTrashPush(pcap_block_store *block) {
-		block->pushToTrashMS = getTimeMS_rdtsc();
-		lock_blockStoreTrash();
-		this->blockStoreTrash.push_back(block);
-		unlock_blockStoreTrash();
 		extern cBuffersControl buffersControl;
 		size_t block_size = block->getUseAllSize();
 		buffersControl.sub__pb_used_size(block_size);
 		buffersControl.add__pb_trash_size(block_size);
+		block->pushToTrashMS = getTimeMS_rdtsc();
+		lock_blockStoreTrash();
+		this->blockStoreTrash.push_back(block);
+		unlock_blockStoreTrash();
 	}
 	void lock_blockStoreTrash() {
 		__SYNC_LOCK(this->blockStoreTrash_sync);
@@ -2380,9 +2466,11 @@ protected:
 	pcap_t *pcapDeadHandles[DLT_TYPES_MAX];
 	u_int16_t pcapDeadHandlesIndex[DLT_TYPES_MAX];
 	int pcapDeadHandles_dlt[DLT_TYPES_MAX];
-	int pcapDeadHandles_count;
+	volatile int pcapDeadHandles_count;
+	volatile int _sync_pcapDeadHandles;
 	pthread_t destroyBlocksThreadHandle;
 	pthread_t socketServerThreadHandle;
+	volatile bool socketListenReady;
 private:
 	pcap_store_queue pcapStoreQueue;
 	deque<pcap_block_store*> blockStoreTrash;
@@ -2397,6 +2485,7 @@ private:
 	volatile int _sync_packetServerConnections;
 	u_int64_t lastCheckFreeSizeCachedir_timeMS;
 	volatile timeval _last_ts;
+	volatile u_int64_t _last_ts_us;
 	u_int32_t block_counter;
 	u_int64_t last_pb_send_confirmation_time_us;
 friend void *_PcapQueue_readFromFifo_destroyBlocksThreadFunction(void *arg);
@@ -2559,6 +2648,11 @@ private:
 			thread_data->inc_packets_out(hp->header->get_caplen());
 		}
 	}
+	inline void tm_inc_packets_out_caplen(u_int32_t caplen) {
+		if(sverb.sniffer_threads_ext > 1 && thread_data) {
+			thread_data->inc_packets_out(caplen);
+		}
+	}
 private:
 	eTypeOutputThread typeOutputThread;
 	PcapQueue_readFromFifo *pcapQueue;
@@ -2585,6 +2679,7 @@ private:
 	#if DEDUPLICATE_COLLISION_TEST
 	cPacketDuplBuffer *dedup_buffer_ct_md5;
 	#endif
+	volatile bool out_thread_started;
 	volatile bool initThreadOk;
 	volatile bool terminatingThread;
 	volatile int next_threads_count;
@@ -2595,6 +2690,8 @@ private:
 	volatile int active_threads_for_batch;
 	char _pad_items_flag[64];
 	volatile int8_t *items_flag;
+	unsigned int defrag_items_flag_stride;
+	volatile int8_t *defrag_items_flag;
 	u_int8_t *items_index;
 	u_int8_t *items_thread_index;
 	#if EXPERIMENTAL_CHECK_TID_IN_PUSH
@@ -2614,7 +2711,7 @@ void reset_pcap_stat_load_state();
 
 u_int16_t register_pcap_handle(pcap_t *handle);
 inline pcap_t *get_pcap_handle(u_int16_t index) {
-	extern pcap_t *pcap_handles[65535];
+	extern pcap_t *pcap_handles[65536];
 	if(index) {
 		return(pcap_handles[index]);
 	}

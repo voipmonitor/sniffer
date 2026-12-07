@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <semaphore.h>
+#include <errno.h>
 #include <sys/syscall.h>
 #include <unicode/ucnv.h> 
 #include <json.h>
@@ -88,6 +89,16 @@ inline unsigned int get_unix_tid(void) {
 #define TIME_US_TO_US(us) ((u_int32_t)((us) % 1000000ull))
 #define TIME_US_TO_DEC_MS(us) ((u_int32_t)((us) % 1000000ull / 1000ull))
 #define TIME_US_TO_DEC_US(us) ((u_int32_t)((us) % 1000000ull))
+#define TIME_US_TO_NS(us) ((u_int64_t)((us) * 1000ull))
+#define TIME_NS_TO_S(ns) ((u_int64_t)((ns) / 1000000000ull))
+#define TIME_NS_TO_US(ns) ((u_int64_t)((ns) / 1000ull))
+#define TIME_NS_TO_DEC_NS(ns) ((u_int32_t)((ns) % 1000000000ull))
+#define TIMESPEC_TO_US(ts) (TIME_S_TO_US((ts).tv_sec) + TIME_NS_TO_US((ts).tv_nsec))
+#define TIMESPEC_ADD_US(ts, us) { \
+	u_int64_t _ts_total_ns = (u_int64_t)(ts).tv_nsec + TIME_US_TO_NS(us); \
+	(ts).tv_sec += TIME_NS_TO_S(_ts_total_ns); \
+	(ts).tv_nsec = (long)TIME_NS_TO_DEC_NS(_ts_total_ns); \
+}
 
 #define TIME_DIFF_FIX_OVERFLOW(us1, us2) ((us1) > (us2) ? (us1) - (us2) : 0)
 
@@ -223,6 +234,14 @@ inline timeval zeroTimeval() {
 }
 
 
+inline int vm_sem_wait(sem_t *sem) {
+	int rslt;
+	do {
+		rslt = sem_wait(sem);
+	} while(rslt == -1 && errno == EINTR);
+	return(rslt);
+}
+
 #if defined(CLOUD_ROUTER_SERVER) or defined(CLOUD_ROUTER_SSLKEYLOGGER)
 #define USLEEP(us) usleep(us);
 #define USLEEP_C(us, c) usleep(us, c);
@@ -253,14 +272,16 @@ inline int sem_timedwait_us(sem_t *sem, unsigned int timeout_us, unsigned int *a
 	}
 	struct timespec ts;
 	clock_gettime(CLOCK_REALTIME, &ts);
-	unsigned long long nsec_add = (unsigned long long)timeout_us * 1000ULL;
-	ts.tv_nsec += nsec_add;
-	ts.tv_sec += ts.tv_nsec / 1000000000ULL;
-	ts.tv_nsec = ts.tv_nsec % 1000000000ULL;
-	u_int64_t start_us = actual_us_out ? getTimeUS() : 0;
+	u_int64_t start_us = actual_us_out ? TIMESPEC_TO_US(ts) : 0;
+	TIMESPEC_ADD_US(ts, timeout_us);
 	int rslt = sem_timedwait(sem, &ts);
 	if(actual_us_out) {
-		*actual_us_out = (unsigned int)(getTimeUS() - start_us);
+		if(rslt == -1 && errno == ETIMEDOUT) {
+			*actual_us_out = timeout_us;
+		} else {
+			u_int64_t end_us = getTimeUS();
+			*actual_us_out = (unsigned int)TIME_DIFF_FIX_OVERFLOW(end_us, start_us);
+		}
 	}
 	return(rslt);
 }
@@ -335,11 +356,12 @@ inline unsigned int usleep(unsigned int useconds, unsigned int counter, const ch
 	}
 	unsigned int real_useconds = rslt_useconds;
 	if(sem) {
-		sem_timedwait_us(sem, rslt_useconds);
+		sem_timedwait_us(sem, rslt_useconds, &real_useconds);
 	} else {
 		u_int64_t start_us = getTimeUS();
 		usleep(rslt_useconds);
-		real_useconds = (unsigned int)(getTimeUS() - start_us);
+		u_int64_t end_us = getTimeUS();
+		real_useconds = (unsigned int)TIME_DIFF_FIX_OVERFLOW(end_us, start_us);
 	}
 	extern sVerbose sverb;
 	if(!sem && sverb.sniffer_threads_ext) {

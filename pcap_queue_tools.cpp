@@ -164,6 +164,21 @@ string sPcapStatData::get_sections_all_json(eSectionNameBy by) const {
 	return(json.getJson());
 }
 
+void sPcapStatData::sValue::add_json(JsonExport *arr) const {
+	JsonExport *item = arr->addObject(NULL);
+	item->add("name", name);
+	item->add("value", value);
+	if(!unit.empty()) {
+		item->add("unit", unit);
+	}
+	if(!childs.empty()) {
+		JsonExport *childs_arr = item->addArray("childs");
+		for(size_t k = 0; k < childs.size(); k++) {
+			childs[k].add_json(childs_arr);
+		}
+	}
+}
+
 string sPcapStatData::get_values_all_json(eSectionNameBy by) const {
 	vector<sSectionValues> groups;
 	get_values_all(groups, by);
@@ -171,13 +186,7 @@ string sPcapStatData::get_values_all_json(eSectionNameBy by) const {
 	for(size_t i = 0; i < groups.size(); i++) {
 		JsonExport *section = json.addArray(groups[i].sect_id.c_str());
 		for(size_t j = 0; j < groups[i].values.size(); j++) {
-			const sValue &val = groups[i].values[j];
-			JsonExport *item = section->addObject(NULL);
-			item->add("name", val.name);
-			item->add("value", val.value);
-			if(!val.unit.empty()) {
-				item->add("unit", val.unit);
-			}
+			groups[i].values[j].add_json(section);
 		}
 	}
 	return(json.getJson());
@@ -627,10 +636,13 @@ void sPcapStatData::sSqlQ::load() {
 	if(loadFromQFiles && opt_save_query_main_to_files && !sverb.force_log_sqlq) {
 		return;
 	}
+	if(!sqlStore && !loadFromQFiles) {
+		return;
+	}
 	u_int64_t now_ms = getTimeMS();
 	bool filled = false;
 	if(isCloud()) {
-		int sizeSQLq = sqlStore->getSize(1, 0) +
+		int sizeSQLq = (sqlStore ? sqlStore->getSize(1, 0) : 0) +
 			       (loadFromQFiles ? loadFromQFiles->getSize(1, 0) : 0);
 		cloud_mode = true;
 		cloud_size = sizeSQLq >= 0 ? sizeSQLq : 0;
@@ -638,7 +650,9 @@ void sPcapStatData::sSqlQ::load() {
 	} else {
 		map<int, int> size_map;
 		map<int, int> size_map_by_id_2;
-		sqlStore->fillSizeMap(&size_map, &size_map_by_id_2);
+		if(sqlStore) {
+			sqlStore->fillSizeMap(&size_map, &size_map_by_id_2);
+		}
 		if(loadFromQFiles) {
 			loadFromQFiles->fillSizeMap(&size_map, &size_map_by_id_2);
 		}
@@ -1005,11 +1019,12 @@ void sPcapStatData::sPbCompress::get_values(vector<sValue> &out) const {
 	out.push_back(sValue("value", floatToString(value, (unsigned)2)));
 }
 
-void sPcapStatData::sTraffic::load(PcapQueue *instance) {
+void sPcapStatData::sTraffic::load(PcapQueue *instance, int statPeriod) {
 	if(!instance) return;
 	extern double last_traffic;
-	u_int64_t now_ms = getTimeMS();
-	u_int64_t divide_ms = load_state.traffic.old_time_ms && now_ms > load_state.traffic.old_time_ms ? now_ms - load_state.traffic.old_time_ms : 1000ULL;
+	u_int64_t now_ms = getTimeMS_rdtsc();
+	u_int64_t fallback_ms = (statPeriod > 0 ? (u_int64_t)statPeriod : 1ULL) * 1000ULL;
+	u_int64_t divide_ms = load_state.traffic.old_time_ms && now_ms > load_state.traffic.old_time_ms ? now_ms - load_state.traffic.old_time_ms : fallback_ms;
 	double speed_mb_s = instance->pcapStat_get_speed_mb_s(divide_ms);
 	double speed_out_mb_s = instance->pcapStat_get_speed_out_mb_s(divide_ms);
 	#if LOG_PACKETS_PER_SEC
@@ -1509,10 +1524,11 @@ void sPcapStatData::sReadThreads::sReadThread::get_values(vector<sValue> &out) c
 	if(cpu_service_valid) out.push_back(sValue("cpu_service", floatToString(cpu_service, (unsigned)1), "%"));
 }
 
-void sPcapStatData::sReadThreads::load(PcapQueue *instance, int pstatDataIndex) {
+void sPcapStatData::sReadThreads::load(PcapQueue *instance, int pstatDataIndex, int statPeriod) {
 	if(!instance) return;
-	u_int64_t now_ms = getTimeMS();
-	u_int64_t divide_ms = load_state.read_threads.old_time_ms && now_ms > load_state.read_threads.old_time_ms ? now_ms - load_state.read_threads.old_time_ms : 1000ULL;
+	u_int64_t now_ms = getTimeMS_rdtsc();
+	u_int64_t fallback_ms = (statPeriod > 0 ? (u_int64_t)statPeriod : 1ULL) * 1000ULL;
+	u_int64_t divide_ms = load_state.read_threads.old_time_ms && now_ms > load_state.read_threads.old_time_ms ? now_ms - load_state.read_threads.old_time_ms : fallback_ms;
 	instance->pcapStatString_cpuUsageReadThreads(&sum_max, &count_threads_sum_max, divide_ms, pstatDataIndex, &threads);
 	load_state.read_threads.old_time_ms = now_ms;
 }

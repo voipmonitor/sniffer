@@ -2822,7 +2822,7 @@ void *storing_cdr( void */*dummy*/ ) {
 				delete [] indikConvertToWav;
 				if(storing_cdr_next_threads_count) {
 					for(int i = 0; i < storing_cdr_next_threads_count; i++) {
-						sem_wait(&storing_cdr_next_threads[i].sem[1]);
+						vm_sem_wait(&storing_cdr_next_threads[i].sem[1]);
 					}
 				}
 				if(storing_cdr_next_threads_count_mod < 0) {
@@ -2884,7 +2884,7 @@ void *storing_cdr_next_thread( void *_indexNextThread ) {
 		 storing_cdr_next_threads_count_mod = 0;
 	}
 	while(terminating_storing_cdr < 2) {
-		sem_wait(&storing_cdr_next_threads[indexNextThread].sem[0]);
+		vm_sem_wait(&storing_cdr_next_threads[indexNextThread].sem[0]);
 		if(terminating_storing_cdr == 2) {
 			break;
 		}
@@ -6547,6 +6547,9 @@ void terminate_packetbuffer() {
 		if(pcapQueueI) {
 			delete pcapQueueI;
 			pcapQueueI = NULL;
+		}
+		if(pcapQueueQ) {
+			pcapQueueQ->joinWriteThread();
 		}
 		if(pcapQueueQ_outThread_detach) {
 			delete pcapQueueQ_outThread_detach;

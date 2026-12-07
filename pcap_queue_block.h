@@ -214,6 +214,8 @@ struct pcap_pkthdr_plus2 : public pcap_pkthdr_plus {
 	inline void clear_ext() {
 		memset((void*)this, 0, sizeof(*this));
 		clear();
+		header_ip_encaps_offset = 0xFFFF;
+		header_ip_offset = 0xFFFF;
 	}
 	u_int8_t detect_headers;
 	u_int16_t eth_protocol;
@@ -407,11 +409,11 @@ struct pcap_block_store : public pcap_block_store_copydata {
 	size_t getSizeSaveBuffer() {
 		return(sizeof(pcap_block_store_header) + this->count * sizeof(uint32_t) + this->getUseSize());
 	}
-	int getSizeSaveBufferFromRestoreBuffer() {
+	int64_t getSizeSaveBufferFromRestoreBuffer() {
 		if(this->restoreBufferSize >= sizeof(pcap_block_store_header)) {
 			pcap_block_store_header *header = (pcap_block_store_header*)this->restoreBuffer;
-			return(sizeof(pcap_block_store_header) + header->count * sizeof(uint32_t) + 
-			       (header->size_compress ? header->size_compress : header->size));
+			return((int64_t)sizeof(pcap_block_store_header) + (int64_t)header->count * (int64_t)sizeof(uint32_t) +
+			       (int64_t)(header->size_compress ? header->size_compress : header->size));
 		}
 		return(-1);
 	}
@@ -450,34 +452,28 @@ struct pcap_block_store : public pcap_block_store_copydata {
 		if(dpdk) {
 			return(true);
 		} else {
-			for(size_t i = 0; i < this->offsets_size - 1; i++) {
+			if(!this->count || !this->offsets || this->offsets_size < this->count) {
+				return(false);
+			}
+			size_t header_size = (hm == plus2 ? PACKETBUFFER_ALIGN_PCAP_PKTHDR_PLUS2_SIZE : sizeof(pcap_pkthdr_plus));
+			for(size_t i = 0; i < this->count - 1; i++) {
 				if(this->offsets[i] >= this->offsets[i + 1]) {
 					return(false);
 				}
 			}
-			return(this->offsets[this->offsets_size - 1] < this->size);
+			return(this->size >= header_size && this->offsets[this->count - 1] <= this->size - header_size);
 		}
 	}
 	bool check_headers(string **error) {
+		size_t header_size = (hm == plus2 ? PACKETBUFFER_ALIGN_PCAP_PKTHDR_PLUS2_SIZE : sizeof(pcap_pkthdr_plus));
 		for(size_t i = 0; i < this->count; i++) {
 			pcap_pkthdr_plus *header = dpdk ? 
 						    &this->dpdk_data[i].header :
 						    (pcap_pkthdr_plus*)(this->block + this->offsets[i]);
-			if(
-			   #if PCAP_QUEUE_PCAP_HEADER_FORCE_STD
-			   header->header.caplen
-			   #else
-			   header->header_fix_size.caplen
-			   #endif
-			   > 65535) {
+			u_int32_t caplen = header->get_caplen();
+			if(caplen > 65535 || (!dpdk && caplen > this->size - this->offsets[i] - header_size)) {
 				if(error) {
-					*error = new FILE_LINE(0) string("caplen = " + intToString(
-												   #if PCAP_QUEUE_PCAP_HEADER_FORCE_STD
-												   header->header.caplen
-												   #else
-												   header->header_fix_size.caplen
-												   #endif
-												   ));
+					*error = new FILE_LINE(0) string("caplen = " + intToString(caplen));
 				}
 				return(false);
 			}
@@ -571,16 +567,19 @@ struct pcap_block_store : public pcap_block_store_copydata {
 		}
 	}
 	u_int64_t getLastPacketHeaderTimeMS() {
-		pcap_pkthdr_plus *pkthdr = dpdk ? 
-					    &this->dpdk_data[this->count - 1].header :
-					    (pcap_pkthdr_plus*)(this->block + this->offsets[this->count - 1]);
-		return(
-		       #if PCAP_QUEUE_PCAP_HEADER_FORCE_STD
-		       getTimeMS(pkthdr->header.ts.tv_sec, pkthdr->header.ts.tv_usec)
-		       #else
-		       getTimeMS(pkthdr->header_fix_size.ts_tv_sec, pkthdr->header_fix_size.ts_tv_usec)
-		       #endif
-		);
+		if(!this->count || this->size_compress || (!dpdk && (!this->block || !this->offsets)) || (dpdk && !this->dpdk_data)) {
+			return(0);
+		}
+		for(size_t i = this->count; i > 0; --i) {
+			if(is_ignore(i - 1)) {
+				continue;
+			}
+			pcap_pkthdr_plus *pkthdr = dpdk ? 
+						    &this->dpdk_data[i - 1].header :
+						    (pcap_pkthdr_plus*)(this->block + this->offsets[i - 1]);
+			return(pkthdr->get_time_ms());
+		}
+		return(0);
 	}
 	uint32_t *offsets;
 	size_t offsets_size;
