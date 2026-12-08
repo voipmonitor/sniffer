@@ -7738,8 +7738,9 @@ void SocketSimpleBufferWrite::write() {
 
 bool SocketSimpleBufferWrite::socketGetHost() {
 	socketHostIP.clear();
+	socketHostScope.clear();
 	while(!socketHostIP.isSet()) {
-		socketHostIP = cResolver::resolve_n(ipPort.get_ip().c_str());
+		socketHostIP = cResolver::resolve_n(ipPort.get_ip().c_str(), 0, cResolver::_typeResolve_default, &socketHostScope);
 		if(!socketHostIP.isSet()) {
 			syslog(LOG_ERR, "socketwrite %s: cannot resolv: %s: host [%s] - trying again", name.c_str(), hstrerror(h_errno), ipPort.get_ip().c_str());  
 			sleep(1);
@@ -7756,8 +7757,8 @@ bool SocketSimpleBufferWrite::socketConnect() {
 		syslog(LOG_NOTICE, "socketwrite %s: cannot create socket", name.c_str());
 		return(false);
 	}
-	while(socket_connect(socketHandle, socketHostIP, ipPort.get_port()) == -1 && !is_terminating()) {
-		syslog(LOG_NOTICE, "socketwrite %s: failed to connect to server [%s] error:[%s] - trying again", name.c_str(), socketHostIP.getString().c_str(), strerror(errno));
+	while(socket_connect(socketHandle, socketHostIP, ipPort.get_port(), socketHostScope.c_str()) == -1 && !is_terminating()) {
+		syslog(LOG_NOTICE, "socketwrite %s: failed to connect to server [%s%s%s] error:[%s] - trying again", name.c_str(), socketHostIP.getString().c_str(), socketHostScope.empty() ? "" : "%", socketHostScope.c_str(), strerror(errno));
 		sleep(1);
 	}
 	return(true);

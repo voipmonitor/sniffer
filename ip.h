@@ -1336,6 +1336,8 @@ inline vmIP str_2_vmIP(const char *str) {
 	return(vm_ip);
 }
 
+bool str_2_vmIP_scope(const char *str, vmIP *ip, std::string *scope);
+
 
 inline vmIP ipv4_2_vmIP(u_int32_t ip, bool ntoh = false) {
 	vmIP vm_ip;
@@ -1388,8 +1390,8 @@ void socket_set_saddr(sockaddr_in *addr, vmIP ip, vmPort port);
 void socket_set_saddr(sockaddr_in6 *addr, vmIP ip, vmPort port);
 #endif
 int socket_create(vmIP ip, int type, int protocol);
-int socket_connect(int socket, vmIP ip, vmPort port);
-int socket_bind(int socket, vmIP ip, vmPort port);
+int socket_connect(int socket, vmIP ip, vmPort port, const char *scope = NULL);
+int socket_bind(int socket, vmIP ip, vmPort port, const char *scope = NULL);
 int socket_accept(int socket, vmIP *ip, vmPort *port);
 
 

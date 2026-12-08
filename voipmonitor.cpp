@@ -343,7 +343,7 @@ bool opt_sip_msg_save_ua = false;
 
 int opt_audio_format = FORMAT_WAV;	// define format for audio writing (if -W option)
 int opt_manager_port = 5029;	// manager api TCP port
-char opt_manager_ip[32] = "127.0.0.1";	// manager api listen IP address
+char opt_manager_ip[64] = "127.0.0.1";	// manager api listen IP address
 string opt_manager_socket;
 string opt_manager_socket_run_via_manager;
 int opt_manager_nonblock_mode = 0;

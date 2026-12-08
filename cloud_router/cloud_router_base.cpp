@@ -504,7 +504,8 @@ bool cSocket::connect(unsigned loopSleepS) {
 		for(uint host_i = 0; host_i < (hosts.isSet() ? hosts.size() : 1) && !ok_connect; host_i++) {
 			string _host = hosts.isSet() ? hosts.hosts[host_i].host : host;
 			std::vector<vmIP> ips;
-			resolver.resolve(_host.c_str(), &ips);
+			string ip_scope;
+			resolver.resolve(_host.c_str(), &ips, 0, cResolver::_typeResolve_default, 0, &ip_scope);
 			if(ips.size()) {
 				ok_resolve = true;
 			} else {
@@ -524,7 +525,7 @@ bool cSocket::connect(unsigned loopSleepS) {
 						verbstr << "cannot create socket (" << name << ")";
 						syslog(LOG_ERR, "%s", verbstr.str().c_str());
 					}
-				} else if(socket_connect(handle, ip, port) == -1) {
+				} else if(socket_connect(handle, ip, port, ip_scope.c_str()) == -1) {
 					if(CR_VERBOSE().socket_connect) {
 						ostringstream verbstr;
 						verbstr << "failed to connect to server [" << _host << "] resolved to ip "
@@ -589,8 +590,9 @@ bool cSocket::connect(unsigned loopSleepS) {
 }
 
 bool cSocket::listen() {
+	string ip_scope;
 	if(!ip.isSet() && !host.empty()) {
-		ip = resolver.resolve(host);
+		ip = resolver.resolve(host.c_str(), NULL, 0, cResolver::_typeResolve_default, 0, &ip_scope);
 		if(!ip.isSet() &&
 		   !(ip.is_v6() ? host == "::" : host == "0.0.0.0")) {
 			setError("failed resolve host name %s", host.c_str());
@@ -618,9 +620,9 @@ bool cSocket::listen() {
 	}
 	int rsltListen;
 	do {
-		while(socket_bind(handle, ip, port) == -1 && !terminate && !CR_TERMINATE()) {
+		while(socket_bind(handle, ip, port, ip_scope.c_str()) == -1 && !terminate && !CR_TERMINATE()) {
 			clearError();
-			setError("cannot bind to port [%d] - trying again after 5 seconds", port);
+			setError("cannot bind to port [%d] error:[%s] - trying again after 5 seconds", port, strerror(errno));
 			sleep(5);
 		}
 		if(!udp) {

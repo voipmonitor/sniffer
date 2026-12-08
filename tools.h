@@ -3877,6 +3877,7 @@ private:
 	u_int64_t maxSize;
 	queue<SimpleBuffer*> data;
 	vmIP socketHostIP;
+	string socketHostScope;
 	int socketHandle;
 	pthread_t writeThreadHandle;
 	volatile int _sync_data;

@@ -73,7 +73,7 @@ void init_management_functions(void);
 extern Calltable *calltable;
 extern volatile int terminating;
 extern int opt_manager_port;
-extern char opt_manager_ip[32];
+extern char opt_manager_ip[64];
 extern string opt_manager_socket;
 extern string opt_manager_socket_run_via_manager;
 extern int opt_manager_nonblock_mode;
@@ -1787,8 +1787,14 @@ void *manager_server(void *arg) {
 		delete (sManagerServerArgs*)arg;
 	}
 	int *manager_socket = managerServerArgs.file_socket.empty() ? &manager_socket_server : &manager_socket_file_server;
+	vmIP manager_ip;
+	string manager_ip_scope;
+	if(managerServerArgs.file_socket.empty() && !str_2_vmIP_scope(opt_manager_ip, &manager_ip, &manager_ip_scope)) {
+		syslog(LOG_ERR, "Cannot create manager tcp socket - bad managerip [%s]", opt_manager_ip);
+		return 0;
+	}
 	int sock_fd = managerServerArgs.file_socket.empty() ?
-		      socket_create(str_2_vmIP(opt_manager_ip), SOCK_STREAM, IPPROTO_TCP) :
+		      socket_create(manager_ip, SOCK_STREAM, IPPROTO_TCP) :
 		      socket(AF_UNIX, SOCK_STREAM, 0);
 	if(sock_fd == -1) {
 		syslog(LOG_ERR, "Cannot create manager %s socket", managerServerArgs.file_socket.empty() ? "tcp": "file");
@@ -1809,10 +1815,10 @@ void *manager_server(void *arg) {
 	while(!bindOk && !is_terminating_without_error() &&
 	      (managerServerArgs.file_socket.empty() ? true : !manager_file_terminating)) {
 		if(managerServerArgs.file_socket.empty()) {
-			if(socket_bind(*manager_socket, str_2_vmIP(opt_manager_ip), opt_manager_port) != -1) {
+			if(socket_bind(*manager_socket, manager_ip, opt_manager_port, manager_ip_scope.c_str()) != -1) {
 				bindOk = true;
 			} else {
-				syslog(LOG_ERR, "Cannot bind to port [%d]; trying again after 5 seconds intervals", opt_manager_port);
+				syslog(LOG_ERR, "Cannot bind to port [%d] error:[%s]; trying again after 5 seconds intervals", opt_manager_port, strerror(errno));
 				for(int i = 0; i < 50 && !is_terminating_without_error(); i++) {
 					USLEEP(100000);
 				}

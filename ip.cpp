@@ -1,5 +1,7 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <net/if.h>
+#include <errno.h>
 
 #include "tools_global.h"
 
@@ -306,6 +308,35 @@ vmIP mysql_ip_2_vmIP(void *row, const char *column) {
 #endif
 
 
+// split "ip%interface" (optionally in []) to ip and scope (interface name); scope is needed for link-local ipv6
+bool str_2_vmIP_scope(const char *str, vmIP *ip, std::string *scope) {
+	if(scope) {
+		scope->clear();
+	}
+	if(!str || !*str) {
+		ip->clear();
+		return(false);
+	}
+	std::string ip_str = !strcasecmp(str, "localhost") ? "127.0.0.1" : str;	// the same as in cResolver::resolve
+	if(ip_str.length() > 1 && ip_str[0] == '[' && ip_str[ip_str.length() - 1] == ']') {
+		ip_str = ip_str.substr(1, ip_str.length() - 2);
+	}
+	size_t scope_separator = ip_str.find('%');
+	if(scope_separator == std::string::npos) {
+		return(ip->setFromString(ip_str.c_str()));
+	}
+	std::string scope_str = ip_str.substr(scope_separator + 1);
+	ip_str.resize(scope_separator);
+	if(scope_str.empty() || !ip->setFromString(ip_str.c_str()) || !ip->is_v6()) {
+		ip->clear();
+		return(false);
+	}
+	if(scope) {
+		*scope = scope_str;
+	}
+	return(true);
+}
+
 void socket_set_saddr(sockaddr_in *addr, vmIP ip, vmPort port) {
 	memset(addr, 0, sizeof(sockaddr_in));
 	addr->sin_family = AF_INET;
@@ -320,6 +351,19 @@ void socket_set_saddr(sockaddr_in6 *addr, vmIP ip, vmPort port) {
 	addr->sin6_addr = ip.getIPv6(true);
 	addr->sin6_port = port.getPort(true);
 }
+
+static bool socket_set_saddr_scope(sockaddr_in6 *addr, const char *scope) {
+	if(scope && *scope) {
+		errno = 0;
+		if(!(addr->sin6_scope_id = if_nametoindex(scope))) {
+			if(!errno) {
+				errno = ENODEV;
+			}
+			return(false);
+		}
+	}
+	return(true);
+}
 #endif
 
 int socket_create(vmIP ip, int type, int protocol) {
@@ -331,11 +375,14 @@ int socket_create(vmIP ip, int type, int protocol) {
 		      type, protocol));
 }
 
-int socket_connect(int socket, vmIP ip, vmPort port) {
+int socket_connect(int socket, vmIP ip, vmPort port, const char *scope) {
 	#if VM_IPV6
 	if(ip.is_v6()) {
 		sockaddr_in6 addr;
 		socket_set_saddr(&addr, ip, port);
+		if(!socket_set_saddr_scope(&addr, scope)) {
+			return(-1);
+		}
 		return(connect(socket, (sockaddr*)&addr, sizeof(addr)));
 	} else {
 	#endif
@@ -347,11 +394,14 @@ int socket_connect(int socket, vmIP ip, vmPort port) {
 	#endif
 }
 
-int socket_bind(int socket, vmIP ip, vmPort port) {
+int socket_bind(int socket, vmIP ip, vmPort port, const char *scope) {
 	#if VM_IPV6
 	if(ip.is_v6()) {
 		sockaddr_in6 addr;
 		socket_set_saddr(&addr, ip, port);
+		if(!socket_set_saddr_scope(&addr, scope)) {
+			return(-1);
+		}
 		return(::bind(socket, (sockaddr*)&addr, sizeof(addr)));
 	} else {
 	#endif
