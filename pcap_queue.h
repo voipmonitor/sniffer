@@ -2479,6 +2479,7 @@ private:
 	deque<pcap_block_store*> blockStorePool;
 	volatile int blockStorePool_sync;
 	vmIP socketHostIP;
+	string socketHostScope;
 	int socketHandle;
 	cSocketBlock *clientSocket;
 	map<unsigned int, sPacketServerConnection*> packetServerConnections;

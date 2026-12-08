@@ -3297,8 +3297,24 @@ vmIP cResolver::resolve_std(const char *host, vector<vmIP> *ips) {
 #endif
 
 
-vmIP cResolver::resolve(const char *host, vector<vmIP> *ips, unsigned timeout, eTypeResolve typeResolve, unsigned negativeTimeout) {
+vmIP cResolver::resolve(const char *host, vector<vmIP> *ips, unsigned timeout, eTypeResolve typeResolve, unsigned negativeTimeout, std::string *scope) {
 	vmIP ip;
+	if(scope) {
+		scope->clear();
+	}
+	if(host && (strchr(host, '%') || host[0] == '[')) {
+		std::string parsed_scope;
+		if(str_2_vmIP_scope(host, &ip, &parsed_scope)) {
+			if(scope) {
+				*scope = parsed_scope;
+			}
+			if(ips) {
+				ips->push_back(ip);
+			}
+			return(ip);
+		}
+		return(ip);
+	}
 	if(ip_is_valid(host)) {
 		ip.setFromString(host);
 		if(ips) {
@@ -3390,9 +3406,9 @@ vmIP cResolver::resolve(const char *host, vector<vmIP> *ips, unsigned timeout, e
 	return(ip);
 }
 
-vmIP cResolver::resolve_n(const char *host, unsigned timeout, eTypeResolve typeResolve) {
+vmIP cResolver::resolve_n(const char *host, unsigned timeout, eTypeResolve typeResolve, std::string *scope) {
 	extern cResolver resolver;
-	return(resolver.resolve(host, NULL, timeout, typeResolve));
+	return(resolver.resolve(host, NULL, timeout, typeResolve, 0, scope));
 }
 
 string cResolver::resolve_str(const char *host, unsigned timeout, eTypeResolve typeResolve) {

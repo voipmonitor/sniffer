@@ -9846,8 +9846,9 @@ bool PcapQueue_readFromFifo::socketWritePcapBlockBySnifferClient(pcap_block_stor
 
 bool PcapQueue_readFromFifo::socketGetHost() {
 	this->socketHostIP.clear();
+	this->socketHostScope.clear();
 	while(!this->socketHostIP.isSet() && !TERMINATING) {
-		this->socketHostIP = cResolver::resolve_n(this->packetServerIpPort.get_ip().c_str());
+		this->socketHostIP = cResolver::resolve_n(this->packetServerIpPort.get_ip().c_str(), 0, cResolver::_typeResolve_default, &this->socketHostScope);
 		if(!this->socketHostIP.isSet()) {
 			syslog(LOG_ERR, "packetbuffer %s: cannot resolv: %s: host [%s] - trying again", this->nameQueue.c_str(), hstrerror(h_errno), this->packetServerIpPort.get_ip().c_str());  
 			sleep(1);
@@ -9877,8 +9878,8 @@ bool PcapQueue_readFromFifo::socketConnect() {
 		return(false);
 	}
 	this->socketHandle = sock;
-	if(socket_connect(this->socketHandle, this->socketHostIP, this->packetServerIpPort.get_port()) == -1) {
-		syslog(LOG_ERR, "packetbuffer %s: failed to connect to server [%s] error:[%s] - trying again", this->nameQueue.c_str(), this->socketHostIP.getString().c_str(), strerror(errno));
+	if(socket_connect(this->socketHandle, this->socketHostIP, this->packetServerIpPort.get_port(), this->socketHostScope.c_str()) == -1) {
+		syslog(LOG_ERR, "packetbuffer %s: failed to connect to server [%s%s%s] error:[%s] - trying again", this->nameQueue.c_str(), this->socketHostIP.getString().c_str(), this->socketHostScope.empty() ? "" : "%", this->socketHostScope.c_str(), strerror(errno));
 		this->socketClose();
 		return(false);
 	}
@@ -9925,7 +9926,14 @@ bool PcapQueue_readFromFifo::socketConnect() {
 }
 
 bool PcapQueue_readFromFifo::socketListen() {
-	int sock = socket_create(str_2_vmIP(this->packetServerIpPort.get_ip().c_str()), SOCK_STREAM, IPPROTO_TCP);
+	vmIP ip;
+	string ip_scope;
+	if(!str_2_vmIP_scope(this->packetServerIpPort.get_ip().c_str(), &ip, &ip_scope)) {
+		this->socketHandle = 0;
+		syslog(LOG_ERR, "packetbuffer %s: cannot create socket - bad mirror_bind_ip [%s]", this->nameQueue.c_str(), this->packetServerIpPort.get_ip().c_str());
+		return(false);
+	}
+	int sock = socket_create(ip, SOCK_STREAM, IPPROTO_TCP);
 	if(sock == -1) {
 		this->socketHandle = 0;
 		syslog(LOG_NOTICE, "packetbuffer %s: cannot create socket", this->nameQueue.c_str());
@@ -9940,8 +9948,8 @@ bool PcapQueue_readFromFifo::socketListen() {
 	}
 	int on = 1;
 	setsockopt(this->socketHandle, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-	while(socket_bind(this->socketHandle, str_2_vmIP(this->packetServerIpPort.get_ip().c_str()), this->packetServerIpPort.get_port()) == -1 && !TERMINATING) {
-		syslog(LOG_ERR, "packetbuffer %s: cannot bind to port [%d] - trying again after 5 seconds intervals", this->nameQueue.c_str(), this->packetServerIpPort.get_port());
+	while(socket_bind(this->socketHandle, ip, this->packetServerIpPort.get_port(), ip_scope.c_str()) == -1 && !TERMINATING) {
+		syslog(LOG_ERR, "packetbuffer %s: cannot bind to port [%d] error:[%s] - trying again after 5 seconds intervals", this->nameQueue.c_str(), this->packetServerIpPort.get_port(), strerror(errno));
 		sleep(5);
 	}
 	if(TERMINATING) {

@@ -1247,13 +1247,13 @@ private:
 	};
 public:
 	cResolver();
-	vmIP resolve(const char *host, vector<vmIP> *ips = NULL, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default, unsigned negativeTimeout = 0);
-	vmIP resolve(string &host, vector<vmIP> *ips = NULL, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default, unsigned negativeTimeout = 0) {
-		return(resolve(host.c_str(), ips, timeout, typeResolve, negativeTimeout));
+	vmIP resolve(const char *host, vector<vmIP> *ips = NULL, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default, unsigned negativeTimeout = 0, std::string *scope = NULL);
+	vmIP resolve(string &host, vector<vmIP> *ips = NULL, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default, unsigned negativeTimeout = 0, std::string *scope = NULL) {
+		return(resolve(host.c_str(), ips, timeout, typeResolve, negativeTimeout, scope));
 	}
-	static vmIP resolve_n(const char *host, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default);
-	static vmIP resolve_n(string &host, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default) {
-		return(resolve_n(host.c_str(), timeout, typeResolve));
+	static vmIP resolve_n(const char *host, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default, std::string *scope = NULL);
+	static vmIP resolve_n(string &host, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default, std::string *scope = NULL) {
+		return(resolve_n(host.c_str(), timeout, typeResolve, scope));
 	}
 	static string resolve_str(const char *host, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default);
 	static string resolve_str(string &host, unsigned timeout = 0, eTypeResolve typeResolve = _typeResolve_default) {
