@@ -521,8 +521,6 @@ struct ip6hdr2 {
 		return(header_id == IPPROTO_HOPOPTS ||
 		       header_id == IPPROTO_ROUTING ||
 		       header_id == IPPROTO_FRAGMENT ||
-		       header_id == IPPROTO_ICMPV6 ||
-		       header_id == IPPROTO_NONE ||
 		       header_id == IPPROTO_DSTOPTS
 		       #ifdef IPPROTO_MH
 		       || header_id == IPPROTO_MH
@@ -530,14 +528,12 @@ struct ip6hdr2 {
 		       );
 	}
 	static inline u_int16_t get_ext_header_size(u_char *header, u_int8_t header_id) {
-		return(header_id == IPPROTO_HOPOPTS ? ((ip6_hbh*)header)->ip6h_len :
-		       header_id == IPPROTO_ROUTING ? ((ip6_rthdr*)header)->ip6r_len :
+		return(header_id == IPPROTO_HOPOPTS ? (((u_int16_t)((ip6_hbh*)header)->ip6h_len) + 1) * 8 :
+		       header_id == IPPROTO_ROUTING ? (((u_int16_t)((ip6_rthdr*)header)->ip6r_len) + 1) * 8 :
 		       header_id == IPPROTO_FRAGMENT ? sizeof(ip6_frag) :
-		       header_id == IPPROTO_ICMPV6 ? ((ip6_ext*)header)->ip6e_len :
-		       header_id == IPPROTO_NONE ? ((ip6_ext*)header)->ip6e_len :
-		       header_id == IPPROTO_DSTOPTS ? ((ip6_dest*)header)->ip6d_len :
+		       header_id == IPPROTO_DSTOPTS ? (((u_int16_t)((ip6_dest*)header)->ip6d_len) + 1) * 8 :
 		       #ifdef IPPROTO_MH
-		       header_id == IPPROTO_MH ? ((ip6_ext*)header)->ip6e_len :
+		       header_id == IPPROTO_MH ? (((u_int16_t)((ip6_ext*)header)->ip6e_len) + 1) * 8 :
 		       #endif
 		       0);
 	}
@@ -545,8 +541,6 @@ struct ip6hdr2 {
 		return(header_id == IPPROTO_HOPOPTS ? ((ip6_hbh*)header)->ip6h_nxt :
 		       header_id == IPPROTO_ROUTING ? ((ip6_rthdr*)header)->ip6r_nxt :
 		       header_id == IPPROTO_FRAGMENT ? ((ip6_frag*)header)->ip6f_nxt :
-		       header_id == IPPROTO_ICMPV6 ? ((ip6_ext*)header)->ip6e_nxt :
-		       header_id == IPPROTO_NONE ? ((ip6_ext*)header)->ip6e_nxt :
 		       header_id == IPPROTO_DSTOPTS ? ((ip6_dest*)header)->ip6d_nxt :
 		       #ifdef IPPROTO_MH
 		       header_id == IPPROTO_MH ? ((ip6_ext*)header)->ip6e_nxt :
@@ -562,12 +556,12 @@ struct ip6hdr2 {
 	inline u_int8_t get_tos() {
 		return(0);
 	}
-	inline u_int32_t get_frag_id() {
-		ip6_frag *frag = (ip6_frag*)get_ext_header(IPPROTO_FRAGMENT);
+	inline u_int32_t get_frag_id(unsigned max_len = 0) {
+		ip6_frag *frag = (ip6_frag*)get_ext_header(IPPROTO_FRAGMENT, max_len);
 		return(frag ? ntohl(frag->ip6f_ident) : 0);
 	}
-	inline u_int16_t get_frag_data() {
-		ip6_frag *frag = (ip6_frag*)get_ext_header(IPPROTO_FRAGMENT);
+	inline u_int16_t get_frag_data(unsigned max_len = 0) {
+		ip6_frag *frag = (ip6_frag*)get_ext_header(IPPROTO_FRAGMENT, max_len);
 		return(frag ? ntohs(frag->ip6f_offlg) : 0);
 	}
 	inline bool is_more_frag(u_int16_t frag_data) {
@@ -576,20 +570,20 @@ struct ip6hdr2 {
 	inline u_int16_t get_frag_offset(u_int16_t frag_data) {
 		return(frag_data >> 3 << 3);
 	}
-	inline void clear_frag_data() {
-		ip6_frag *frag = (ip6_frag*)get_ext_header(IPPROTO_FRAGMENT);
+	inline void clear_frag_data(unsigned max_len = 0) {
+		ip6_frag *frag = (ip6_frag*)get_ext_header(IPPROTO_FRAGMENT, max_len);
 		if(frag) {
 			frag->ip6f_offlg = 0;
 		}
 	}
-	inline u_int8_t _get_protocol() {
-		return(get_ext_headers(NULL, 0, NULL));
+	inline u_int8_t _get_protocol(unsigned max_len = 0) {
+		return(get_ext_headers(NULL, 0, NULL, max_len));
 	}
 	inline u_int8_t get_protocol(unsigned max_len = 0) {
-		u_int8_t proto = _get_protocol();
+		u_int8_t proto = _get_protocol(max_len);
 		if(proto == IPPROTO_ESP) {
 			u_int32_t tot_len = get_tot_len();
-			if(!max_len || tot_len <= max_len) {
+			if(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len)) {
 				proto = *(u_int8_t*)((u_char*)this + tot_len - IPPROTO_ESP_FOOTER_SIZE + 1);
 			}
 		}
@@ -598,12 +592,12 @@ struct ip6hdr2 {
 	inline void set_protocol(u_int8_t protocol) {
 		nxt = protocol;
 	}
-	inline u_int16_t _get_hdr_size() {
-		return(get_total_headers_len());
+	inline u_int16_t _get_hdr_size(unsigned max_len = 0) {
+		return(get_total_headers_len(NULL, max_len));
 	}
-	inline u_int16_t get_hdr_size(u_int8_t *proto_rslt = NULL) {
-		u_int8_t proto;
-		u_int16_t hdr_size = get_total_headers_len(&proto);
+	inline u_int16_t get_hdr_size(u_int8_t *proto_rslt = NULL, unsigned max_len = 0) {
+		u_int8_t proto = 0;
+		u_int16_t hdr_size = get_total_headers_len(&proto, max_len);
 		if(proto_rslt) {
 			*proto_rslt = proto;
 		}
@@ -618,18 +612,18 @@ struct ip6hdr2 {
 	inline bool is_ext_headers() {
 		return(is_ext_header(nxt));
 	}
-	u_int8_t get_ext_headers(u_int8_t *ext_headers_type, u_int8_t ext_headers_max, u_int8_t *ext_headers_count);
-	u_int16_t get_ext_headers_len(u_int8_t *proto = NULL);
-	inline u_int16_t get_total_headers_len(u_int8_t *proto = NULL) {
-		u_int16_t ext_headers_len = get_ext_headers_len(proto);
+	u_int8_t get_ext_headers(u_int8_t *ext_headers_type, u_int8_t ext_headers_max, u_int8_t *ext_headers_count, unsigned max_len = 0);
+	u_int16_t get_ext_headers_len(u_int8_t *proto = NULL, unsigned max_len = 0);
+	inline u_int16_t get_total_headers_len(u_int8_t *proto = NULL, unsigned max_len = 0) {
+		u_int16_t ext_headers_len = get_ext_headers_len(proto, max_len);
 		if(ext_headers_len == (u_int16_t)-1) {
 			return(-1);
 		}
 		return(ext_headers_len + sizeof(ip6hdr2));
 	}
-	u_int16_t get_ext_header_offset(u_int8_t header_id);
-	inline u_char *get_ext_header(u_int8_t header_id) {
-		u_int16_t offset = get_ext_header_offset(header_id);
+	u_int16_t get_ext_header_offset(u_int8_t header_id, unsigned max_len = 0);
+	inline u_char *get_ext_header(u_int8_t header_id, unsigned max_len = 0) {
+		u_int16_t offset = get_ext_header_offset(header_id, max_len);
 		return(offset == (u_int16_t)-1 ? NULL : (u_char*)this + offset);
 	}
 	inline void md5_update_ip(MD5_CTX *ctx) {
@@ -760,25 +754,25 @@ struct iphdr2 {
 		}
 		#endif
 	}
-	inline u_int32_t get_frag_id() {
+	inline u_int32_t get_frag_id(unsigned max_len = 0) {
 		#if VM_IPV6
 		if(version == 4) {
 		#endif
 			return(ntohs(_id));
 		#if VM_IPV6
 		} else {
-			return(((ip6hdr2*)this)->get_frag_id());
+			return(((ip6hdr2*)this)->get_frag_id(max_len));
 		}
 		#endif
 	}
-	inline u_int16_t get_frag_data() {
+	inline u_int16_t get_frag_data(unsigned max_len = 0) {
 		#if VM_IPV6
-		if(version == 4) {
+		if(if_likely(version == 4)) {
 		#endif
 			return(ntohs(_frag_off));
 		#if VM_IPV6
 		} else {
-			return(((ip6hdr2*)this)->get_frag_data());
+			return(((ip6hdr2*)this)->get_frag_data(max_len));
 		}
 		#endif
 	}
@@ -804,14 +798,14 @@ struct iphdr2 {
 		}
 		#endif
 	}
-	inline void clear_frag_data() {
+	inline void clear_frag_data(unsigned max_len = 0) {
 		#if VM_IPV6
 		if(version == 4) {
 		#endif
 			_frag_off = 0;
 		#if VM_IPV6
 		} else {
-			((ip6hdr2*)this)->clear_frag_data();
+			((ip6hdr2*)this)->clear_frag_data(max_len);
 		}
 		#endif
 	}
@@ -836,33 +830,27 @@ struct iphdr2 {
 		}
 		#endif
 	}
-	inline u_int8_t _get_protocol() {
+	inline u_int8_t _get_protocol(unsigned max_len = 0) {
 		#if VM_IPV6
 		if(version == 4) {
 		#endif
 			return(_protocol);
 		#if VM_IPV6
 		} else {
-			return(((ip6hdr2*)this)->_get_protocol());
+			return(((ip6hdr2*)this)->_get_protocol(max_len));
 		}
 		#endif
 	}
+	u_int8_t get_protocol_slow(unsigned max_len = 0);
 	inline u_int8_t get_protocol(unsigned max_len = 0) {
 		#if VM_IPV6
-		if(version == 4) {
+		if(if_likely(version == 4 && _protocol != IPPROTO_ESP)) {
+		#else
+		if(if_likely(_protocol != IPPROTO_ESP)) {
 		#endif
-			if(_protocol == IPPROTO_ESP) {
-				u_int32_t tot_len = get_tot_len();
-				if(!max_len || tot_len <= max_len) {
-					return(*(u_int8_t*)((u_char*)this + tot_len - IPPROTO_ESP_FOOTER_SIZE + 1));
-				}
-			}
 			return(_protocol);
-		#if VM_IPV6
-		} else {
-			return(((ip6hdr2*)this)->get_protocol(max_len));
 		}
-		#endif
+		return(get_protocol_slow(max_len));
 	}
 	inline void set_protocol(u_int8_t protocol) {
 		#if VM_IPV6
@@ -875,12 +863,12 @@ struct iphdr2 {
 		}
 		#endif
 	}
-	inline u_int16_t get_hdr_size(u_int8_t *proto_rslt = NULL) {
+	inline u_int16_t get_hdr_size(u_int8_t *proto_rslt = NULL, unsigned max_len = 0) {
 		#if VM_IPV6
-		if(version == 4) {
+		if(if_likely(version == 4)) {
 		#endif
 			u_int16_t hdr_size = sizeof(iphdr2);
-			if(_protocol == IPPROTO_ESP) {
+			if(if_unlikely(_protocol == IPPROTO_ESP)) {
 				hdr_size += IPPROTO_ESP_HEADER_SIZE;
 			}
 			if(proto_rslt) {
@@ -889,17 +877,20 @@ struct iphdr2 {
 			return(hdr_size);
 		#if VM_IPV6
 		} else {
-			return(((ip6hdr2*)this)->get_hdr_size(proto_rslt));
+			return(((ip6hdr2*)this)->get_hdr_size(proto_rslt, max_len));
 		}
 		#endif
 	}
-	inline u_int16_t get_footer_size(u_int8_t proto = (u_int8_t)-1) {
+	inline u_int16_t get_footer_size(u_int8_t proto = (u_int8_t)-1, unsigned max_len = 0) {
 		if(proto == (u_int8_t)-1) {
-			proto = _get_protocol();
+			proto = _get_protocol(max_len);
 		}
-		if(proto == IPPROTO_ESP) {
-			u_int8_t padding = *(u_int8_t*)((u_char*)this + get_tot_len() - IPPROTO_ESP_FOOTER_SIZE);
-			return(IPPROTO_ESP_FOOTER_SIZE + padding);
+		if(if_unlikely(proto == IPPROTO_ESP)) {
+			u_int32_t tot_len = get_tot_len();
+			if(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len)) {
+				u_int8_t padding = *(u_int8_t*)((u_char*)this + tot_len - IPPROTO_ESP_FOOTER_SIZE);
+				return(IPPROTO_ESP_FOOTER_SIZE + padding);
+			}
 		}
 		return(0);
 	}

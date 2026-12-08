@@ -791,7 +791,7 @@ static inline void rtp_scale_codec_ts(int codec, u_int32_t cur_ts, u_int32_t pre
 }
 
 static inline bool rtp_check_packetization_valid(int packetization, int &pinformed, Call *owner, u_int32_t ssrc) {
-	if(__builtin_expect(packetization <= 1, 0)) {
+	if(if_unlikely(packetization <= 1)) {
 		if(pinformed == 0) {
 			if(owner) {
 				syslog(LOG_ERR, "call-id[%s] ssrc[%x]: packetization is %i in jitterbuffer function.", owner->get_fbasename_safe(), ssrc, packetization);
@@ -1115,7 +1115,7 @@ RTP::jitterbuffer_mos_all() {
 	}
 	if(media.codec == PAYLOAD_TELEVENT) return;
 
-	if(__builtin_expect(media.codec == PAYLOAD_G729 || media.codec == PAYLOAD_G723 || media.codec == PAYLOAD_AMR || media.codec == PAYLOAD_AMRWB || media.codec == PAYLOAD_EVS, 0)) {
+	if(if_unlikely(media.codec == PAYLOAD_G729 || media.codec == PAYLOAD_G723 || media.codec == PAYLOAD_AMR || media.codec == PAYLOAD_AMRWB || media.codec == PAYLOAD_EVS)) {
 		if(opt_jitterbuffer_f1 > 0 && jb.channel_fix1) jitterbuffer(jb.channel_fix1, false, false, false);
 		if(opt_jitterbuffer_f2 > 0 && jb.channel_fix2) jitterbuffer(jb.channel_fix2, false, false, false);
 		if(opt_jitterbuffer_adapt > 0 && jb.channel_adapt) jitterbuffer(jb.channel_adapt, false, false, false);
@@ -1143,8 +1143,8 @@ RTP::jitterbuffer_mos_all() {
 	struct ast_channel *ch3 = (opt_jitterbuffer_adapt > 0) ? jb.channel_adapt : NULL;
 
 	extern int opt_jitterbuffer_adapt_ooo_limit;
-	if(__builtin_expect(ch3 && opt_jitterbuffer_adapt_ooo_limit > 0 &&
-			    ch3->jb.jbobj && ((jitterbuf*)ch3->jb.jbobj)->info.frames_ooo > 0, 0)) {
+	if(if_unlikely(ch3 && opt_jitterbuffer_adapt_ooo_limit > 0 &&
+		       ch3->jb.jbobj && ((jitterbuf*)ch3->jb.jbobj)->info.frames_ooo > 0)) {
 		if(ch3->stopped_due_to_high_ooo) {
 			ch3 = NULL;
 		} else if(((jitterbuf*)ch3->jb.jbobj)->info.frames_ooo > opt_jitterbuffer_adapt_ooo_limit &&
@@ -1159,7 +1159,7 @@ RTP::jitterbuffer_mos_all() {
 		}
 	}
 
-	if(__builtin_expect(jb.frametype != AST_FRAME_VOICE, 0)) {
+	if(if_unlikely(jb.frametype != AST_FRAME_VOICE)) {
 		if(ch1) jitterbuffer(ch1, false, false, false);
 		if(ch2) jitterbuffer(ch2, false, false, false);
 		if(ch3) jitterbuffer(ch3, false, false, false);

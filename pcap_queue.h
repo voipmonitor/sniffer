@@ -1031,17 +1031,6 @@ struct sPcapStatData {
 		void get_values(vector<sValue> &out) const;
 		void get_help(sHelp &out) const;
 	} tcm_alloc;
-	struct sHeapHugepage {
-		u_int64_t mb;
-		bool valid;
-		sHeapHugepage() { memset((void*)this, 0, sizeof(*this)); }
-		void load();
-		string title() const { return("HEAP_HUGEPAGE"); }
-		string render(bool with_title = true) const;
-		void get_sections(vector<sValue> &out) const { if(valid) { out.push_back(sValue(title(), render(false))); } }
-		void get_values(vector<sValue> &out) const;
-		void get_help(sHelp &out) const;
-	} heap_hugepage;
 	struct sHeapHashtable {
 		u_int64_t alloc_mb;
 		u_int64_t size_mb;
@@ -1938,6 +1927,7 @@ private:
 	double getCpuUsagePerc(int pstatDataIndex, bool preparePstatData = true);
 	void terminate();
 	void joinAndDeleteChildThread(PcapQueue_readFromInterfaceThread *&child, bool allow_join = true);
+	bool stopChildThreads();
 	const char *getTypeThreadName();
 	void prepareLogTraffic();
 	double getTraffic(u_int64_t divide_ms);
@@ -1946,6 +1936,8 @@ private:
 	int threadId;
 	volatile int threadInitOk;
 	bool threadInitFailed;
+	bool childThreadsStopped;
+	bool dpdkThreadsStopped;
 	hpi_batch **qring;
 	pcap_block_store **qring_blocks;
 	volatile int *qring_blocks_used;
@@ -2015,6 +2007,7 @@ public:
 	void setInterfaces(const char *interfaces);
 	void setFiltersByInterface(vector<dstring> filters);
 	void terminate();
+	void joinThreads();
 	bool openPcap(const char *filename, string *tempFileName = NULL);
 	bool isPcapEnd() {
 		return(this->pcapEnd);
@@ -2052,6 +2045,7 @@ private:
 	inline void check_bypass_buffer();
 	inline void push_blockstore(pcap_block_store **block_store);
 	inline pcap_block_store *new_blockstore(int index_read_thread);
+	void terminateReadThreads();
 	void destroyReadThreads();
 protected:
 	PcapQueue_readFromInterfaceThread *readThreads[READ_THREADS_MAX];
@@ -2061,6 +2055,8 @@ protected:
 private:
 	sem_t sem_blocks_available;
 	rqueue_quick<pcap_block_store*> *block_qring;
+	volatile int block_qring_term;
+	cHeaderPacketStack *headerPacketStack;
 	volatile int _sync_readThreads;
 friend class PcapQueue_readFromInterfaceThread;
 };
@@ -2705,6 +2701,7 @@ friend inline void *_PcapQueue_outputThread_outThreadFunction(void *arg);
 
 void PcapQueue_init();
 void PcapQueue_term();
+void PcapQueue_stop_dpdk_main_thread();
 int getThreadingMode();
 void setThreadingMode(int threadingMode);
 void reset_pcap_stat_load_state();

@@ -71,8 +71,11 @@ void sAudiocodes::init() {
 	memset((void*)this, 0, sizeof(*this));
 }
 
-bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
+bool sAudiocodes::parse(u_char *ac_header, unsigned length) {
 	init();
+	if(!ac_header || length < 1) {
+		return(false);
+	}
 	u_int8_t id_length;
 	bool medium_mii = false;
 	bool header_added = false;
@@ -97,6 +100,9 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 	} else {
 		header_length = 28;
 		id_length = 4;
+	}
+	if(length < header_length) {
+		return(false);
 	}
 	media_type = ac_header[HEADER_FIELD_MEDIA_TYPE_BYTE_NO];
 	trace_point = ac_header[HEADER_FIELD_TRACE_PT_BYTE_NO];
@@ -138,10 +144,11 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 	if(((HEADERADDED_MASK & extra_data) == HEADERADDED_MASK) && (extra_data != 0xAA)) {
 		header_added = true;
 	}
-	header_length_total = header_length + header_length_extension;
-	if(medium_mii) {
-		header_length_total += MII_HEADER_BYTE_LENGTH;
+	unsigned _header_length_total = (unsigned)header_length + (unsigned)header_length_extension + (medium_mii ? MII_HEADER_BYTE_LENGTH : 0);
+	if(_header_length_total > 0xFF || length < _header_length_total) {
+		return(false);
 	}
+	header_length_total = (u_int8_t)_header_length_total;
 	if(header_length_extension > 0) {
 		switch(media_type) {
 		case ac_mt_T38:
@@ -153,10 +160,12 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 				} else {
 					_udp_source_port_offset = header_length_total;
 				}
-				t38_udp_port = ntohs(*(u_int16_t*)(ac_header + _udp_source_port_offset));
-				t38_udp_dest_port = ntohs(*(u_int16_t*)(ac_header + _udp_source_port_offset + 2));
-				if(t38_udp_dest_port < t38_udp_port) {
-					t38_udp_port = t38_udp_dest_port;
+				if(_udp_source_port_offset >= 0 && (unsigned)_udp_source_port_offset + 4 <= length) {
+					t38_udp_port = ntohs(*(u_int16_t*)(ac_header + _udp_source_port_offset));
+					t38_udp_dest_port = ntohs(*(u_int16_t*)(ac_header + _udp_source_port_offset + 2));
+					if(t38_udp_dest_port < t38_udp_port) {
+						t38_udp_port = t38_udp_dest_port;
+					}
 				}
 				break;
 			}
@@ -165,7 +174,9 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 		case ac_mt_RTP_RFC2198:
 		case ac_mt_RTP_RFC2833:
 		case ac_mt_RTP_FEC:
-			payload_type = ac_header[header_length_total + 1] & 0x7F;
+			if((unsigned)header_length_total + 2 <= length) {
+				payload_type = ac_header[header_length_total + 1] & 0x7F;
+			}
 			break;
 		}
 		bool _ipv6 = ((IPV6_MASK & extra_data) == IPV6_MASK);
@@ -248,6 +259,9 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 			}
 			if((trace_point == ac_tp_Net2Dsp) || (trace_point == ac_tp_Net2Host)  || (trace_point == ac_tp_DspDecoder)  || (trace_point == ac_tp_VoipDecoder) ||
 			   (trace_point == ac_tp_Net2DspPing) || (trace_point == ac_tp_AfterSrtpDecoder)) {
+				if((unsigned)header_length + _ext_ip_bytes > length) {
+					return(false);
+				}
 				if(((version & 0xF) >= 3) && _ipv6) {
 					set_ip(&packet_source_ip, ac_header + header_length, 6); 
 				} else {
@@ -257,6 +271,9 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 					// Gen3 only: we put the UDP header in the last 8 bytes of the header extension.
 					//           So, we have only IP address into the real header extension
 					break;
+				}
+				if((unsigned)header_length + _ext_ip_bytes + EXT_HEADER_UDP_PORT_BYTE_COUNT * 2 + 1 > length) {
+					return(false);
 				}
 				set_port(&packet_source_port, ac_header + header_length + _ext_ip_bytes);
 				set_port(&packet_dest_port, ac_header + header_length + _ext_ip_bytes + EXT_HEADER_UDP_PORT_BYTE_COUNT);
@@ -273,6 +290,9 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 			else if((trace_point == ac_tp_Dsp2Net) || (trace_point == ac_tp_Host2Net) || (trace_point == ac_tp_P2P) || (trace_point == ac_tp_P2PDecoder) ||
 				(trace_point == ac_tp_P2PEncoder) || (trace_point == ac_tp_NetEncoder) || (trace_point == ac_tp_VoipEncoder)  || (trace_point == ac_tp_DspEncoder) ||
 				(trace_point == ac_tp_Dsp2NetPing)) {
+				if((unsigned)header_length + _ext_ip_bytes > length) {
+					return(false);
+				}
 				if(((version & 0xF) >= 3) && _ipv6) {
 					set_ip(&packet_dest_ip, ac_header + header_length, 6); 
 				} else {
@@ -282,6 +302,9 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 					// Gen3 only: we put the UDP header in the last 8 bytes of the header extension.
 					//           So, we have only IP address into the real header extension
 					break;
+				}
+				if((unsigned)header_length + _ext_ip_bytes + EXT_HEADER_UDP_PORT_BYTE_COUNT * 2 + 1 > length) {
+					return(false);
 				}
 				set_port(&packet_dest_port, ac_header + header_length + _ext_ip_bytes);
 				set_port(&packet_source_port, ac_header + header_length + _ext_ip_bytes + EXT_HEADER_UDP_PORT_BYTE_COUNT);
@@ -302,6 +325,9 @@ bool sAudiocodes::parse(u_char *ac_header, unsigned /*length*/) {
 		case ac_mt_TPNCP:
 		case ac_mt_Control:
 			if(trace_point == ac_tp_System) {
+				if((unsigned)header_length + 14 > length) {
+					return(false);
+				}
 				set_ip(&packet_source_ip, ac_header + header_length);
 				set_ip(&packet_dest_ip, ac_header + header_length + 4);
 				set_port(&packet_source_port, ac_header + header_length + 8);
@@ -437,76 +463,91 @@ void sAudiocodes::set_port(vmPort *port, u_char *data) {
 	port->setPort(*(u_int16_t*)data, true);
 }
 
-iphdr2* sAudiocodes::get_iphdr(u_char *ac_header) {
+iphdr2* sAudiocodes::get_iphdr(u_char *ac_header, unsigned max_len) {
 	switch(ip_protocol_type) {
 	case IPPROTO_UDP:
 	case IPPROTO_TCP:
-		return((iphdr2*)(ac_header + header_length_total));
-		break;
-	}
-	return(NULL);
-}
-
-udphdr2* sAudiocodes::get_udphdr(u_char *ac_header) {
-	switch(ip_protocol_type) {
-	case IPPROTO_UDP:
-	case IPPROTO_TCP:
-		iphdr2 *iphdr = get_iphdr(ac_header);
-		if(iphdr && iphdr->get_protocol() == IPPROTO_UDP) {
-			return((udphdr2*)(ac_header + header_length_total + iphdr->get_hdr_size()));
+		if(max_len && max_len < (unsigned)header_length_total + sizeof(iphdr2)) {
+			return(NULL);
+		}
+		{
+			iphdr2 *iphdr = (iphdr2*)(ac_header + header_length_total);
+			if(max_len && !(iphdr->version == 4 || (VM_IPV6_B && iphdr->version == 6 && max_len >= (unsigned)header_length_total + sizeof(ip6hdr2)))) {
+				return(NULL);
+			}
+			return(iphdr);
 		}
 		break;
 	}
 	return(NULL);
 }
 
-tcphdr2* sAudiocodes::get_tcphdr(u_char *ac_header) {
+udphdr2* sAudiocodes::get_udphdr(u_char *ac_header, unsigned max_len) {
 	switch(ip_protocol_type) {
 	case IPPROTO_UDP:
 	case IPPROTO_TCP:
-		iphdr2 *iphdr = get_iphdr(ac_header);
-		if(iphdr && iphdr->get_protocol() == IPPROTO_TCP) {
-			return((tcphdr2*)(ac_header + header_length_total + iphdr->get_hdr_size()));
-		}
-		break;
-	}
-	return(NULL);
-}
-
-u_char* sAudiocodes::get_data(u_char *ac_header) {
-	switch(ip_protocol_type) {
-	case IPPROTO_UDP:
-	case IPPROTO_TCP:
-		iphdr2 *iphdr = get_iphdr(ac_header);
-		if(iphdr) {
-			switch(iphdr->get_protocol()) {
-			case IPPROTO_UDP:
-				return(ac_header + header_length_total + iphdr->get_hdr_size() + sizeof(udphdr2));
-			case IPPROTO_TCP:
-				tcphdr2 *tcphdr = (tcphdr2*)(ac_header + header_length_total + iphdr->get_hdr_size());
-				return(ac_header + header_length_total + iphdr->get_hdr_size() + tcphdr->doff * 4);
+		iphdr2 *iphdr = get_iphdr(ac_header, max_len);
+		unsigned ip_rem = max_len ? max_len - header_length_total : 0;
+		if(iphdr && iphdr->get_protocol(ip_rem) == IPPROTO_UDP) {
+			u_int16_t ip_hdr_size = iphdr->get_hdr_size(NULL, ip_rem);
+			if(ip_hdr_size != (u_int16_t)-1 && (!ip_rem || ip_rem >= ip_hdr_size + sizeof(udphdr2))) {
+				return((udphdr2*)(ac_header + header_length_total + ip_hdr_size));
 			}
 		}
 		break;
 	}
-	return(ac_header + header_length_total);
+	return(NULL);
 }
 
-unsigned sAudiocodes::get_data_offset(u_char *ac_header) {
+tcphdr2* sAudiocodes::get_tcphdr(u_char *ac_header, unsigned max_len) {
 	switch(ip_protocol_type) {
 	case IPPROTO_UDP:
 	case IPPROTO_TCP:
-		iphdr2 *iphdr = get_iphdr(ac_header);
-		if(iphdr) {
-			switch(iphdr->get_protocol()) {
-			case IPPROTO_UDP:
-				return(header_length_total + iphdr->get_hdr_size() + sizeof(udphdr2));
-			case IPPROTO_TCP:
-				tcphdr2 *tcphdr = (tcphdr2*)(ac_header + header_length_total + iphdr->get_hdr_size());
-				return(header_length_total + iphdr->get_hdr_size() + tcphdr->doff * 4);
+		iphdr2 *iphdr = get_iphdr(ac_header, max_len);
+		unsigned ip_rem = max_len ? max_len - header_length_total : 0;
+		if(iphdr && iphdr->get_protocol(ip_rem) == IPPROTO_TCP) {
+			u_int16_t ip_hdr_size = iphdr->get_hdr_size(NULL, ip_rem);
+			if(ip_hdr_size != (u_int16_t)-1 && (!ip_rem || ip_rem >= ip_hdr_size + sizeof(tcphdr2))) {
+				return((tcphdr2*)(ac_header + header_length_total + ip_hdr_size));
 			}
 		}
 		break;
 	}
-	return(header_length_total);
+	return(NULL);
+}
+
+u_char* sAudiocodes::get_data(u_char *ac_header, unsigned max_len) {
+	return(ac_header + get_data_offset(ac_header, max_len));
+}
+
+unsigned sAudiocodes::get_data_offset(u_char *ac_header, unsigned max_len) {
+	switch(ip_protocol_type) {
+	case IPPROTO_UDP:
+	case IPPROTO_TCP:
+		iphdr2 *iphdr = get_iphdr(ac_header, max_len);
+		if(iphdr) {
+			unsigned ip_rem = max_len ? max_len - header_length_total : 0;
+			u_int16_t ip_hdr_size = iphdr->get_hdr_size(NULL, ip_rem);
+			if(ip_hdr_size != (u_int16_t)-1 && (!ip_rem || ip_hdr_size <= ip_rem)) {
+				switch(iphdr->get_protocol(ip_rem)) {
+				case IPPROTO_UDP:
+					if(!ip_rem || ip_rem - ip_hdr_size >= sizeof(udphdr2)) {
+						return(header_length_total + ip_hdr_size + sizeof(udphdr2));
+					}
+					break;
+				case IPPROTO_TCP:
+					if(!ip_rem || ip_rem - ip_hdr_size >= sizeof(tcphdr2)) {
+						tcphdr2 *tcphdr = (tcphdr2*)(ac_header + header_length_total + ip_hdr_size);
+						unsigned tcp_hdr_len = tcphdr->doff * 4;
+						if(tcp_hdr_len >= sizeof(tcphdr2) && (!ip_rem || ip_rem - ip_hdr_size >= tcp_hdr_len)) {
+							return(header_length_total + ip_hdr_size + tcp_hdr_len);
+						}
+					}
+					break;
+				}
+			}
+		}
+		break;
+	}
+	return(max_len && header_length_total > max_len ? max_len : header_length_total);
 }

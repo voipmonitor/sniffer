@@ -168,7 +168,7 @@ public:
 	}
 	int init(bool use_lock = true);
 	inline uint64_t getHz() const {
-		return(__atomic_load_n(&hz, __ATOMIC_RELAXED));
+		return(VM_ATOMIC_LOAD_RELAXED(hz));
 	}
 	inline u_int64_t getTimestampUs() {
 		uint64_t start_time_us_local;
@@ -181,22 +181,22 @@ public:
 		uint64_t hz_local;
 		#endif
 		for(;;) {
-			uint32_t seq1 = __atomic_load_n(&seq, __ATOMIC_ACQUIRE);
+			uint32_t seq1 = VM_ATOMIC_LOAD_ACQUIRE(seq);
 			if(unlikely(seq1 & 1u)) {
 				rte_pause();
 				continue;
 			}
-			start_time_us_local = __atomic_load_n(&start_time_us, __ATOMIC_RELAXED);
-			start_cycles_local = __atomic_load_n(&start_cycles, __ATOMIC_RELAXED);
-			reset_cycles_local = __atomic_load_n(&reset_cycles, __ATOMIC_RELAXED);
+			start_time_us_local = VM_ATOMIC_LOAD_RELAXED(start_time_us);
+			start_cycles_local = VM_ATOMIC_LOAD_RELAXED(start_cycles);
+			reset_cycles_local = VM_ATOMIC_LOAD_RELAXED(reset_cycles);
 			#if defined(__SIZEOF_INT128__)
-			us_mul_local = __atomic_load_n(&us_per_cycle_mul, __ATOMIC_RELAXED);
-			us_shift_local = __atomic_load_n(&us_per_cycle_shift, __ATOMIC_RELAXED);
+			us_mul_local = VM_ATOMIC_LOAD_RELAXED(us_per_cycle_mul);
+			us_shift_local = VM_ATOMIC_LOAD_RELAXED(us_per_cycle_shift);
 			#else
-			hz_local = __atomic_load_n(&hz, __ATOMIC_RELAXED);
+			hz_local = VM_ATOMIC_LOAD_RELAXED(hz);
 			#endif
-			__atomic_thread_fence(__ATOMIC_ACQUIRE);
-			uint32_t seq2 = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+			VM_ATOMIC_FENCE_ACQUIRE();
+			uint32_t seq2 = VM_ATOMIC_LOAD_RELAXED(seq);
 			if(likely(seq1 == seq2)) {
 				break;
 			}
@@ -304,11 +304,11 @@ public:
 	}
 
 	inline bool isSlaveSleeping() const {
-		return(__atomic_load_n(&slave_sleeping, __ATOMIC_RELAXED) != 0);
+		return(VM_ATOMIC_LOAD_RELAXED(slave_sleeping) != 0);
 	}
 
 	inline bool hasSlaveExited() const {
-		return(__atomic_load_n(&slave_exited, __ATOMIC_ACQUIRE) != 0);
+		return(VM_ATOMIC_LOAD_ACQUIRE(slave_exited) != 0);
 	}
 
 	inline void dispatch(u_int32_t start, u_int32_t end) {
@@ -319,11 +319,11 @@ public:
 	}
 
 	inline bool slaveWaitWork(volatile bool &terminating, eDpdkTypeUsleep usleep_type, int usleep_us) {
-		if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) == _state_work_ready) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(state) == _state_work_ready) {
 			return(!terminating);
 		}
 		if(!usleep_us || usleep_type == _dpdk_usleep_type_rte_pause) {
-			while(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_work_ready) {
+			while(VM_ATOMIC_LOAD_ACQUIRE(state) != _state_work_ready) {
 				if(unlikely(terminating)) {
 					return(false);
 				}
@@ -332,7 +332,7 @@ public:
 			return(true);
 		}
 		if(usleep_type == _dpdk_usleep_type_rte) {
-			while(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_work_ready) {
+			while(VM_ATOMIC_LOAD_ACQUIRE(state) != _state_work_ready) {
 				if(unlikely(terminating)) {
 					return(false);
 				}
@@ -344,19 +344,19 @@ public:
 		// while master is sleeping in USLEEP(1) between RX bursts.
 		for(int sp = 0; sp < 16; sp++) {
 			rte_pause();
-			if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) == _state_work_ready) {
+			if(VM_ATOMIC_LOAD_ACQUIRE(state) == _state_work_ready) {
 				return(!terminating);
 			}
 			if(unlikely(terminating)) {
 				return(false);
 			}
 		}
-		while(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_work_ready) {
+		while(VM_ATOMIC_LOAD_ACQUIRE(state) != _state_work_ready) {
 			if(unlikely(terminating)) {
 				return(false);
 			}
 			uint32_t tok = wake_slave.prepare_sleep();
-			if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_work_ready && !terminating) {
+			if(VM_ATOMIC_LOAD_ACQUIRE(state) != _state_work_ready && !terminating) {
 				VM_ATOMIC_STORE_RELAXED(slave_sleeping, 1);
 				wake_slave.sleep_if_marked(tok, 10000U);
 				VM_ATOMIC_STORE_RELAXED(slave_sleeping, 0);
@@ -381,26 +381,26 @@ public:
 	// without taking it (returns false, in which case the caller must free the slave slice's mbufs).
 	// Never returns while the slave is still executing processPacketRange(), preventing UAF on shutdown.
 	inline bool masterWaitDone() {
-		if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_done) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(state) != _state_done) {
 			for(int sp = 0; sp < 4096; sp++) {
 				rte_pause();
-				if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) == _state_done) {
+				if(VM_ATOMIC_LOAD_ACQUIRE(state) == _state_done) {
 					break;
 				}
 				if(unlikely(hasSlaveExited())) {
 					break;
 				}
 			}
-			while(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_done && !hasSlaveExited()) {
+			while(VM_ATOMIC_LOAD_ACQUIRE(state) != _state_done && !hasSlaveExited()) {
 				uint32_t tok = wake_master.prepare_sleep();
-				if(__atomic_load_n(&state, __ATOMIC_ACQUIRE) != _state_done && !hasSlaveExited()) {
+				if(VM_ATOMIC_LOAD_ACQUIRE(state) != _state_done && !hasSlaveExited()) {
 					wake_master.sleep_if_marked(tok, 1000U);
 				} else {
 					wake_master.cancel_sleep();
 				}
 			}
 		}
-		bool completed = (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == _state_done);
+		bool completed = (VM_ATOMIC_LOAD_ACQUIRE(state) == _state_done);
 		VM_ATOMIC_STORE_RELAXED(state, _state_idle);
 		return(completed);
 	}
@@ -516,7 +516,7 @@ struct sDpdkRxToWorkerQueue {
 			return(true);
 		}
 		if(ts_read_pos == cached_ts_write_pos) {
-			cached_ts_write_pos = __atomic_load_n(&ts_write_pos, __ATOMIC_ACQUIRE);
+			cached_ts_write_pos = VM_ATOMIC_LOAD_ACQUIRE(ts_write_pos);
 			if(ts_read_pos == cached_ts_write_pos) {
 				return(false);
 			}
@@ -528,7 +528,7 @@ struct sDpdkRxToWorkerQueue {
 	inline bool has_ts_space() {
 		u_int32_t write_pos = ts_write_pos;
 		if(unlikely((u_int32_t)(write_pos - cached_ts_read_pos) >= DPDK_BURST_TS_RING_SIZE)) {
-			cached_ts_read_pos = __atomic_load_n(&ts_read_pos, __ATOMIC_ACQUIRE);
+			cached_ts_read_pos = VM_ATOMIC_LOAD_ACQUIRE(ts_read_pos);
 			if(unlikely((u_int32_t)(write_pos - cached_ts_read_pos) >= DPDK_BURST_TS_RING_SIZE)) {
 				return(false);
 			}
@@ -577,7 +577,7 @@ struct sDpdkRxToWorkerQueue {
 			sDpdkBurstTimestampRun::append(runs_out, runs_count, base_idx + collected, ts_head_timestamp_us);
 		}
 		if(collected < max_pkts && read_pos == write_pos) {
-			write_pos = __atomic_load_n(&ts_write_pos, __ATOMIC_ACQUIRE);
+			write_pos = VM_ATOMIC_LOAD_ACQUIRE(ts_write_pos);
 			cached_ts_write_pos = write_pos;
 		}
 		while(collected < max_pkts && read_pos != write_pos) {
@@ -621,9 +621,9 @@ public:
 		_tlc_worker2
 	};
 public:
-	cDpdkTools();
-	void init();
-	void setLCoresMap();
+	cDpdkTools(bool log_warnings = false);
+	void init(bool log_warnings = false);
+	void setLCoresMap(bool log_warnings = false);
 	int getFreeLcore(eTypeLcore type, int numa_node);
 	void setUseLcore(int lcore);
 	void setFreeLcore(int lcore);
@@ -651,12 +651,16 @@ private:
 struct sDpdk {
 	uint16_t portid;
 	bool portid_set;
+	bool port_started;
 	uint16_t nb_rxq;
 	uint16_t nb_rx_desc;
 	int must_clear_promisc;
 	rte_mempool *pktmbuf_pool;
+	rte_eth_dev_tx_buffer *tx_buffer;
 	sDpdkRxToWorkerQueue *rx_queues;
 	uint16_t nb_rx_queues;
+	int launched_lcores[DPDK_MAX_COUNT_RTE_READ_THREADS + 4];
+	int launched_lcores_count;
 	#if WORKER2_THREAD_SUPPORT
 	rte_ring *worker_to_worker2_ring;
 	#endif
@@ -866,7 +870,10 @@ static void eth_addr_str(ETHER_ADDR_TYPE *addrp, char* mac_str, int len);
 static int check_link_status(uint16_t portid, struct rte_eth_link *plink);
 
 
-static int is_dpdk_pre_inited = 0;
+static volatile bool is_dpdk_eal_inited = false;
+static bool dpdk_eal_has_lcore_mask = false;
+static bool dpdk_eal_init_attempted = false;
+static volatile int dpdk_pre_init_sync = 0;
 #if DPDK_ENV_CFG
 static char dpdk_cfg_buf[DPDK_CFG_MAX_LEN];
 #endif
@@ -876,9 +883,50 @@ static rte_eth_conf port_conf;
 #if DPDK_TIMESTAMP_IN_MBUF == 1
 static rte_mbuf_dynfield timestamp_dynfield_desc;
 static int timestamp_dynfield_offset = -1;
+static bool is_dpdk_dynfield_inited = false;
+#endif
+#if HAVE_LIBDPDK_VDEV
+static map<string, string> dpdk_inited_vdevs;
 #endif
 
+struct sDpdkSyncLockGuard {
+	volatile int *lock;
+	sDpdkSyncLockGuard(volatile int *l) : lock(l) {
+		__SYNC_LOCK(*lock);
+	}
+	~sDpdkSyncLockGuard() {
+		__SYNC_UNLOCK(*lock);
+	}
+};
+
+struct sDpdkDeferredMempool {
+	rte_mempool *mp;
+	string device;
+};
+
 static cDpdkTools *dpdk_tools;
+static vector<sDpdkDeferredMempool> dpdk_deferred_mempools;
+static volatile int dpdk_deferred_mempools_sync = 0;
+
+static string dpdk_make_mbuf_pool_name(const char *device) {
+	string base = string(MBUF_POOL_NAME) + "_" + device;
+	if(base.size() >= RTE_MEMPOOL_NAMESIZE) {
+		base.resize(RTE_MEMPOOL_NAMESIZE - 1);
+	}
+	if(!rte_mempool_lookup(base.c_str())) {
+		return(base);
+	}
+	static unsigned int pool_gen = 0;
+	for(unsigned int attempt = 0; attempt < 1000; attempt++) {
+		string suffix = "_" + intToString(++pool_gen);
+		size_t max_prefix = (RTE_MEMPOOL_NAMESIZE - 1 > suffix.size()) ? (RTE_MEMPOOL_NAMESIZE - 1 - suffix.size()) : 0;
+		string candidate = base.substr(0, max_prefix) + suffix;
+		if(!rte_mempool_lookup(candidate.c_str())) {
+			return(candidate);
+		}
+	}
+	return(base);
+}
 
 
 sDpdkHandle *create_dpdk_handle() {
@@ -902,14 +950,46 @@ void destroy_dpdk_handle(sDpdkHandle *dpdk) {
 		}
 		USLEEP(1000);
 	}
+	for(int i = 0; i < dpdk->launched_lcores_count; i++) {
+		int lcore_id = dpdk->launched_lcores[i];
+		rte_eal_wait_lcore(lcore_id);
+		if(dpdk_tools) {
+			dpdk_tools->setFreeLcore(lcore_id);
+		}
+	}
+	dpdk->launched_lcores_count = 0;
 	dpdk->worker_free();
 	dpdk->destroy_rx_queues();
 	if(dpdk->portid_set) {
 		if(dpdk->must_clear_promisc) {
 			rte_eth_promiscuous_disable(dpdk->portid);
 		}
-		rte_eth_dev_stop(dpdk->portid);
-		rte_eth_dev_close(dpdk->portid);
+		if(dpdk->port_started) {
+			rte_eth_dev_stop(dpdk->portid);
+			dpdk->port_started = false;
+		}
+		extern int hot_restarting;
+		if(!hot_restarting && is_terminating_without_error()) {
+			rte_eth_dev_close(dpdk->portid);
+		}
+	}
+	if(dpdk->tx_buffer) {
+		rte_free(dpdk->tx_buffer);
+		dpdk->tx_buffer = NULL;
+	}
+	if(dpdk->pktmbuf_pool) {
+		if((!dpdk->initialized || !opt_dpdk_mbufs_in_packetbuffer) &&
+		   rte_mempool_in_use_count(dpdk->pktmbuf_pool) == 0) {
+			rte_mempool_free(dpdk->pktmbuf_pool);
+		} else {
+			sDpdkDeferredMempool deferred;
+			deferred.mp = dpdk->pktmbuf_pool;
+			deferred.device = dpdk->config.device;
+			__SYNC_LOCK(dpdk_deferred_mempools_sync);
+			dpdk_deferred_mempools.push_back(deferred);
+			__SYNC_UNLOCK(dpdk_deferred_mempools_sync);
+		}
+		dpdk->pktmbuf_pool = NULL;
 	}
 	delete dpdk;
 }
@@ -931,9 +1011,9 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 	struct rte_eth_link link;
 	
 	//init EAL; fail if we have insufficient permission
-	int is_dpdk_pre_inited_old = is_dpdk_pre_inited;
+	bool is_dpdk_eal_inited_old = VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited);
 	ret = dpdk_pre_init(error);
-	if(ret > 0 && is_dpdk_pre_inited_old <= 0 && is_dpdk_pre_inited > 0) {
+	if(ret > 0 && !is_dpdk_eal_inited_old && VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited)) {
 		config->init_in_activate = true;
 	} else if(ret < 0) {
 		return(PCAP_ERROR);
@@ -982,18 +1062,41 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 		      numa_node);
 	dpdk->portid = portid;
 	dpdk->portid_set = true;
+	strncpy(dpdk->config.device, config->device, sizeof(dpdk->config.device) - 1);
+	dpdk->config.device[sizeof(dpdk->config.device) - 1] = '\0';
 	if(config->snapshot <= 0 || config->snapshot > MAXIMUM_SNAPLEN) {
 		config->snapshot = MAXIMUM_SNAPLEN;
 	}
-	// create the mbuf pool
-	dpdk->pktmbuf_pool = rte_pktmbuf_pool_create((string(MBUF_POOL_NAME) + "_" + config->device).c_str(), DPDK_NB_MBUFS,
-						     MEMPOOL_CACHE_SIZE, 0, DPDK_MBUF_SIZE,
-						     rte_socket_id());
-	dpdk_eval_res(dpdk->pktmbuf_pool == NULL ? -rte_errno : 0, dpdk->pktmbuf_pool == NULL && !rte_errno ? "failed allocation mbuf pool" : NULL, 2, error,
-		      "dpdk_activate(%s) - rte_pktmbuf_pool_create",
-		      config->device);
+	// create or reuse deferred mbuf pool (e.g. for PMDs retaining RX mbufs across dev_stop)
+	dpdk->pktmbuf_pool = NULL;
+	{
+		int sock_id = rte_socket_id();
+		__SYNC_LOCK(dpdk_deferred_mempools_sync);
+		for(size_t i = 0; i < dpdk_deferred_mempools.size(); i++) {
+			rte_mempool *mp = dpdk_deferred_mempools[i].mp;
+			if(mp && dpdk_deferred_mempools[i].device == config->device &&
+			   mp->size == (uint32_t)DPDK_NB_MBUFS &&
+			   mp->cache_size == (uint32_t)MEMPOOL_CACHE_SIZE &&
+			   mp->socket_id == sock_id &&
+			   rte_pktmbuf_data_room_size(mp) == (uint16_t)DPDK_MBUF_SIZE) {
+				dpdk->pktmbuf_pool = mp;
+				dpdk_deferred_mempools.erase(dpdk_deferred_mempools.begin() + i);
+				break;
+			}
+		}
+		__SYNC_UNLOCK(dpdk_deferred_mempools_sync);
+	}
 	if(dpdk->pktmbuf_pool == NULL) {
-		return(PCAP_ERROR);
+		string pool_name = dpdk_make_mbuf_pool_name(config->device);
+		dpdk->pktmbuf_pool = rte_pktmbuf_pool_create(pool_name.c_str(), DPDK_NB_MBUFS,
+							     MEMPOOL_CACHE_SIZE, 0, DPDK_MBUF_SIZE,
+							     rte_socket_id());
+		dpdk_eval_res(dpdk->pktmbuf_pool == NULL ? -rte_errno : 0, dpdk->pktmbuf_pool == NULL && !rte_errno ? "failed allocation mbuf pool" : NULL, 2, error,
+			      "dpdk_activate(%s) - rte_pktmbuf_pool_create",
+			      config->device);
+		if(dpdk->pktmbuf_pool == NULL) {
+			return(PCAP_ERROR);
+		}
 	}
 	// config dev
 	ret = rte_eth_dev_info_get(portid, &dev_info);
@@ -1058,6 +1161,7 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 			return(PCAP_ERROR);
 		}
 	}
+	dpdk_free_deferred_mempools();
 	// init one TX queue
 	txq_conf = dev_info.default_txconf;
 	txq_conf.offloads = local_port_conf.txmode.offloads;
@@ -1072,17 +1176,16 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 		return(PCAP_ERROR);
 	}
 	// Initialize TX buffers
-	rte_eth_dev_tx_buffer *tx_buffer;
-	tx_buffer = (rte_eth_dev_tx_buffer*)rte_zmalloc_socket(DPDK_TX_BUF_NAME,
-							       RTE_ETH_TX_BUFFER_SIZE(MAX_PKT_BURST), 0,
-							       rte_eth_dev_socket_id(portid));
-	dpdk_eval_res(tx_buffer == NULL ? -rte_errno : 0, NULL, 2, error,
+	dpdk->tx_buffer = (rte_eth_dev_tx_buffer*)rte_zmalloc_socket(DPDK_TX_BUF_NAME,
+								     RTE_ETH_TX_BUFFER_SIZE(MAX_PKT_BURST), 0,
+								     rte_eth_dev_socket_id(portid));
+	dpdk_eval_res(dpdk->tx_buffer == NULL ? -rte_errno : 0, NULL, 2, error,
 		      "dpdk_activate(%s) - rte_zmalloc_socket",
 		      config->device);
-	if(tx_buffer == NULL) {
+	if(dpdk->tx_buffer == NULL) {
 		return(PCAP_ERROR);
 	}
-	ret = rte_eth_tx_buffer_init(tx_buffer, MAX_PKT_BURST);
+	ret = rte_eth_tx_buffer_init(dpdk->tx_buffer, MAX_PKT_BURST);
 	dpdk_eval_res(ret, NULL, 2, error,
 		      "dpdk_activate(%s) - rte_eth_tx_buffer_init",
 		      config->device);
@@ -1149,6 +1252,9 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 				return(PCAP_ERROR);
 			}
 			dpdk_tools->setUseLcore(lcore_id);
+			if(dpdk->launched_lcores_count < (int)(sizeof(dpdk->launched_lcores) / sizeof(dpdk->launched_lcores[0]))) {
+				dpdk->launched_lcores[dpdk->launched_lcores_count++] = lcore_id;
+			}
 		}
 	}
 	if(config->type_worker_thread == _dpdk_twt_rte &&
@@ -1185,6 +1291,9 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 				return(PCAP_ERROR);
 			}
 			dpdk_tools->setUseLcore(lcore_id);
+			if(dpdk->launched_lcores_count < (int)(sizeof(dpdk->launched_lcores) / sizeof(dpdk->launched_lcores[0]))) {
+				dpdk->launched_lcores[dpdk->launched_lcores_count++] = lcore_id;
+			}
 		}
 	}
 	#if WORKER2_THREAD_SUPPORT
@@ -1255,6 +1364,9 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 				return(PCAP_ERROR);
 			}
 			dpdk_tools->setUseLcore(lcore_id);
+			if(dpdk->launched_lcores_count < (int)(sizeof(dpdk->launched_lcores) / sizeof(dpdk->launched_lcores[0]))) {
+				dpdk->launched_lcores[dpdk->launched_lcores_count++] = lcore_id;
+			}
 		}
 	}
 	if(opt_dpdk_mtu) {
@@ -1275,6 +1387,7 @@ int dpdk_activate(sDpdkConfig *config, sDpdk *dpdk, std::string *error) {
 	if(ret < 0) {
 		return(PCAP_ERROR);
 	}
+	dpdk->port_started = true;
 	// set promiscuous mode
 	if(config->promisc) {
 		dpdk->must_clear_promisc=1;
@@ -1477,10 +1590,10 @@ int pcap_dpdk_stats(sDpdk *dpdk, pcap_stat *ps, string *str_out) {
 		ps->ps_ifdrop = dpdk->curr_stats.imissed;
 	}
 	uint64_t delta_pkt = dpdk->curr_stats.ipackets - dpdk->prev_stats.ipackets;
-	uint64_t delta_usec = dpdk->curr_ts_us - dpdk->prev_ts_us;
+	uint64_t delta_usec = dpdk->curr_ts_us > dpdk->prev_ts_us ? dpdk->curr_ts_us - dpdk->prev_ts_us : 0;
 	uint64_t delta_bit = (dpdk->curr_stats.ibytes-dpdk->prev_stats.ibytes)*8;
-	dpdk->pps = (uint64_t)(delta_pkt*1e6f/delta_usec);
-	dpdk->bps = (uint64_t)(delta_bit*1e6f/delta_usec);
+	dpdk->pps = delta_usec ? (uint64_t)(delta_pkt*1e6f/delta_usec) : 0;
+	dpdk->bps = delta_usec ? (uint64_t)(delta_bit*1e6f/delta_usec) : 0;
 	if(str_out) {
 		ostringstream outStr;
 		outStr << fixed
@@ -1712,7 +1825,8 @@ double rte_worker2_thread_cpu_usage(sDpdk *dpdk) {
 
 
 string get_dpdk_cpu_cores(bool without_main, bool detect_ht) {
-	if(!without_main && !detect_ht && !opt_dpdk_cpu_cores.empty() && opt_dpdk_cpu_cores_map.empty()) {
+	if(!VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited) &&
+	   !without_main && !detect_ht && !opt_dpdk_cpu_cores.empty() && opt_dpdk_cpu_cores_map.empty()) {
 		return(opt_dpdk_cpu_cores);
 	}
 	cDpdkTools tools;
@@ -1799,12 +1913,19 @@ static int rte_read_thread(void *arg) {
 			sDpdkRxToWorkerQueue *rx_queue = &dpdk->rx_queues[read_thread_id];
 			uint16_t rxq_begin = rxq >= 0 ? rxq : 0;
 			uint16_t rxq_end = rxq >= 0 ? rxq : nb_rxq - 1;
+			uint16_t rxq_count = rxq_end - rxq_begin + 1;
+			uint16_t next_q = rxq_begin;
 			while(!dpdk->terminating) {
 				pkts_burst_cnt = 0;
 				uint32_t total_rx = 0;
 				while(pkts_burst_cnt < (unsigned)opt_dpdk_batch_read) {
 					bool got_any = false;
-					for(uint16_t q = rxq_begin; q <= rxq_end && pkts_burst_cnt < (unsigned)opt_dpdk_batch_read; q++) {
+					uint16_t q_start = next_q;
+					for(uint16_t qi = 0; qi < rxq_count && pkts_burst_cnt < (unsigned)opt_dpdk_batch_read; qi++) {
+						uint16_t q = q_start + qi;
+						if(q > rxq_end) {
+							q -= rxq_count;
+						}
 						nb_rx[pkts_burst_cnt] = rte_eth_rx_burst(dpdk->portid, q, pkts_burst[pkts_burst_cnt], MAX_PKT_BURST);
 						if(!nb_rx[pkts_burst_cnt]) {
 							continue;
@@ -1816,6 +1937,7 @@ static int rte_read_thread(void *arg) {
 						#endif
 						timestamp_us[pkts_burst_cnt] = dpdk->timer.getTimestampUs();
 						++pkts_burst_cnt;
+						next_q = (q == rxq_end) ? rxq_begin : (q + 1);
 					}
 					if(!got_any) {
 						break;
@@ -1831,12 +1953,18 @@ static int rte_read_thread(void *arg) {
 				}
 			}
 		} else {
+			uint16_t next_q = 0;
 			while(!dpdk->terminating) {
 				pkts_burst_cnt = 0;
 				uint32_t total_rx = 0;
 				while(pkts_burst_cnt < (unsigned)opt_dpdk_batch_read) {
 					bool got_any = false;
-					for(uint16_t q = 0; q < nb_rxq && pkts_burst_cnt < (unsigned)opt_dpdk_batch_read; q++) {
+					uint16_t q_start = next_q;
+					for(uint16_t qi = 0; qi < nb_rxq && pkts_burst_cnt < (unsigned)opt_dpdk_batch_read; qi++) {
+						uint16_t q = q_start + qi;
+						if(q >= nb_rxq) {
+							q -= nb_rxq;
+						}
 						nb_rx[pkts_burst_cnt] = rte_eth_rx_burst(dpdk->portid, q, pkts_burst[pkts_burst_cnt], MAX_PKT_BURST);
 						if(!nb_rx[pkts_burst_cnt]) {
 							continue;
@@ -1848,6 +1976,7 @@ static int rte_read_thread(void *arg) {
 						#endif
 						timestamp_us[pkts_burst_cnt] = dpdk->timer.getTimestampUs();
 						++pkts_burst_cnt;
+						next_q = (q + 1 < nb_rxq) ? (q + 1) : 0;
 					}
 					if(!got_any) {
 						break;
@@ -2329,25 +2458,32 @@ void sDpdk::processPacketRange(uint32_t range_start, uint32_t range_end, void *c
 
 void sDpdk::processMbufsInPacketbuffer(uint16_t nb_rx, void *check_protocol_data) {
 	if(likely(config.callback.packets_process__mbufs_in_packetbuffer != NULL)) {
+		bool has_multi_seg = false;
 		for(uint16_t i = 0; i < nb_rx; i++) {
 			if(i + 4 < nb_rx) {
 				rte_prefetch0(pkts_burst[i + 4]);
 			}
 			rte_mbuf *mbuff = pkts_burst[i];
+			if(unlikely(mbuff->nb_segs > 1)) {
+				has_multi_seg = true;
+				break;
+			}
 			pkts_len[i] = rte_pktmbuf_data_len(mbuff);
 			pb_packets[i] = rte_pktmbuf_mtod(mbuff, void*);
 		}
-		config.callback.packets_process__mbufs_in_packetbuffer(
-			config.callback.packet_user,
-			(void *const *)pkts_burst,
-			(u_char *const *)pb_packets,
-			pkts_len,
-			nb_rx,
-			(u_int32_t)config.snapshot,
-			pkts_ts_runs,
-			pkts_ts_runs_count,
-			check_protocol_data);
-		return;
+		if(likely(!has_multi_seg)) {
+			config.callback.packets_process__mbufs_in_packetbuffer(
+				config.callback.packet_user,
+				(void *const *)pkts_burst,
+				(u_char *const *)pb_packets,
+				pkts_len,
+				nb_rx,
+				(u_int32_t)config.snapshot,
+				pkts_ts_runs,
+				pkts_ts_runs_count,
+				check_protocol_data);
+			return;
+		}
 	}
 	uint16_t ts_run_idx = 0;
 	for(uint16_t i = 0; i < nb_rx; i++) {
@@ -2389,135 +2525,184 @@ u_int64_t cDpdkTimer::refreshLocked() {
 
 
 static int dpdk_pre_init(string *error_str) {
+	sDpdkSyncLockGuard lock_guard(&dpdk_pre_init_sync);
 	int ret;
-	int dargv_cnt = 0;
-	char *dargv[DPDK_ARGC_MAX];
-	string dargs;
-	#if DPDK_ENV_CFG
-	char *ptr_dpdk_cfg = NULL;
-	#else
-	string _opt_dpdk_main_thread_lcore;
-	string _opt_dpdk_cpu_cores_map;
-	string _opt_dpdk_cpu_cores;
-	string _opt_dpdk_memory_channels;
-	string _opt_dpdk_force_max_simd_bitwidth;
-	vector<string> _opt_dpdk_pci_devices;
-	cDpdkTools tools;
-	#endif
-	if(is_dpdk_pre_inited != 0) {
-		// already inited; did that succeed?
-		if(is_dpdk_pre_inited > 0) {
-			return(1);
-		} else {
-			return(is_dpdk_pre_inited == -ENOTSUP ? 0 : is_dpdk_pre_inited);
+	if(!VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited)) {
+		int dargv_cnt = 0;
+		char *dargv[DPDK_ARGC_MAX];
+		string dargs;
+		#if DPDK_ENV_CFG
+		char *ptr_dpdk_cfg = NULL;
+		#else
+		string _opt_dpdk_main_thread_lcore;
+		string _opt_dpdk_cpu_cores_map;
+		string _opt_dpdk_cpu_cores;
+		string _opt_dpdk_memory_channels;
+		string _opt_dpdk_force_max_simd_bitwidth;
+		vector<string> _opt_dpdk_pci_devices;
+		cDpdkTools tools;
+		#endif
+		dpdk_check_params();
+		#if DPDK_ENV_CFG
+		ptr_dpdk_cfg = getenv(DPDK_CFG_ENV_NAME);
+		if(ptr_dpdk_cfg == NULL) {
+			syslog(LOG_INFO, "env $DPDK_CFG is unset, so using default: %s\n", DPDK_DEF_CFG);
+			ptr_dpdk_cfg = (char*)DPDK_DEF_CFG;
 		}
-	}
-	dpdk_check_params();
-	#if DPDK_ENV_CFG
-	ptr_dpdk_cfg = getenv(DPDK_CFG_ENV_NAME);
-	if(ptr_dpdk_cfg == NULL) {
-		syslog(LOG_INFO, "env $DPDK_CFG is unset, so using default: %s\n", DPDK_DEF_CFG);
-		ptr_dpdk_cfg = (char*)DPDK_DEF_CFG;
-	}
-	memset(dpdk_cfg_buf,0,sizeof(dpdk_cfg_buf));
-	snprintf(dpdk_cfg_buf,DPDK_CFG_MAX_LEN-1,"%s %s",DPDK_LIB_NAME,ptr_dpdk_cfg);
-	dargv_cnt = parse_dpdk_cfg(dpdk_cfg_buf,dargv);
-	#else
-	dargv[dargv_cnt++] = DPDK_LIB_NAME;
-	if(!opt_dpdk_cpu_cores_map.empty()) {
-		dargv[dargv_cnt++] = (char*)"--lcores";
-		dargv[dargv_cnt++] = (char*)opt_dpdk_cpu_cores_map.c_str();
-	} else if(!opt_dpdk_cpu_cores.empty()) {
-		dargv[dargv_cnt++] = (char*)"-l";
-		dargv[dargv_cnt++] = (char*)opt_dpdk_cpu_cores.c_str();
-	} else {
-		_opt_dpdk_cpu_cores_map = tools.getCoresMap();
-		_opt_dpdk_cpu_cores = tools.getAllCores(false, false);
-		if(!_opt_dpdk_cpu_cores_map.empty()) {
+		memset(dpdk_cfg_buf,0,sizeof(dpdk_cfg_buf));
+		snprintf(dpdk_cfg_buf,DPDK_CFG_MAX_LEN-1,"%s %s",DPDK_LIB_NAME,ptr_dpdk_cfg);
+		dargv_cnt = parse_dpdk_cfg(dpdk_cfg_buf,dargv);
+		#else
+		dargv[dargv_cnt++] = DPDK_LIB_NAME;
+		if(!opt_dpdk_cpu_cores_map.empty()) {
 			dargv[dargv_cnt++] = (char*)"--lcores";
-			dargv[dargv_cnt++] = (char*)_opt_dpdk_cpu_cores_map.c_str();
-		} else if(!_opt_dpdk_cpu_cores.empty()) {
+			dargv[dargv_cnt++] = (char*)opt_dpdk_cpu_cores_map.c_str();
+		} else if(!opt_dpdk_cpu_cores.empty()) {
 			dargv[dargv_cnt++] = (char*)"-l";
-			dargv[dargv_cnt++] = (char*)_opt_dpdk_cpu_cores.c_str();
-		}
-	}
-	if(tools.getMainThreadLcore() >= 0) {
-		dargv[dargv_cnt++] = (char*)"--main-lcore";
-		_opt_dpdk_main_thread_lcore = intToString(tools.getMainThreadLcore());
-		dargv[dargv_cnt++] = (char*)_opt_dpdk_main_thread_lcore.c_str();
-	}
-	if(opt_dpdk_memory_channels) {
-		dargv[dargv_cnt++] = (char*)"-n";
-		_opt_dpdk_memory_channels = intToString(opt_dpdk_memory_channels);
-		dargv[dargv_cnt++] = (char*)_opt_dpdk_memory_channels.c_str();
-	}
-	if(!opt_dpdk_pci_device.empty()) {
-		_opt_dpdk_pci_devices = split(opt_dpdk_pci_device.c_str(), split(",|;| |\t|\r|\n", "|"), true);
-		for(unsigned i = 0; i < _opt_dpdk_pci_devices.size(); i++) {
-			dargv[dargv_cnt++] = (char*)"-a";
-			dargv[dargv_cnt++] = (char*)_opt_dpdk_pci_devices[i].c_str();
-		}
-	}
-	if(opt_dpdk_force_max_simd_bitwidth) {
-		dargv[dargv_cnt++] = (char*)"--force-max-simd-bitwidth";
-		_opt_dpdk_force_max_simd_bitwidth = intToString(opt_dpdk_force_max_simd_bitwidth);
-		dargv[dargv_cnt++] = (char*)_opt_dpdk_force_max_simd_bitwidth.c_str();
-	}
-	#endif
-	rte_log_set_global_level(DPDK_DEF_LOG_LEV);
-	for(int i = 0; i < dargv_cnt; i++) {
-		if(i > 0) dargs += " ";
-		dargs += dargv[i];
-	}
-	ret = rte_eal_init(dargv_cnt, dargv);
-	dpdk_eval_res(ret, NULL, 2, error_str, 
-		      "dpdk_pre_init - rte_eal_init(%s)",
-		      dargs.c_str());
-	if(ret < 0) {
-		if(rte_errno == EALREADY) {
-			is_dpdk_pre_inited = 1;
-			return(1);
+			dargv[dargv_cnt++] = (char*)opt_dpdk_cpu_cores.c_str();
 		} else {
-			is_dpdk_pre_inited = -rte_errno;
-			return(rte_errno == ENOTSUP ? 0 : -rte_errno);
-		}
-	}
-	// init succeeded, so we do not need to do it again later.
-	#if DPDK_TIMESTAMP_IN_MBUF == 1
-	strcpy(timestamp_dynfield_desc.name, "dynfield_clock");
-	timestamp_dynfield_desc.size = sizeof(u_int64_t);
-	timestamp_dynfield_desc.align = __alignof__(u_int64_t);
-	timestamp_dynfield_offset = rte_mbuf_dynfield_register(&timestamp_dynfield_desc);
-	dpdk_eval_res(timestamp_dynfield_offset, NULL, 2, error_str,
-		      "dpdk_pre_init - rte_mbuf_dynfield_register(%s)",
-		      timestamp_dynfield_desc.name);
-	if(timestamp_dynfield_offset < 0) {
-		is_dpdk_pre_inited = -rte_errno;
-		return(-rte_errno);
-	}
-	#endif
-	if(opt_dpdk_vdev.size()) {
-		#if HAVE_LIBDPDK_VDEV
-		for(unsigned i = 0; i < opt_dpdk_vdev.size(); i++) {
-			size_t separator_pos = opt_dpdk_vdev[i].find(':');
-			if(separator_pos != string::npos) {
-				string vdev_name = trim_str(opt_dpdk_vdev[i].substr(0, separator_pos));
-				string vdev_args = trim_str(opt_dpdk_vdev[i].substr(separator_pos + 1));
-				ret = rte_vdev_init(vdev_name.c_str(), vdev_args.c_str());
-				dpdk_eval_res(ret, NULL, 2, error_str,
-					      "dpdk_pre_init - rte_vdev_init(%s)", 
-					      opt_dpdk_vdev[i].c_str());
-				if(ret < 0) {
-					is_dpdk_pre_inited = -rte_errno;
-					return(-rte_errno);
-				}
+			_opt_dpdk_cpu_cores_map = tools.getCoresMap();
+			_opt_dpdk_cpu_cores = tools.getAllCores(false, false);
+			if(!_opt_dpdk_cpu_cores_map.empty()) {
+				dargv[dargv_cnt++] = (char*)"--lcores";
+				dargv[dargv_cnt++] = (char*)_opt_dpdk_cpu_cores_map.c_str();
+			} else if(!_opt_dpdk_cpu_cores.empty()) {
+				dargv[dargv_cnt++] = (char*)"-l";
+				dargv[dargv_cnt++] = (char*)_opt_dpdk_cpu_cores.c_str();
 			}
 		}
-		#else
-		syslog(LOG_ERR, "DPDK error: dpdk vdev is not supported in your build");
+		if(tools.getMainThreadLcore() >= 0) {
+			dargv[dargv_cnt++] = (char*)"--main-lcore";
+			_opt_dpdk_main_thread_lcore = intToString(tools.getMainThreadLcore());
+			dargv[dargv_cnt++] = (char*)_opt_dpdk_main_thread_lcore.c_str();
+		}
+		if(opt_dpdk_memory_channels) {
+			dargv[dargv_cnt++] = (char*)"-n";
+			_opt_dpdk_memory_channels = intToString(opt_dpdk_memory_channels);
+			dargv[dargv_cnt++] = (char*)_opt_dpdk_memory_channels.c_str();
+		}
+		if(!opt_dpdk_pci_device.empty()) {
+			_opt_dpdk_pci_devices = split(opt_dpdk_pci_device.c_str(), split(",|;| |\t|\r|\n", "|"), true);
+			for(unsigned i = 0; i < _opt_dpdk_pci_devices.size(); i++) {
+				dargv[dargv_cnt++] = (char*)"-a";
+				dargv[dargv_cnt++] = (char*)_opt_dpdk_pci_devices[i].c_str();
+			}
+		}
+		if(opt_dpdk_force_max_simd_bitwidth) {
+			dargv[dargv_cnt++] = (char*)"--force-max-simd-bitwidth";
+			_opt_dpdk_force_max_simd_bitwidth = intToString(opt_dpdk_force_max_simd_bitwidth);
+			dargv[dargv_cnt++] = (char*)_opt_dpdk_force_max_simd_bitwidth.c_str();
+		}
 		#endif
+		rte_log_set_global_level(DPDK_DEF_LOG_LEV);
+		for(int i = 0; i < dargv_cnt; i++) {
+			if(i > 0) dargs += " ";
+			dargs += dargv[i];
+		}
+		bool has_lcore_mask = false;
+		for(int i = 1; i < dargv_cnt; i++) {
+			if(!strcmp(dargv[i], "--lcores") || !strncmp(dargv[i], "--lcores=", 9) ||
+			   (dargv[i][0] == '-' && (dargv[i][1] == 'l' || dargv[i][1] == 'c') &&
+			    (dargv[i][2] == '\0' || isxdigit((unsigned char)dargv[i][2])))) {
+				has_lcore_mask = true;
+				break;
+			}
+		}
+		bool was_attempted = dpdk_eal_init_attempted;
+		dpdk_eal_init_attempted = true;
+		ret = rte_eal_init(dargv_cnt, dargv);
+		dpdk_eval_res(ret, NULL, 2, error_str, 
+			      "dpdk_pre_init - rte_eal_init(%s)",
+			      dargs.c_str());
+		if(ret < 0) {
+			if(rte_errno == EALREADY && !was_attempted) {
+				long online_cpus = sysconf(_SC_NPROCESSORS_ONLN);
+				dpdk_eal_has_lcore_mask = (online_cpus > 0 && (long)rte_lcore_count() < online_cpus);
+				VM_ATOMIC_STORE_RELEASE(is_dpdk_eal_inited, true);
+			} else {
+				return(rte_errno == ENOTSUP ? 0 : -rte_errno);
+			}
+		} else {
+			dpdk_eal_has_lcore_mask = has_lcore_mask;
+			VM_ATOMIC_STORE_RELEASE(is_dpdk_eal_inited, true);
+		}
 	}
-	is_dpdk_pre_inited = 1;
+	#if DPDK_TIMESTAMP_IN_MBUF == 1
+	if(!is_dpdk_dynfield_inited) {
+		strcpy(timestamp_dynfield_desc.name, "dynfield_clock");
+		timestamp_dynfield_desc.size = sizeof(u_int64_t);
+		timestamp_dynfield_desc.align = __alignof__(u_int64_t);
+		timestamp_dynfield_offset = rte_mbuf_dynfield_register(&timestamp_dynfield_desc);
+		dpdk_eval_res(timestamp_dynfield_offset, NULL, 2, error_str,
+			      "dpdk_pre_init - rte_mbuf_dynfield_register(%s)",
+			      timestamp_dynfield_desc.name);
+		if(timestamp_dynfield_offset < 0) {
+			return(-rte_errno);
+		}
+		is_dpdk_dynfield_inited = true;
+	}
+	#endif
+	#if HAVE_LIBDPDK_VDEV
+	vector<string> desired_vdevs_order;
+	map<string, string> desired_vdevs_map;
+	for(unsigned i = 0; i < opt_dpdk_vdev.size(); i++) {
+		size_t separator_pos = opt_dpdk_vdev[i].find(':');
+		if(separator_pos != string::npos) {
+			string vdev_name = trim_str(opt_dpdk_vdev[i].substr(0, separator_pos));
+			string vdev_args = trim_str(opt_dpdk_vdev[i].substr(separator_pos + 1));
+			if(desired_vdevs_map.find(vdev_name) == desired_vdevs_map.end()) {
+				desired_vdevs_order.push_back(vdev_name);
+			}
+			desired_vdevs_map[vdev_name] = vdev_args;
+		}
+	}
+	bool uninited_any = false;
+	for(map<string, string>::iterator it = dpdk_inited_vdevs.begin(); it != dpdk_inited_vdevs.end(); ) {
+		map<string, string>::iterator dit = desired_vdevs_map.find(it->first);
+		if(dit == desired_vdevs_map.end() || dit->second != it->second) {
+			ret = rte_vdev_uninit(it->first.c_str());
+			dpdk_eval_res(ret < 0 ? ret : (ret > 0 ? -EIO : 0),
+				      ret != 0 ? (ret < 0 ? rte_strerror(-ret) : "vdev uninit failed") : NULL,
+				      2, error_str,
+				      "dpdk_pre_init - rte_vdev_uninit(%s)",
+				      it->first.c_str());
+			if(ret != 0) {
+				if(uninited_any) {
+					dpdk_free_deferred_mempools();
+				}
+				return(ret < 0 ? ret : -EIO);
+			}
+			uninited_any = true;
+			map<string, string>::iterator to_erase = it++;
+			dpdk_inited_vdevs.erase(to_erase);
+		} else {
+			++it;
+		}
+	}
+	if(uninited_any) {
+		dpdk_free_deferred_mempools();
+	}
+	for(unsigned i = 0; i < desired_vdevs_order.size(); i++) {
+		const string &vdev_name = desired_vdevs_order[i];
+		const string &vdev_args = desired_vdevs_map[vdev_name];
+		if(dpdk_inited_vdevs.find(vdev_name) == dpdk_inited_vdevs.end()) {
+			ret = rte_vdev_init(vdev_name.c_str(), vdev_args.c_str());
+			dpdk_eval_res(ret < 0 ? ret : (ret > 0 ? -EIO : 0),
+				      ret != 0 ? (ret < 0 ? rte_strerror(-ret) : "vdev init failed") : NULL,
+				      2, error_str,
+				      "dpdk_pre_init - rte_vdev_init(%s:%s)",
+				      vdev_name.c_str(), vdev_args.c_str());
+			if(ret != 0) {
+				return(ret < 0 ? ret : -EIO);
+			}
+			dpdk_inited_vdevs[vdev_name] = vdev_args;
+		}
+	}
+	#else
+	if(opt_dpdk_vdev.size()) {
+		syslog(LOG_ERR, "DPDK error: dpdk vdev is not supported in your build");
+	}
+	#endif
 	return(1);
 }
 
@@ -2626,15 +2811,15 @@ int cDpdkTimer::init(bool use_lock) {
 		uint64_t new_reset_cycles = opt_dpdk_timer_reset_interval > 0 ?
 					    (uint64_t)opt_dpdk_timer_reset_interval * new_hz :
 					    UINT64_MAX;
-		uint32_t cur_seq = __atomic_load_n(&seq, __ATOMIC_RELAXED);
+		uint32_t cur_seq = VM_ATOMIC_LOAD_RELAXED(seq);
 		VM_ATOMIC_STORE_RELEASE(seq, cur_seq + 1);
-		__atomic_thread_fence(__ATOMIC_RELEASE);
-		__atomic_store_n(&start_time_us, new_start_time_us, __ATOMIC_RELAXED);
-		__atomic_store_n(&start_cycles, new_start_cycles, __ATOMIC_RELAXED);
-		__atomic_store_n(&hz, new_hz, __ATOMIC_RELAXED);
-		__atomic_store_n(&reset_cycles, new_reset_cycles, __ATOMIC_RELAXED);
-		__atomic_store_n(&us_per_cycle_mul, us_mul, __ATOMIC_RELAXED);
-		__atomic_store_n(&us_per_cycle_shift, us_shift, __ATOMIC_RELAXED);
+		VM_ATOMIC_FENCE_RELEASE();
+		VM_ATOMIC_STORE_RELAXED(start_time_us, new_start_time_us);
+		VM_ATOMIC_STORE_RELAXED(start_cycles, new_start_cycles);
+		VM_ATOMIC_STORE_RELAXED(hz, new_hz);
+		VM_ATOMIC_STORE_RELAXED(reset_cycles, new_reset_cycles);
+		VM_ATOMIC_STORE_RELAXED(us_per_cycle_mul, us_mul);
+		VM_ATOMIC_STORE_RELAXED(us_per_cycle_shift, us_shift);
 		VM_ATOMIC_STORE_RELEASE(seq, cur_seq + 2);
 	}
 	if(sverb.dpdk_timer) {
@@ -2681,12 +2866,12 @@ static int check_link_status(uint16_t portid, struct rte_eth_link *plink) {
 }
 
 
-cDpdkTools::cDpdkTools() {
-	init();
+cDpdkTools::cDpdkTools(bool log_warnings) {
+	init(log_warnings);
 	_sync_lcore = 0;
 }
 
-void cDpdkTools::init() {
+void cDpdkTools::init(bool log_warnings) {
 	main_thread_lcore = -1;
 	read_lcores.clear();
 	worker_lcores.clear();
@@ -2709,10 +2894,32 @@ void cDpdkTools::init() {
 	for(unsigned i = 0; i < worker2_lcores_str.size(); i++) {
 		worker2_lcores[atoi(worker2_lcores_str[i].c_str())] = true;
 	}
-	setLCoresMap();
+	setLCoresMap(log_warnings);
 	lcores_map.clear();
-	if(!lcores_map_str.empty() ||
-	   !opt_dpdk_cpu_cores_map.empty()) {
+	if(VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited)) {
+		for(unsigned int lc = 0; lc < RTE_MAX_LCORE; lc++) {
+			if(rte_lcore_is_enabled(lc)) {
+				#ifdef RTE_HAS_CPUSET
+				rte_cpuset_t cpuset = rte_lcore_cpuset(lc);
+				list<int> cl;
+				for(int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+					if(CPU_ISSET(cpu, &cpuset)) {
+						cl.push_back(cpu);
+					}
+				}
+				if(!cl.empty()) {
+					lcores_map[(int)lc] = cl;
+				}
+				#else
+				int cpu_id = rte_lcore_to_cpu_id((int)lc);
+				if(cpu_id >= 0) {
+					lcores_map[(int)lc].push_back(cpu_id);
+				}
+				#endif
+			}
+		}
+	} else if(!lcores_map_str.empty() ||
+		  !opt_dpdk_cpu_cores_map.empty()) {
 		string lcores_map_str_tmp = !lcores_map_str.empty() ? lcores_map_str : opt_dpdk_cpu_cores_map;
 		int pos[2] = { 0 , 0 };
 		int length = lcores_map_str_tmp.length();
@@ -2751,7 +2958,39 @@ void cDpdkTools::init() {
 	}
 }
 
-void cDpdkTools::setLCoresMap() {
+void cDpdkTools::setLCoresMap(bool log_warnings) {
+	if(VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited)) {
+		unsigned int eal_main = rte_get_main_lcore();
+		main_thread_lcore = (int)eal_main;
+		lcores_map_str = "";
+		if(opt_dpdk_cpu_cores.empty() &&
+		   opt_dpdk_cpu_cores_map.empty() &&
+		   (read_lcores.size() || worker_lcores.size() || worker2_lcores.size())) {
+			vector<int> avail_lcores;
+			for(unsigned int lc = 0; lc < RTE_MAX_LCORE; lc++) {
+				if(rte_lcore_is_enabled(lc) && lc != eal_main) {
+					avail_lcores.push_back((int)lc);
+				}
+			}
+			unsigned total_needed = read_lcores.size() + worker_lcores.size() + worker2_lcores.size();
+			if(log_warnings && total_needed > avail_lcores.size()) {
+				syslog(LOG_WARNING, "DPDK - requested %u worker lcores, but EAL has only %zu enabled worker lcores (cannot expand EAL lcores without full restart)",
+				       total_needed, avail_lcores.size());
+			}
+			size_t idx = 0;
+			for(int i = 0; i < 3; i++) {
+				map<int, bool> *map_src_lcores = i == 0 ? &read_lcores :
+								 i == 1 ? &worker_lcores :
+									  &worker2_lcores;
+				unsigned size = map_src_lcores->size();
+				map_src_lcores->clear();
+				for(unsigned j = 0; j < size && idx < avail_lcores.size(); j++) {
+					(*map_src_lcores)[avail_lcores[idx++]] = true;
+				}
+			}
+		}
+		return;
+	}
 	if(!(opt_dpdk_cpu_cores.empty() &&
 	     opt_dpdk_cpu_cores_map.empty() &&
 	     read_lcores.size())) {
@@ -2892,6 +3131,27 @@ void cDpdkTools::setFreeLcore(int lcore) {
 
 string cDpdkTools::getAllCores(bool without_main, bool detect_ht) {
 	map<int, bool> all;
+	if(VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited)) {
+		if(dpdk_eal_has_lcore_mask) {
+			unsigned int eal_main = rte_get_main_lcore();
+			for(unsigned int lc = 0; lc < RTE_MAX_LCORE; lc++) {
+				if(!rte_lcore_is_enabled(lc)) {
+					continue;
+				}
+				if(without_main && lc == eal_main) {
+					continue;
+				}
+				map<int, list<int> >::iterator iter = lcores_map.find((int)lc);
+				if(iter != lcores_map.end()) {
+					for(list<int>::iterator iter2 = iter->second.begin(); iter2 != iter->second.end(); iter2++) {
+						all[*iter2] = true;
+					}
+				} else {
+					all[(int)lc] = true;
+				}
+			}
+		}
+	} else {
 	if(!without_main && getMainThreadLcore() >= 0) {
 		if(lcores_map.size()) {
 			map<int, list<int> >::iterator iter = lcores_map.find(getMainThreadLcore());
@@ -2948,6 +3208,7 @@ string cDpdkTools::getAllCores(bool without_main, bool detect_ht) {
 				all[*iter2] = true;
 			}
 		}
+	}
 	}
 	if(detect_ht) {
 		cCpuCoreInfo cpu_core_info;
@@ -3181,11 +3442,66 @@ void dpdk_check_affinity() {
 }
 
 void init_dpdk() {
-	dpdk_tools = new cDpdkTools();
+	if(dpdk_tools) {
+		delete dpdk_tools;
+	}
+	dpdk_tools = new cDpdkTools(true);
 }
 
 void term_dpdk() {
 	delete dpdk_tools;
+	dpdk_tools = NULL;
+}
+
+void dpdk_free_deferred_mempools() {
+	__SYNC_LOCK(dpdk_deferred_mempools_sync);
+	vector<sDpdkDeferredMempool> remaining;
+	for(size_t i = 0; i < dpdk_deferred_mempools.size(); i++) {
+		rte_mempool *mp = dpdk_deferred_mempools[i].mp;
+		if(mp) {
+			if(rte_mempool_in_use_count(mp) == 0) {
+				rte_mempool_free(mp);
+			} else {
+				remaining.push_back(dpdk_deferred_mempools[i]);
+			}
+		}
+	}
+	dpdk_deferred_mempools.swap(remaining);
+	__SYNC_UNLOCK(dpdk_deferred_mempools_sync);
+}
+
+bool dpdk_is_eal_inited() {
+	return(VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited));
+}
+
+void dpdk_cleanup_vdevs() {
+	if(!VM_ATOMIC_LOAD_ACQUIRE(is_dpdk_eal_inited)) {
+		return;
+	}
+	#if HAVE_LIBDPDK_VDEV
+	bool uninited_any = false;
+	{
+		sDpdkSyncLockGuard lock_guard(&dpdk_pre_init_sync);
+		for(map<string, string>::iterator it = dpdk_inited_vdevs.begin(); it != dpdk_inited_vdevs.end(); ) {
+			int ret = rte_vdev_uninit(it->first.c_str());
+			dpdk_eval_res(ret < 0 ? ret : (ret > 0 ? -EIO : 0),
+				      ret != 0 ? (ret < 0 ? rte_strerror(-ret) : "vdev uninit failed") : NULL,
+				      2, NULL,
+				      "dpdk_cleanup_vdevs - rte_vdev_uninit(%s)",
+				      it->first.c_str());
+			if(ret == 0) {
+				uninited_any = true;
+				map<string, string>::iterator to_erase = it++;
+				dpdk_inited_vdevs.erase(to_erase);
+			} else {
+				++it;
+			}
+		}
+	}
+	if(uninited_any) {
+		dpdk_free_deferred_mempools();
+	}
+	#endif
 }
 
 #else //HAVE_LIBDPDK
@@ -3303,6 +3619,16 @@ void init_dpdk() {
 }
 
 void term_dpdk() {
+}
+
+void dpdk_free_deferred_mempools() {
+}
+
+bool dpdk_is_eal_inited() {
+	return(false);
+}
+
+void dpdk_cleanup_vdevs() {
 }
 
 

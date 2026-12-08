@@ -172,16 +172,34 @@ bool vmIP::isLocalIP() {
 }
 
 #if VM_IPV6
-u_int8_t ip6hdr2::get_ext_headers(u_int8_t *ext_headers_type, u_int8_t ext_headers_max, u_int8_t *ext_headers_count) {
+u_int8_t ip6hdr2::get_ext_headers(u_int8_t *ext_headers_type, u_int8_t ext_headers_max, u_int8_t *ext_headers_count, unsigned max_len) {
 	if(ext_headers_count) {
 		*ext_headers_count = 0;
 	}
+	if(max_len && max_len < sizeof(ip6hdr2)) {
+		return(-1);
+	}
 	u_int8_t nxt = this->nxt;
-	u_int16_t offset_ext_header = 0;
+	if(!is_ext_header(nxt)) {
+		return(nxt);
+	}
+	u_int32_t tot_len = get_tot_len();
+	u_int32_t limit = (max_len && max_len < tot_len) ? max_len : tot_len;
+	u_int32_t offset_ext_header = 0;
+	unsigned steps = 0;
 	while(is_ext_header(nxt)) {
+		if(steps >= IP6_EXT_HEADERS_MAX) {
+			return(-1);
+		}
+		u_int32_t min_ext_len = (nxt == IPPROTO_FRAGMENT) ? sizeof(ip6_frag) : sizeof(ip6_ext);
+		if(sizeof(ip6hdr2) + offset_ext_header + min_ext_len > limit) {
+			return(-1);
+		}
 		u_char *header = (u_char*)this + sizeof(ip6hdr2) + offset_ext_header;
 		u_int16_t ext_header_size = get_ext_header_size(header, nxt);
-		if(!ext_header_size) {
+		if(!ext_header_size ||
+		   sizeof(ip6hdr2) + offset_ext_header + ext_header_size > limit ||
+		   offset_ext_header + ext_header_size >= 0xFFFF - sizeof(ip6hdr2)) {
 			return(-1);
 		}
 		if(ext_headers_type) {
@@ -191,16 +209,21 @@ u_int8_t ip6hdr2::get_ext_headers(u_int8_t *ext_headers_type, u_int8_t ext_heade
 			ext_headers_type[*ext_headers_count] = nxt;
 			++*ext_headers_count;
 		}
+		bool stop_after_frag = (nxt == IPPROTO_FRAGMENT) && (ntohs(((ip6_frag*)header)->ip6f_offlg) & 0xFFF8);
 		nxt = get_ext_header_nxt(header, nxt);
 		offset_ext_header += ext_header_size;
+		++steps;
+		if(stop_after_frag) {
+			break;
+		}
 	}
 	return(nxt);
 }
 
-u_int16_t ip6hdr2::get_ext_headers_len(u_int8_t *proto) {
+u_int16_t ip6hdr2::get_ext_headers_len(u_int8_t *proto, unsigned max_len) {
 	u_int8_t ext_headers_type[IP6_EXT_HEADERS_MAX];
 	u_int8_t ext_headers_count;
-	u_int8_t nxt = get_ext_headers(ext_headers_type, sizeof(ext_headers_type) / sizeof(ext_headers_type[0]), &ext_headers_count);
+	u_int8_t nxt = get_ext_headers(ext_headers_type, sizeof(ext_headers_type) / sizeof(ext_headers_type[0]), &ext_headers_count, max_len);
 	if(nxt == (u_int8_t)-1) {
 		return(-1);
 	}
@@ -214,10 +237,10 @@ u_int16_t ip6hdr2::get_ext_headers_len(u_int8_t *proto) {
 	return(size);
 }
 
-u_int16_t ip6hdr2::get_ext_header_offset(u_int8_t header_id) {
+u_int16_t ip6hdr2::get_ext_header_offset(u_int8_t header_id, unsigned max_len) {
 	u_int8_t ext_headers_type[IP6_EXT_HEADERS_MAX];
 	u_int8_t ext_headers_count;
-	u_int8_t nxt = get_ext_headers(ext_headers_type, sizeof(ext_headers_type) / sizeof(ext_headers_type[0]), &ext_headers_count);
+	u_int8_t nxt = get_ext_headers(ext_headers_type, sizeof(ext_headers_type) / sizeof(ext_headers_type[0]), &ext_headers_count, max_len);
 	if(nxt == (u_int8_t)-1 || ext_headers_count == 0) {
 		return(-1);
 	}
@@ -231,6 +254,24 @@ u_int16_t ip6hdr2::get_ext_header_offset(u_int8_t header_id) {
 	return(-1);
 }
 #endif
+
+u_int8_t iphdr2::get_protocol_slow(unsigned max_len) {
+	#if VM_IPV6
+	if(version == 4) {
+	#endif
+		if(_protocol == IPPROTO_ESP) {
+			u_int32_t tot_len = get_tot_len();
+			if(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len)) {
+				return(*(u_int8_t*)((u_char*)this + tot_len - IPPROTO_ESP_FOOTER_SIZE + 1));
+			}
+		}
+		return(_protocol);
+	#if VM_IPV6
+	} else {
+		return(((ip6hdr2*)this)->get_protocol(max_len));
+	}
+	#endif
+}
 
 std::string vmPort::getString() const {
 	return(intToString(port));

@@ -112,6 +112,15 @@ void SipTcpData::dispatchSipMessage(vmIP _ip_src, vmIP _ip_dst,
 			}
 		}
 		#endif
+		if(!uData) {
+			PreProcessPacket *pp = preProcessPacket[opt_t2_boost_direct_rtp ? PreProcessPacket::ppt_detach_x : PreProcessPacket::ppt_detach];
+			if(!pp || pp->isTerminating()) {
+				if(ws_decompressed_data) {
+					delete [] ws_decompressed_data;
+				}
+				return;
+			}
+		}
 		pcap_pkthdr *tcpHeader;
 		u_char *tcpPacket;
 		createSimpleTcpDataPacket(ethHeaderLength, &tcpHeader, &tcpPacket,

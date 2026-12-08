@@ -100,7 +100,6 @@
 #include "audio_convert.h"
 #include "tcmalloc_hugetables.h"
 #include "log_buffer.h"
-#include "heap_chunk.h"
 #include "charts.h"
 #include "ipfix.h"
 #include "hep.h"
@@ -1427,8 +1426,8 @@ u_int16_t global_pcap_handle_index_dead_EN10MB = 0;
 
 rtp_read_thread *rtp_threads;
 
-int manager_socket_server = 0;
-int manager_socket_file_server = 0;
+int manager_socket_server = -1;
+int manager_socket_file_server = -1;
 
 pthread_mutex_t mysqlconnect_lock;
 pthread_mutex_t hostbyname_lock;
@@ -3778,77 +3777,9 @@ bool is_set_gui_params() {
 }
 
 
-#if SEPARATE_HEAP_FOR_HUGETABLE
-
-class cHeap_VM_HP : public cHeap {
-public:
-	cHeap_VM_HP();
-	bool setActive();
-protected:
-	void *initHeapBuffer(u_int32_t *size, u_int32_t *size_reserve);
-	void termHeapBuffer(void *ptr, u_int32_t size, u_int32_t size_reserve);
-private:
-	bool initHugepages();
-private:
-	int hugepage_fd;
-	u_int64_t hugepage_size;
-};
-
-
-cHeap_VM_HP *heap_vm_hp;
-bool heap_vm_hp_active;
-size_t heap_vm_hp_size_call;
-size_t heap_vm_hp_size_packetbuffer;
-
-
-cHeap_VM_HP::cHeap_VM_HP() {
-	hugepage_fd = -1;
-	hugepage_size = 0;
-}
-
-bool cHeap_VM_HP::setActive() {
-	if(initHugepages()) {
-		return(cHeap::setActive());
-	}
-	return(false);
-}
-
-void *cHeap_VM_HP::initHeapBuffer(u_int32_t *size, u_int32_t *size_reserve) {
-	size_t _size = 512 * 1024 * 1024;
-	size_t _size_reserve = 1 * 1024 * 1024;
-	size_t size_mmap;
-	void *ptr = mmap_hugepage(hugepage_fd, 0, false,
-				  _size + _size_reserve, &size_mmap, NULL, 
-				  hugepage_size, 1,
-				  false, NULL);
-	if(ptr) {
-		if(size_mmap > _size_reserve) {
-			*size = size_mmap - _size_reserve;
-			*size_reserve = _size_reserve;
-		} else {
-			*size = size_mmap;
-			*size_reserve = 0;
-		}
-		return(ptr);
-	}
-	return(NULL);
-}
-
-void cHeap_VM_HP::termHeapBuffer(void *ptr, u_int32_t size, u_int32_t size_reserve) {
-	munmap_hugepage(ptr, size + size_reserve);
-}
-
-bool cHeap_VM_HP::initHugepages() {
-	return(init_hugepages(&hugepage_fd, &hugepage_size));
-}
-
-#endif //SEPARATE_HEAP_FOR_HUGETABLE
-
-
 int main(int argc, char *argv[]) {
 	extern unsigned int HeapSafeCheck;
 	extern unsigned int MemoryStatQuick;
-	extern unsigned int HeapChunk;
 	bool memoryStatInArg = false;
 	bool memoryStatExInArg = false;
 	for(int i = 0; i < argc; i++) {
@@ -3860,9 +3791,6 @@ int main(int argc, char *argv[]) {
 		}
 	}
 	for(int i = 0; i < argc; i++) {
-		if(strstr(argv[i], "heapchunk")) {
-			HeapChunk = true;
-		}
 		if(strstr(argv[i], "heapreserve")) {
 			HeapSafeCheck = _HeapSafeSafeReserve;
 		} else if(strstr(argv[i], "heapfillff")) {
@@ -4568,31 +4496,17 @@ int main(int argc, char *argv[]) {
 	}
 	
 	if(opt_hugepages_anon || opt_hugepages_max || opt_hugepages_overcommit_max) {
-		logBuffer = new FILE_LINE(0) cLogBuffer();
-		#if HAVE_LIBTCMALLOC
-		HugetlbSysAllocator_init();
-		#else
-		syslog(LOG_WARNING, "hugepages error: hugepages supported only with tcmalloc");
-		#endif
-	}
-	
-	if(opt_hugepages_second_heap) {
-		#if SEPARATE_HEAP_FOR_HUGETABLE
-		heap_vm_hp = new cHeap_VM_HP;
-		if(heap_vm_hp->setActive()) {
-			heap_vm_hp_active = true;
-			if(opt_hugepages_second_heap == 1 || opt_hugepages_second_heap == 2) {
-				heap_vm_hp_size_call = sizeof(Call);
-			}
-			if(opt_hugepages_second_heap == 1 || opt_hugepages_second_heap == 3) {
-				heap_vm_hp_size_packetbuffer = opt_pcap_queue_block_max_size;
-			}
+		if(!logBuffer) {
+			logBuffer = new FILE_LINE(0) cLogBuffer();
+			#if HAVE_LIBTCMALLOC
+			HugetlbSysAllocator_init();
+			#else
+			syslog(LOG_WARNING, "hugepages error: hugepages supported only with tcmalloc");
+			#endif
 		}
-		#else
-		syslog(LOG_ERR, "option hugepages_second_heap need recompile with #define SEPARATE_HEAP_FOR_HUGETABLE 1");
-		#endif //SEPARATE_HEAP_FOR_HUGETABLE
 	}
 	
+	// opt_hugepages_second_heap is retained as a no-op config option for backward compatibility.
 	// Calltable::calls_hash manages its own dynamic hugepage-backed SwissTable storage (cCallsHash);
 	// opt_hashtable_heap_size is retained as a no-op config option for backward compatibility.
 	
@@ -4666,11 +4580,12 @@ int main(int argc, char *argv[]) {
 	// start manager threads
 	if((opt_manager_port > 0 || !opt_manager_socket.empty() || is_client()) && !is_read_from_file_simple() && !is_gui_param) {
 		init_management_functions();
-		if(opt_manager_port > 0) {
+		if(opt_manager_port > 0 && !manager_thread) {
 			vm_pthread_create("manager server",
 					  &manager_thread, NULL, manager_server, NULL, __FILE__, __LINE__);
 		}
-		if(!opt_manager_socket.empty()) {
+		if(!opt_manager_socket.empty() && !manager_file_thread) {
+			manager_file_terminating = false;
 			sManagerServerArgs *managerServerArgs = new FILE_LINE(0) sManagerServerArgs;
 			managerServerArgs->file_socket = opt_manager_socket;
 			managerServerArgs->non_block = true;
@@ -4829,31 +4744,45 @@ int main(int argc, char *argv[]) {
 				_break = true;
 			}
 		}
-		terminating_error = "";
 	} else {
 		_break = true;
 	}
+	terminating_error = "";
+	set_terminating();
 	
 	//wait for manager to properly terminate 
 #ifdef FREEBSD
-	if(opt_manager_port && manager_thread != NULL) {
+	if(manager_thread != NULL) {
 #else
-	if(opt_manager_port && manager_thread > 0) {
+	if(manager_thread > 0) {
 #endif
-		int res;
-		res = shutdown(manager_socket_server, SHUT_RDWR);	// break accept syscall in manager thread
+		int res = manager_socket_shutdown(&manager_socket_server);	// break accept syscall in manager thread
 		if(res == -1) {
 			// if shutdown failed it can happen when reding very short pcap file and the bind socket was not created in manager
 			USLEEP(10000); 
-			res = shutdown(manager_socket_server, SHUT_RDWR);	// break accept syscall in manager thread
+			res = manager_socket_shutdown(&manager_socket_server);	// break accept syscall in manager thread
 		}
 #ifndef FREEBSD
-		struct timespec ts;
-		ts.tv_sec = 1;
-		ts.tv_nsec = 0;
-		// wait for thread max 1 sec
-		pthread_timedjoin_np(manager_thread, NULL, &ts);
+		if(_break) {
+			struct timespec ts;
+			if(clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+				ts.tv_sec += 1;
+				// wait for thread max 1 sec
+				if(pthread_timedjoin_np(manager_thread, NULL, &ts) == 0) {
+					manager_thread = 0;
+				}
+			} else {
+				pthread_join(manager_thread, NULL);
+				manager_thread = 0;
+			}
+		} else {
+			pthread_join(manager_thread, NULL);
+			manager_thread = 0;
+		}
 		//TODO: solve it for freebsd
+#else
+		pthread_join(manager_thread, NULL);
+		manager_thread = NULL;
 #endif
 	}
 	
@@ -4862,12 +4791,12 @@ int main(int argc, char *argv[]) {
 #else
 	if(manager_file_thread > 0) {
 #endif
-		int res;
-		res = shutdown(manager_socket_file_server, SHUT_RDWR);	// break accept syscall in manager thread
+		manager_file_terminating = true;
+		int res = manager_socket_shutdown(&manager_socket_file_server);	// break accept syscall in manager thread
 		if(res == -1) {
 			// if shutdown failed it can happen when reding very short pcap file and the bind socket was not created in manager
 			USLEEP(10000); 
-			res = shutdown(manager_socket_file_server, SHUT_RDWR);	// break accept syscall in manager thread
+			res = manager_socket_shutdown(&manager_socket_file_server);	// break accept syscall in manager thread
 		}
 		pthread_join(manager_file_thread, NULL);
 		manager_file_thread = 0;
@@ -4940,6 +4869,11 @@ int main(int argc, char *argv[]) {
 	rrd_term();
 	
 	snifferServerTerm();
+
+	PcapQueue_stop_dpdk_main_thread();
+
+	pthread_mutex_destroy(&terminate_packetbuffer_lock);
+	pthread_mutex_destroy(&mysqlconnect_lock);
 	
 	#if DEBUG_ALLOC_PACKETS
 	debug_alloc_packet_list();
@@ -5860,6 +5794,39 @@ void terminate_processpacket() {
 		delete sslData;
 		sslData = NULL;
 	}
+	
+	// Wake any upstream producer waiting on processRtpPacketHash before draining PreProcessPacket
+	// stages, then stop upstream PreProcessPacket threads BEFORE deleting tcpReassemblySipExt/Diameter
+	// and processRtpPacketHash, and keep PreProcessPacket objects (and their packet stacks) alive
+	// until processRtpPacketHash, processRtpPacketDistribute[], and rtp_threads[] have stopped.
+	if(processRtpPacketHash) {
+		processRtpPacketHash->wakeAll();
+	}
+	
+	for(int i = 0; i < PreProcessPacket::ppt_end_base; i++) {
+		if(preProcessPacket[i]) {
+			preProcessPacket[i]->terminate();
+		}
+	}
+	if(preProcessPacketCallFindX) {
+		for(int i = 0; i < preProcessPacketCallX_count; i++) {
+			if(preProcessPacketCallFindX[i]) {
+				preProcessPacketCallFindX[i]->terminate();
+			}
+		}
+	}
+	if(preProcessPacketCallX) {
+		for(int i = 0; i < preProcessPacketCallX_count + 1; i++) {
+			if(preProcessPacketCallX[i]) {
+				preProcessPacketCallX[i]->terminate();
+			}
+		}
+	}
+	USLEEP(100000);
+
+	extern TcpReassemblySip tcpReassemblySip;
+	tcpReassemblySip.clean();
+
 	if(tcpReassemblySipExt) {
 		delete tcpReassemblySipExt;
 		tcpReassemblySipExt = NULL;
@@ -5875,64 +5842,6 @@ void terminate_processpacket() {
 	if(diameterTcpData) {
 		delete diameterTcpData;
 		diameterTcpData = NULL;
-	}
-	
-	// Wake any upstream producer waiting on processRtpPacketHash before draining PreProcessPacket
-	// stages, then tear down upstream PreProcessPacket threads BEFORE deleting processRtpPacketHash
-	// so ppt_detach / ppt_pp_rtp cannot push into a freed ProcessRtpPacket object.
-	if(processRtpPacketHash) {
-		processRtpPacketHash->wakeAll();
-	}
-	
-	for(int termPass = 0; termPass < 2; termPass++) {
-		if(preProcessPacketCallX) {
-			for(int i = 0; i < preProcessPacketCallX_count + 1; i++) {
-				if(preProcessPacketCallX[i]) {
-					if(termPass == 0) {
-						preProcessPacketCallX[i]->terminate();
-					} else {
-						delete preProcessPacketCallX[i];
-						preProcessPacketCallX[i] = NULL;
-					}
-				}
-			}
-		}
-		if(preProcessPacketCallFindX) {
-			for(int i = 0; i < preProcessPacketCallX_count; i++) {
-				if(preProcessPacketCallFindX[i]) {
-					if(termPass == 0) {
-						preProcessPacketCallFindX[i]->terminate();
-					} else {
-						delete preProcessPacketCallFindX[i];
-						preProcessPacketCallFindX[i] = NULL;
-					}
-				}
-			}
-		}
-		for(int i = 0; i < PreProcessPacket::ppt_end_base; i++) {
-			if(preProcessPacket[i]) {
-				if(termPass == 0) {
-					preProcessPacket[i]->terminate();
-				} else {
-					delete preProcessPacket[i];
-					preProcessPacket[i] = NULL;
-				}
-			}
-		}
-		if(termPass == 0) {
-			USLEEP(100000);
-		} else {
-			if(preProcessPacketCallX) {
-				delete [] preProcessPacketCallX;
-				preProcessPacketCallX = NULL;
-			}
-			if(preProcessPacketCallFindX) {
-				delete [] preProcessPacketCallFindX;
-				preProcessPacketCallFindX = NULL;
-			}
-			preProcessPacketCallX_count = 0;
-			preProcessPacketCallX_state = PreProcessPacket::callx_na;
-		}
 	}
 
 	if(processRtpPacketHash) {
@@ -5973,6 +5882,35 @@ void terminate_processpacket() {
 		delete [] rtp_threads;
 		rtp_threads = NULL;
 	}
+
+	if(preProcessPacketCallX) {
+		for(int i = 0; i < preProcessPacketCallX_count + 1; i++) {
+			if(preProcessPacketCallX[i]) {
+				delete preProcessPacketCallX[i];
+				preProcessPacketCallX[i] = NULL;
+			}
+		}
+		delete [] preProcessPacketCallX;
+		preProcessPacketCallX = NULL;
+	}
+	if(preProcessPacketCallFindX) {
+		for(int i = 0; i < preProcessPacketCallX_count; i++) {
+			if(preProcessPacketCallFindX[i]) {
+				delete preProcessPacketCallFindX[i];
+				preProcessPacketCallFindX[i] = NULL;
+			}
+		}
+		delete [] preProcessPacketCallFindX;
+		preProcessPacketCallFindX = NULL;
+	}
+	for(int i = 0; i < PreProcessPacket::ppt_end_base; i++) {
+		if(preProcessPacket[i]) {
+			delete preProcessPacket[i];
+			preProcessPacket[i] = NULL;
+		}
+	}
+	preProcessPacketCallX_count = 0;
+	preProcessPacketCallX_state = PreProcessPacket::callx_na;
 }
 
 void main_term_read() {
@@ -6020,6 +5958,15 @@ void main_term_read() {
 		pthread_join(cleanup_registers_thread, NULL);
 		cleanup_registers_thread = 0;
 	}
+	if(check_activity_or_crash_thread) {
+		pthread_join(check_activity_or_crash_thread, NULL);
+		check_activity_or_crash_thread = 0;
+	}
+	last_pcap_stat_activity_at = 0;
+	if(defered_service_fork_thread) {
+		pthread_join(defered_service_fork_thread, NULL);
+		defered_service_fork_thread = 0;
+	}
 
 	regfailedcache->prune(0);
 	if(enable_register_engine) {
@@ -6038,9 +5985,10 @@ void main_term_read() {
 		sipSendSocket = NULL;
 	}
 
-	if(opt_cachedir[0] != '\0') {
+	if(opt_cachedir[0] != '\0' && cachedir_thread) {
 		terminating_moving_cache = 1;
 		pthread_join(cachedir_thread, NULL);
+		cachedir_thread = 0;
 	}
 	
 	cFilters::freeActive();
@@ -6062,12 +6010,6 @@ void main_term_read() {
 		delete mirrorip;
 		mirrorip = NULL;
 	}
-
-	pthread_mutex_unlock(&terminate_packetbuffer_lock);
-	pthread_mutex_destroy(&terminate_packetbuffer_lock);
-
-	extern TcpReassemblySip tcpReassemblySip;
-	tcpReassemblySip.clean();
 
 	if(storing_cdr_thread) {
 		terminating_storing_cdr = 1;
@@ -6183,7 +6125,6 @@ void main_term_read() {
 	extern RTPstat rtp_stat;
 	rtp_stat.flush();
 	
-	pthread_mutex_destroy(&mysqlconnect_lock);
 	extern SqlDb *sqlDbSaveCall;
 	if(sqlDbSaveCall) {
 		delete sqlDbSaveCall;
@@ -6238,7 +6179,8 @@ void main_term_read() {
 	if(useChartsCacheProcessThreads()) {
 		chartsCacheTerm();
 	}
-	dbDataTerm();
+	
+	termIpacc();
 	
 	if(sqlStore) {
 		if(!isCloud() && is_server() && !is_read_from_file_simple()) {
@@ -6260,6 +6202,7 @@ void main_term_read() {
 		delete loadFromQFiles;
 		loadFromQFiles = NULL;
 	}
+	dbDataTerm();
 	
 	if(opt_enable_billing) {
 		termBilling();
@@ -6271,8 +6214,6 @@ void main_term_read() {
 			cleanSpool[i] = NULL;
 		}
 	}
-	
-	termIpacc();
 	
 	if(trafficDumper) {
 		delete trafficDumper;
@@ -6542,11 +6483,8 @@ void terminate_packetbuffer() {
 		}
 		sleep(1);
 		
-		terminate_processpacket();
-		
 		if(pcapQueueI) {
-			delete pcapQueueI;
-			pcapQueueI = NULL;
+			pcapQueueI->joinThreads();
 		}
 		if(pcapQueueQ) {
 			pcapQueueQ->joinWriteThread();
@@ -6571,10 +6509,23 @@ void terminate_packetbuffer() {
 			delete pcapQueueQ_outThread_detach2;
 			pcapQueueQ_outThread_detach2 = NULL;
 		}
+		
+		terminate_processpacket();
+		
+		if(pcapQueueI) {
+			if(pcapQueueQ) {
+				pcapQueueQ->setInstancePcapHandle(NULL);
+			}
+			pcapQueueInterface = NULL;
+			delete pcapQueueI;
+			pcapQueueI = NULL;
+		}
 		if(pcapQueueQ) {
+			pcapQueueStatInterface = NULL;
 			delete pcapQueueQ;
 			pcapQueueQ = NULL;
 		}
+		pthread_mutex_unlock(&terminate_packetbuffer_lock);
 	}
 }
 

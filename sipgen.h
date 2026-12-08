@@ -383,7 +383,7 @@ public:
 	static inline u_int64_t now_us() {
 		#if defined(__x86_64__) && defined(__SIZEOF_INT128__)
 		u_int64_t mul = VM_ATOMIC_LOAD_ACQUIRE(clock_us_mul);
-		if(__builtin_expect(mul != 0, 1)) {
+		if(if_likely(mul != 0)) {
 			u_int64_t cur = rdtsc();
 			u_int64_t base_c = VM_ATOMIC_LOAD_RELAXED(clock_base_tsc);
 			u_int64_t delta = cur >= base_c ? (cur - base_c) : 0ULL;

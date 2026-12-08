@@ -112,11 +112,11 @@ struct sAudiocodes {
 	bool parse(u_char *ac_header, unsigned length);
 	void set_ip(vmIP *ip, u_char *data, bool ipv6 = false);
 	void set_port(vmPort *port, u_char *data);
-	iphdr2* get_iphdr(u_char *ac_header);
-	udphdr2* get_udphdr(u_char *ac_header);
-	tcphdr2* get_tcphdr(u_char *ac_header);
-	u_char* get_data(u_char *ac_header);
-	unsigned get_data_offset(u_char *ac_header);
+	iphdr2* get_iphdr(u_char *ac_header, unsigned max_len = 0);
+	udphdr2* get_udphdr(u_char *ac_header, unsigned max_len = 0);
+	tcphdr2* get_tcphdr(u_char *ac_header, unsigned max_len = 0);
+	u_char* get_data(u_char *ac_header, unsigned max_len = 0);
+	unsigned get_data_offset(u_char *ac_header, unsigned max_len = 0);
 	u_int8_t version;
 	u_int8_t header_length;
 	u_int8_t header_length_extension;

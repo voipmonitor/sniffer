@@ -114,7 +114,7 @@ void cEspDecrypt::collectKeys(u_char *data, unsigned datalen,
 }
 
 bool cEspDecrypt::decrypt(iphdr2 *header_ip, unsigned max_len) {
-	if(header_ip->_get_protocol() != IPPROTO_ESP) {
+	if(header_ip->_get_protocol(max_len) != IPPROTO_ESP) {
 		++count_packet_bad;
 		return(false);
 	}
@@ -123,7 +123,7 @@ bool cEspDecrypt::decrypt(iphdr2 *header_ip, unsigned max_len) {
 	if(header_ip->version != 4 && ((ip6hdr2*)header_ip)->is_ext_headers()) {
 		ip6hdr2 *header_ip6 = (ip6hdr2*)header_ip;
 		ip6_frag *frag = header_ip6->nxt == IPPROTO_FRAGMENT ?
-				  (ip6_frag*)header_ip6->get_ext_header(IPPROTO_FRAGMENT) :
+				  (ip6_frag*)header_ip6->get_ext_header(IPPROTO_FRAGMENT, max_len) :
 				  NULL;
 		u_int16_t plen = frag ? ntohs(header_ip6->plen) : 0;
 		if(!frag || frag->ip6f_offlg ||
@@ -141,7 +141,7 @@ bool cEspDecrypt::decrypt(iphdr2 *header_ip, unsigned max_len) {
 		++count_packet_bad;
 		return(false);
 	}
-	u_int16_t hdr_size = header_ip->get_hdr_size();
+	u_int16_t hdr_size = header_ip->get_hdr_size(NULL, max_len);
 	if(hdr_size == (u_int16_t)-1 || hdr_size < IPPROTO_ESP_HEADER_SIZE) {
 		++count_packet_bad;
 		return(false);

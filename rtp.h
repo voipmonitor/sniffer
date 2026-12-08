@@ -903,7 +903,7 @@ public:
 			}
 		}
 		__builtin_prefetch(hot_end, 1, 3);
-		if(__builtin_expect(save_graph, 0)) {
+		if(if_unlikely(save_graph)) {
 			__builtin_prefetch(&this->graph, 0, 3);
 		}
 	}
@@ -1043,7 +1043,7 @@ public:
 	*/
 	const int get_payload_len();
 	inline const int get_payload_len_fast() {
-		if(__builtin_expect(pkt.data[0] == 0x80, 1)) {
+		if(if_likely(pkt.data[0] == 0x80)) {
 			pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
 			pkt.payload_len = pkt.len - sizeof(RTPFixedHeader);
 			return pkt.payload_len;

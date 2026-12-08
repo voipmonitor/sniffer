@@ -911,7 +911,7 @@ public:
 			existsData = true;
 		}
 		bool rslt;
-		if(__builtin_expect(this->buffer && this->useBufferLength + length <= this->bufferLength, 1)) {
+		if(if_likely(this->buffer && this->useBufferLength + length <= this->bufferLength)) {
 			memcpy_heapsafe(this->buffer + this->useBufferLength, this->buffer,
 					data, NULL,
 					length,
@@ -929,7 +929,7 @@ public:
 		return(rslt);
 	}
 	bool writePair(char *data1, int length1, char *data2, int length2) {
-		if(__builtin_expect(length1 < 0 || length2 < 0 || length1 > INT_MAX - length2, 0)) {
+		if(if_unlikely(length1 < 0 || length2 < 0 || length1 > INT_MAX - length2)) {
 			return(false);
 		}
 		int totalLength = length1 + length2;
@@ -948,7 +948,7 @@ public:
 			existsData = true;
 		}
 		bool rslt;
-		if(__builtin_expect(this->buffer && (int64_t)this->useBufferLength + totalLength <= (int64_t)this->bufferLength, 1)) {
+		if(if_likely(this->buffer && (int64_t)this->useBufferLength + totalLength <= (int64_t)this->bufferLength)) {
 			char *dest = this->buffer + this->useBufferLength;
 			if(length1 > 0) {
 				memcpy_heapsafe(dest, this->buffer,

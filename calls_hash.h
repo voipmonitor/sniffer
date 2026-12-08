@@ -13,13 +13,6 @@
 #include <emmintrin.h>
 #endif
 
-#ifndef if_likely
-#define if_likely(x) __builtin_expect(!!(x), 1)
-#endif
-#ifndef if_unlikely
-#define if_unlikely(x) __builtin_expect(!!(x), 0)
-#endif
-
 
 class cCallsHashUtil {
 public:

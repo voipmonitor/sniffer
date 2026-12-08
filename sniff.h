@@ -316,7 +316,7 @@ struct sBatchBlockUnlock {
 	inline sBatchBlockUnlock() : last_block(NULL), pending(0) {}
 	inline ~sBatchBlockUnlock() { flush(); }
 	inline void unlock(pcap_block_store *blk) {
-		if(__builtin_expect(blk == last_block, 1)) {
+		if(if_likely(blk == last_block)) {
 			++pending;
 		} else {
 			if(last_block && pending) {
@@ -394,9 +394,6 @@ inline bool check_udptl(u_char *data, u_int32_t datalen) {
 	return(er0 < 0x10 || (er0 & 0x80));
 }
 #define IS_UDPTL(data, datalen) check_udptl((u_char*)(data), (u_int32_t)(datalen))
-
-#define if_likely(x) __builtin_expect(!!(x), 1)
-#define if_unlikely(x) __builtin_expect(!!(x), 0)
 
 
 enum e_packet_type {
@@ -607,7 +604,7 @@ struct packet_s {
 	inline u_int32_t datalen_orig_() {
 		#if not EXPERIMENTAL_SUPPRESS_AUDIOCODES
 		if(if_unlikely(opt_audiocodes && audiocodes)) {
-			return(_datalen - audiocodes->get_data_offset((u_char*)(packet + _dataoffset)));
+			return(_datalen - audiocodes->get_data_offset((u_char*)(packet + _dataoffset), _datalen));
 		}
 		#endif
 		return(_datalen);
@@ -621,7 +618,7 @@ struct packet_s {
 		#if not EXPERIMENTAL_SUPPRESS_AUDIOCODES
 		if(if_unlikely(opt_audiocodes && audiocodes)) {
 			return(_dataoffset + 
-			       audiocodes->get_data_offset((u_char*)(packet + _dataoffset)));
+			       audiocodes->get_data_offset((u_char*)(packet + _dataoffset), _datalen));
 		}
 		#endif
 		return(_dataoffset);

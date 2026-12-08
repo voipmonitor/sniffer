@@ -3151,6 +3151,9 @@ bool SqlDb_mysql::fetchQueryResult(vector<string> *fields, vector<int> *fields_t
 	fields->clear();
 	fields_types->clear();
 	rows->clear();
+	if(!this->hMysqlConn) {
+		return(true);
+	}
 	MYSQL_RES *hMysqlRes = mysql_use_result(this->hMysqlConn);
 	if(hMysqlRes) {
 		MYSQL_FIELD *field;
@@ -3241,8 +3244,8 @@ string SqlDb_mysql::getCsvResult() {
 }
 
 string SqlDb_mysql::getJsonError() {
-	unsigned int errorCode = mysql_errno(hMysql);
-	string errorStr = mysql_error(hMysql);
+	unsigned int errorCode = this->hMysql ? mysql_errno(this->hMysql) : this->getLastError();
+	string errorStr = this->hMysql ? mysql_error(this->hMysql) : this->getLastErrorString();
 	JsonExport exp;
 	exp.add("result", intToString(errorCode) + "|" + 
 			  intToString((u_int16_t)(errorCode == ER_PARSE_ERROR ? 0 : 1)) + "|" + 

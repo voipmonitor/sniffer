@@ -38,8 +38,6 @@
 #include "voipmonitor.h"
 #include "server.h"
 #include "ssl_dssl.h"
-#include "tcmalloc_hugetables.h"
-#include "heap_chunk.h"
 #include "transcribe.h"
 #include "ipfix.h"
 #include "hep.h"
@@ -912,9 +910,14 @@ int pcap_block_store::addRestoreChunk(u_char *buffer, u_char *buffer_alloc_begin
 		}
 	}
 	int64_t sizeRestoreBuffer = this->getSizeSaveBufferFromRestoreBuffer();
+	pcap_block_store_header *restoreHeader = this->restoreBufferSize >= sizeof(pcap_block_store_header) ?
+						 (pcap_block_store_header*)this->restoreBuffer : NULL;
 	if(sizeRestoreBuffer >= 0 &&
 	   (sizeRestoreBuffer < (int64_t)sizeof(pcap_block_store_header) ||
 	    sizeRestoreBuffer > (int64_t)opt_pcap_queue_block_max_size * 10 ||
+	    (restoreHeader &&
+	     ((restoreHeader->size_compress && !restoreHeader->size) ||
+	      (int64_t)restoreHeader->size > (int64_t)opt_pcap_queue_block_max_size * 10)) ||
 	    (int64_t)(this->restoreBufferSize - _size) > sizeRestoreBuffer)) {
 		return(-4);
 	}
@@ -1084,6 +1087,9 @@ bool pcap_block_store::uncompress_snappy() {
 	if(!this->size_compress) {
 		return(true);
 	}
+	if(!this->size || (u_int64_t)this->size > (u_int64_t)opt_pcap_queue_block_max_size * 10) {
+		return(false);
+	}
 	size_t snappyBuffSize = this->size;
 	u_char *snappyBuff = new FILE_LINE(15017) u_char[snappyBuffSize];
 	snappy_status snappyRslt = snappy_uncompress((char*)this->block, this->size_compress, (char*)snappyBuff, &snappyBuffSize);
@@ -1119,7 +1125,8 @@ bool pcap_block_store::uncompress_lz4() {
 	if(!this->size_compress) {
 		return(true);
 	}
-	if(!this->size || this->size > (size_t)INT_MAX || this->size_compress > (size_t)INT_MAX) {
+	if(!this->size || this->size > (size_t)INT_MAX || this->size_compress > (size_t)INT_MAX ||
+	   (u_int64_t)this->size > (u_int64_t)opt_pcap_queue_block_max_size * 10) {
 		return(false);
 	}
 	size_t lz4BuffSize = this->size;
@@ -1243,7 +1250,9 @@ bool pcap_file_store::pop(pcap_block_store *blockStore) {
 			int64_t sizeSaveBuffer = (int64_t)sizeof(hdr) + (int64_t)hdr.count * (int64_t)sizeof(uint32_t) +
 						 (int64_t)(hdr.size_compress ? hdr.size_compress : hdr.size);
 			if(sizeSaveBuffer < (int64_t)sizeof(hdr) ||
-			   sizeSaveBuffer > (int64_t)opt_pcap_queue_block_max_size * 10) {
+			   sizeSaveBuffer > (int64_t)opt_pcap_queue_block_max_size * 10 ||
+			   (hdr.size_compress && !hdr.size) ||
+			   (int64_t)hdr.size > (int64_t)opt_pcap_queue_block_max_size * 10) {
 				rsltRestoreChunk = -4;
 			} else {
 				u_char *readBuff = new FILE_LINE(15020) u_char[(size_t)sizeSaveBuffer];
@@ -2846,7 +2855,6 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 		}
 		stat_data.hugepages.load();
 		stat_data.tcm_alloc.load();
-		stat_data.heap_hugepage.load();
 		stat_data.heap_hashtable.load();
 		stat_data.load_avg.load();
 		stat_data.tlb.load();
@@ -3344,7 +3352,7 @@ void PcapQueue::processBeforeAddToPacketBuffer(pcap_pkthdr* header,u_char* packe
 	vmPort dport;
 	bool isTcp = false;
 	u_int8_t ip_protocol = header_ip->get_protocol(header->caplen - offset);
-	u_int16_t ip_hdr_size = header_ip->get_hdr_size();
+	u_int16_t ip_hdr_size = header_ip->get_hdr_size(NULL, header->caplen - offset);
 	if(ip_hdr_size == (u_int16_t)-1 || offset + ip_hdr_size > header->caplen) {
 		return;
 	}
@@ -4019,11 +4027,11 @@ bool PcapQueue_readFromInterface_base::check_protocol(pcap_pkthdr* header, u_cha
 				u_int header_ip_offset = checkProtocolData->header_ip_offset;
 				iphdr2 *header_ip = (iphdr2*)(packet + header_ip_offset);
 				u_int32_t ip_rem = header->caplen - header_ip_offset;
-				u_int16_t frag_data = header_ip->get_frag_data();
+				u_int16_t frag_data = header_ip->get_frag_data(ip_rem);
 				if(header_ip->is_more_frag(frag_data) || header_ip->get_frag_offset(frag_data)) {
 					return(true);
 				}
-				u_int16_t ip_hdr_size = header_ip->get_hdr_size();
+				u_int16_t ip_hdr_size = header_ip->get_hdr_size(NULL, ip_rem);
 				if(ip_hdr_size == (u_int16_t)-1 || ip_hdr_size > ip_rem) {
 					return(false);
 				}
@@ -4545,6 +4553,8 @@ PcapQueue_readFromInterfaceThread::PcapQueue_readFromInterfaceThread(sInterface 
 	}
 	prepareHeaderPacketPool = false; // experimental option
 	thread_data = NULL;
+	this->childThreadsStopped = false;
+	this->dpdkThreadsStopped = true;
 	#if DEBUG_PB_BLOCKS_SEQUENCE
 	pb_blocks_sequence_last = 0;
 	#endif
@@ -4576,13 +4586,18 @@ void PcapQueue_readFromInterfaceThread::joinAndDeleteChildThread(PcapQueue_readF
 	}
 }
 
-PcapQueue_readFromInterfaceThread::~PcapQueue_readFromInterfaceThread() {
+bool PcapQueue_readFromInterfaceThread::stopChildThreads() {
+	if(this->childThreadsStopped) {
+		return(this->dpdkThreadsStopped);
+	}
+	this->childThreadsStopped = true;
 	bool dpdk_threads_stopped = true;
 	if(this->dpdkHandle &&
 	   (dpdk_rte_threads_running(this->dpdkHandle) ||
 	    (this->dpdkWorkerThread && this->dpdkWorkerThread->threadInitOk && !this->dpdkWorkerThread->isTerminated()))) {
 		dpdk_threads_stopped = dpdk_terminate_rte_threads();
 	}
+	this->dpdkThreadsStopped = dpdk_threads_stopped;
 	joinAndDeleteChildThread(this->serviceThread, true);
 	joinAndDeleteChildThread(this->dedupThread, true);
 	joinAndDeleteChildThread(this->md2Thread, true);
@@ -4591,6 +4606,11 @@ PcapQueue_readFromInterfaceThread::~PcapQueue_readFromInterfaceThread() {
 	joinAndDeleteChildThread(this->pcapProcessThread, true);
 	joinAndDeleteChildThread(this->detachThread, true);
 	joinAndDeleteChildThread(this->dpdkWorkerThread, dpdk_threads_stopped);
+	return(dpdk_threads_stopped);
+}
+
+PcapQueue_readFromInterfaceThread::~PcapQueue_readFromInterfaceThread() {
+	bool dpdk_threads_stopped = this->stopChildThreads();
 	if(this->qring) {
 		for(unsigned int i = 0; i < this->qringmax; i++) {
 			delete this->qring[i];
@@ -4992,8 +5012,10 @@ inline pcap_block_store *PcapQueue_readFromInterfaceThread::POP_BLOCK() {
 }
 
 void PcapQueue_readFromInterfaceThread::cancelThread() {
-	syslog(LOG_NOTICE, "cancel read thread (%s)", getInterfaceAlias().c_str());
-	pthread_cancel(this->threadHandle);
+	if(this->threadHandle) {
+		syslog(LOG_NOTICE, "cancel read thread (%s)", getInterfaceAlias().c_str());
+		pthread_cancel(this->threadHandle);
+	}
 }
 
 
@@ -5178,7 +5200,7 @@ void *PcapQueue_readFromInterfaceThread::threadFunction(void */*arg*/, unsigned 
 		}
 		this->threadInitOk = 1;
 		while(this->threadInitOk != 2) {
-			if(is_terminating()) {
+			if(is_terminating() || this->threadDoTerminate) {
 				if(this->dpdkHandle) {
 					if(dpdk_terminate_rte_threads()) {
 						dispatch_data.drainDpdkBlocks();
@@ -5262,10 +5284,10 @@ void *PcapQueue_readFromInterfaceThread::threadFunction(void */*arg*/, unsigned 
 			if(this->detachBuffer[0]) {
 				if(!this->detachBufferWritePos) {
 					unsigned int usleepCounter = 0;
-					while(this->detachBuffer[this->detachBufferActiveIndex][0] && !is_terminating()) {
+					while(this->detachBuffer[this->detachBufferActiveIndex][0] && !is_terminating() && !this->threadDoTerminate) {
 						USLEEP_C(10, usleepCounter++);
 					}
-					if(is_terminating()) {
+					if(is_terminating() || this->threadDoTerminate) {
 						break;
 					}
 					lock_detach_buffer(this->detachBufferActiveIndex);
@@ -5471,7 +5493,7 @@ void *PcapQueue_readFromInterfaceThread::threadFunction(void */*arg*/, unsigned 
 					unsigned int usleepCounter = 0;
 					unsigned long usleepSumTime = 0;
 					unsigned long usleepSumTime_lastPush = 0;
-					while(!this->detachBuffer[this->detachBufferActiveIndex][0] && !is_terminating()) {
+					while(!this->detachBuffer[this->detachBufferActiveIndex][0] && !is_terminating() && !this->threadDoTerminate) {
 						if(usleepSumTime > usleepSumTime_lastPush + 10000) {
 							if(this->force_push) {
 								this->tryForcePush();
@@ -5480,7 +5502,7 @@ void *PcapQueue_readFromInterfaceThread::threadFunction(void */*arg*/, unsigned 
 						}
 						usleepSumTime += USLEEP_C(10, usleepCounter++);
 					}
-					if(is_terminating()) {
+					if(is_terminating() || this->threadDoTerminate) {
 						break;
 					}
 					this->readThread->lock_detach_buffer(this->detachBufferActiveIndex);
@@ -6406,8 +6428,10 @@ void PcapQueue_readFromInterfaceThread::dpdk_packet_process__mbufs_in_packetbuff
 		}
 	}
 	sumPacketsSize[0] += pcap_header->caplen;
+	dd->block->pcap_process_bypass = false;
 	dd->block->add_dpdk(&hdr_plus2, mbuf);
 	if(dd->block->is_dpkd_data_full()) {
+		dd->block->full = true;
 		if(opt_dpdk_defer_send_packetbuffer) {
 			dd->pushDeferFullBlock(dd->block);
 		} else {
@@ -6821,7 +6845,7 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 						}
 					}
 					if(header_ip && header_ip_offset < pcap_next_ex_header->caplen) {
-						u_int16_t frag_data = header_ip->get_frag_data();
+						u_int16_t frag_data = header_ip->get_frag_data(pcap_next_ex_header->caplen - header_ip_offset);
 						if((!opt_udpfrag || !header_ip->get_frag_offset(frag_data)) &&
 						   (!invite_counters_ip_src.isSet() || invite_counters_ip_src == header_ip->get_saddr()) &&
 						   (!invite_counters_ip_dst.isSet() || invite_counters_ip_dst == header_ip->get_daddr())) {
@@ -7232,15 +7256,16 @@ PcapQueue_readFromInterface::PcapQueue_readFromInterface(const char *nameQueue)
 		sem_init(&this->sem_blocks_available, 0, 0);
 	}
 	this->block_qring = NULL;
+	this->block_qring_term = 0;
+	this->headerPacketStack = NULL;
 	if(opt_pcap_queue_iface_dedup_separate_threads_extend &&
 	   !opt_pcap_queue_suppress_t1_thread &&
 	   !opt_pcap_queue_use_blocks) {
 		this->setEnableWriteThread();
-		extern volatile int terminating;
 		this->block_qring = new FILE_LINE(15046) rqueue_quick<pcap_block_store*>(
 			100,
 			100, 100,
-			&terminating, true);
+			&this->block_qring_term, true);
 		extern int opt_pcap_queue_iface_block_qring_sem_sync;
 		if(opt_pcap_queue_iface_block_qring_sem_sync) {
 			this->block_qring->setUseSemSync(true);
@@ -7249,21 +7274,7 @@ PcapQueue_readFromInterface::PcapQueue_readFromInterface(const char *nameQueue)
 }
 
 PcapQueue_readFromInterface::~PcapQueue_readFromInterface() {
-	if(this->threadHandle) {
-		unsigned counter = 0;
-		while(!this->threadTerminated && counter < 50) {
-			USLEEP(100000);
-			++counter;
-		}
-		if(!this->threadTerminated) {
-			syslog(LOG_NOTICE, "cancel read thread (%s)", getInterfaceAlias().c_str());
-			pthread_cancel(this->threadHandle);
-		}
-		pthread_join(this->threadHandle, NULL);
-	}
-	if(this->writeThreadHandle) {
-		pthread_join(this->writeThreadHandle, NULL);
-	}
+	this->joinThreads();
 	this->destroyReadThreads();
 	if(this->block_qring) {
 		pcap_block_store *blockStore;
@@ -7277,6 +7288,10 @@ PcapQueue_readFromInterface::~PcapQueue_readFromInterface() {
 			delete blockStore;
 		}
 		delete this->block_qring;
+	}
+	if(this->headerPacketStack) {
+		delete this->headerPacketStack;
+		this->headerPacketStack = NULL;
 	}
 	extern int opt_pcap_queue_iface_blocks_available_sem_sync;
 	if(opt_pcap_queue_iface_blocks_available_sem_sync) {
@@ -7301,18 +7316,72 @@ void PcapQueue_readFromInterface::setFiltersByInterface(vector<dstring> filters)
 	this->filtersByInterface = filters;
 }
 
-void PcapQueue_readFromInterface::terminate() {
+void PcapQueue_readFromInterface::terminateReadThreads() {
 	__SYNC_LOCK(this->_sync_readThreads);
 	for(int i = 0; i < this->readThreadsCount; i++) {
-		this->readThreads[i]->terminate();
+		if(this->readThreads[i]) {
+			this->readThreads[i]->terminate();
+		}
 	}
 	__SYNC_UNLOCK(this->_sync_readThreads);
+}
+
+void PcapQueue_readFromInterface::terminate() {
+	this->block_qring_term = 1;
+	this->terminateReadThreads();
 	extern int opt_pcap_queue_iface_blocks_available_sem_sync;
 	if(opt_pcap_queue_iface_blocks_available_sem_sync) {
 		sem_post(&this->sem_blocks_available);
 	}
 	PcapQueue::terminate();
 	this->pcapBreakloopIface();
+}
+
+void PcapQueue_readFromInterface::joinThreads() {
+	if(this->threadHandle) {
+		unsigned counter = 0;
+		while(!this->threadTerminated && counter < 50) {
+			USLEEP(100000);
+			++counter;
+		}
+		if(!this->threadTerminated) {
+			syslog(LOG_NOTICE, "cancel read thread (%s)", getInterfaceAlias().c_str());
+			pthread_cancel(this->threadHandle);
+		}
+		pthread_join(this->threadHandle, NULL);
+		this->threadHandle = 0;
+	}
+	if(this->writeThreadHandle) {
+		this->block_qring_term = 1;
+		this->threadDoTerminate = true;
+		pthread_join(this->writeThreadHandle, NULL);
+		this->writeThreadHandle = 0;
+	}
+	__SYNC_LOCK(this->_sync_readThreads);
+	int count = this->readThreadsCount;
+	__SYNC_UNLOCK(this->_sync_readThreads);
+	for(int i = count - 1; i >= 0; i--) {
+		__SYNC_LOCK(this->_sync_readThreads);
+		PcapQueue_readFromInterfaceThread *rt = i < this->readThreadsCount ? this->readThreads[i] : NULL;
+		__SYNC_UNLOCK(this->_sync_readThreads);
+		if(!rt) {
+			continue;
+		}
+		rt->terminate();
+		if(rt->threadHandle) {
+			unsigned counter = 0;
+			while(!rt->isTerminated() && counter < 50) {
+				USLEEP(100000);
+				++counter;
+			}
+			if(!rt->isTerminated()) {
+				rt->cancelThread();
+			}
+			pthread_join(rt->threadHandle, NULL);
+			rt->threadHandle = 0;
+		}
+		rt->stopChildThreads();
+	}
 }
 
 void PcapQueue_readFromInterface::destroyReadThreads() {
@@ -7329,15 +7398,15 @@ void PcapQueue_readFromInterface::destroyReadThreads() {
 			continue;
 		}
 		rt->terminate();
-		unsigned counter = 0;
-		while(!rt->isTerminated() && counter < 50) {
-			USLEEP(100000);
-			++counter;
-		}
-		if(!rt->isTerminated()) {
-			rt->cancelThread();
-		}
 		if(rt->threadHandle) {
+			unsigned counter = 0;
+			while(!rt->isTerminated() && counter < 50) {
+				USLEEP(100000);
+				++counter;
+			}
+			if(!rt->isTerminated()) {
+				rt->cancelThread();
+			}
 			pthread_join(rt->threadHandle, NULL);
 		}
 		rt->restoreOneshotBuffer();
@@ -7453,8 +7522,6 @@ void* PcapQueue_readFromInterface::threadFunction(void *arg, unsigned int arg2) 
 		return(NULL);
 	}
 	this->initStat();
-	cHeaderPacketStack *headerPacketStack = NULL;
-	bool headerPacketStackAlloc = false;
 	PcapQueue_readFromInterfaceThread::hpi hpi;
 	sHeaderPacket *header_packet_read = NULL;
 	sHeaderPacket **header_packet_fetch = NULL;
@@ -7468,7 +7535,7 @@ void* PcapQueue_readFromInterface::threadFunction(void *arg, unsigned int arg2) 
 	if(this->readThreadsCount) {
 		while(true) {
 			if(is_terminating()) {
-				this->destroyReadThreads();
+				this->terminateReadThreads();
 				this->threadTerminated = true;
 				return(NULL);
 			}
@@ -7601,12 +7668,11 @@ void* PcapQueue_readFromInterface::threadFunction(void *arg, unsigned int arg2) 
 		} else if(opt_scanpcapdir[0] && this->pcapEnd) {
 			USLEEP(10000);
 		} else {
-			if(!headerPacketStack) {
-				headerPacketStack = new FILE_LINE(15049) cHeaderPacketStack(max((int)HEADER_PACKET_STACK_POOL_SIZE, opt_pcap_queue_iface_qring_size), get_pcap_snaplen());
-				headerPacketStackAlloc = true;
+			if(!this->headerPacketStack) {
+				this->headerPacketStack = new FILE_LINE(15049) cHeaderPacketStack(max((int)HEADER_PACKET_STACK_POOL_SIZE, opt_pcap_queue_iface_qring_size), get_pcap_snaplen());
 			}
 			if(!header_packet_read) {
-				headerPacketStack->pop(&header_packet_read);
+				this->headerPacketStack->pop(&header_packet_read);
 			}
 			bool _useOneshotBuffer = useOneshotBuffer();
 			if(_useOneshotBuffer) {
@@ -7776,11 +7842,8 @@ void* PcapQueue_readFromInterface::threadFunction(void *arg, unsigned int arg2) 
 		}
 	}
 	
-	this->destroyReadThreads();
+	this->terminateReadThreads();
 	
-	if(headerPacketStack && headerPacketStackAlloc) {
-		delete headerPacketStack;
-	}
 	this->restoreOneshotBuffer();
 	
 	this->threadTerminated = true;
@@ -7843,7 +7906,7 @@ void PcapQueue_readFromInterface::threadFunction_blocks() {
 		}
 	}
 
-	this->destroyReadThreads();
+	this->terminateReadThreads();
 	
 	this->threadTerminated = true;
 }
@@ -7868,7 +7931,8 @@ void *PcapQueue_readFromInterface::writeThreadFunction(void *arg, unsigned int a
 		return(NULL);
 	}
 	while(!this->initAllReadThreadsFinished) {
-		if(is_terminating()) {
+		if(is_terminating() || this->threadDoTerminate) {
+			this->writeThreadTerminated = true;
 			return(NULL);
 		}
 		USLEEP(50000);
@@ -7910,6 +7974,7 @@ void *PcapQueue_readFromInterface::writeThreadFunction(void *arg, unsigned int a
 			syslog(LOG_NOTICE, "%s", outStr.str().c_str());
 		}
 	}
+	this->writeThreadTerminated = true;
 	return(NULL);
 }
 
@@ -8371,7 +8436,7 @@ PcapQueue_readFromFifo::PcapQueue_readFromFifo(const char *nameQueue, const char
 }
 
 PcapQueue_readFromFifo::~PcapQueue_readFromFifo() {
-	if(this->socketHandle > 0) {
+	if(this->packetServerDirection == directionRead && this->socketListenReady && this->socketHandle > 0) {
 		shutdown(this->socketHandle, SHUT_RDWR);
 	}
 	if(this->socketServerThreadHandle) {
@@ -9455,12 +9520,25 @@ void *PcapQueue_readFromFifo::destroyBlocksThreadFunction(void */*arg*/, unsigne
 					   headerPcap.header->get_len() <= ip_offset) {
 						continue;
 					}
+					u_int32_t ip_caplen = caplen - ip_offset;
 					iphdr2 *header_ip = (iphdr2*)(headerPcap.packet + ip_offset);
-					if(!(header_ip->version == 4 || (VM_IPV6_B && header_ip->version == 6 && caplen - ip_offset >= sizeof(ip6hdr2)))) {
+					if(!(header_ip->version == 4 || (VM_IPV6_B && header_ip->version == 6 && ip_caplen >= sizeof(ip6hdr2)))) {
 						continue;
 					}
-					u_int16_t ip_hdr_size = header_ip->get_hdr_size();
-					if(ip_hdr_size == (u_int16_t)-1 || caplen - ip_offset < ip_hdr_size) {
+					u_int8_t raw_proto = 0;
+					u_int16_t ip_hdr_size = header_ip->get_hdr_size(&raw_proto, ip_caplen);
+					if(ip_hdr_size == (u_int16_t)-1 || ip_caplen < ip_hdr_size) {
+						continue;
+					}
+					if(raw_proto == IPPROTO_ESP) {
+						u_int32_t tot_len = header_ip->get_tot_len();
+						if(tot_len < IPPROTO_ESP_FOOTER_SIZE || tot_len > ip_caplen) {
+							continue;
+						}
+					}
+					u_int8_t ip_proto = if_likely(raw_proto != IPPROTO_ESP) ? raw_proto : header_ip->get_protocol(ip_caplen);
+					if((ip_proto == IPPROTO_UDP && ip_caplen - ip_hdr_size < sizeof(udphdr2)) ||
+					   (ip_proto == IPPROTO_TCP && ip_caplen - ip_hdr_size < sizeof(tcphdr2))) {
 						continue;
 					}
 					ipaccount(headerPcap.header->get_tv_sec(),
@@ -10244,23 +10322,30 @@ void PcapQueue_readFromFifo::processPacket(sHeaderPacketPQout *hp) {
 				header_ip_offset += next_header_ip_offset;
 			}
 		}
-		if(header_ip && header_ip_offset < hp->header->get_caplen()) {
-			u_int16_t frag_data = header_ip->get_frag_data();
+		if(header_ip && hp->header->get_caplen() >= header_ip_offset + sizeof(iphdr2) &&
+		   (header_ip->version == 4 || (VM_IPV6_B && header_ip->version == 6 && hp->header->get_caplen() >= header_ip_offset + sizeof(ip6hdr2)))) {
+			u_int32_t ip_rem = hp->header->get_caplen() - header_ip_offset;
+			u_int16_t frag_data = header_ip->get_frag_data(ip_rem);
 			if((!opt_udpfrag || !header_ip->get_frag_offset(frag_data)) &&
 			   (!invite_counters_ip_src.isSet() || invite_counters_ip_src == header_ip->get_saddr()) &&
 			   (!invite_counters_ip_dst.isSet() || invite_counters_ip_dst == header_ip->get_daddr())) {
 				char *data = NULL;
 				int datalen = 0;
-				u_int8_t header_ip_protocol = 0;
-				header_ip_protocol = header_ip->get_protocol(hp->header->get_caplen() - header_ip_offset);
-				if(header_ip_protocol == IPPROTO_UDP) {
-					udphdr2 *header_udp = (udphdr2*)((char*) header_ip + header_ip->get_hdr_size());
-					datalen = get_udp_data_len(header_ip, header_udp, &data, hp->packet, hp->header->get_caplen());
-				} else if(header_ip_protocol == IPPROTO_TCP) {
-					tcphdr2 *header_tcp = (tcphdr2*)((char*)header_ip + header_ip->get_hdr_size());
-					datalen = get_tcp_data_len(header_ip, header_tcp, &data, hp->packet, hp->header->get_caplen());
+				u_int8_t header_ip_protocol = header_ip->get_protocol(ip_rem);
+				u_int16_t ip_hdr_size = header_ip->get_hdr_size(NULL, ip_rem);
+				if(ip_hdr_size != (u_int16_t)-1 && ip_hdr_size <= ip_rem) {
+					if(header_ip_protocol == IPPROTO_UDP && ip_rem - ip_hdr_size >= sizeof(udphdr2)) {
+						udphdr2 *header_udp = (udphdr2*)((char*) header_ip + ip_hdr_size);
+						datalen = get_udp_data_len(header_ip, header_udp, &data, hp->packet, hp->header->get_caplen());
+					} else if(header_ip_protocol == IPPROTO_TCP && ip_rem - ip_hdr_size >= sizeof(tcphdr2)) {
+						tcphdr2 *header_tcp = (tcphdr2*)((char*)header_ip + ip_hdr_size);
+						unsigned tcp_hdr_len = get_tcp_header_len(header_tcp);
+						if(tcp_hdr_len >= sizeof(tcphdr2) && ip_rem - ip_hdr_size >= tcp_hdr_len) {
+							datalen = get_tcp_data_len(header_ip, header_tcp, &data, hp->packet, hp->header->get_caplen());
+						}
+					}
 				}
-				if(datalen > 6 && !strncasecmp(data, "INVITE", 6)) {
+				if(data && datalen > 6 && !strncasecmp(data, "INVITE", 6)) {
 					ATOMIC_INC_RELAXED(counter_2_pb_process_packet_in);
 				}
 			}
@@ -10380,7 +10465,7 @@ bool PcapQueue_readFromFifo::processPacket_analysis(sHeaderPacketPQout* hp) {
 
 	extern bool opt_esp_decrypt;
 	if(header_ip && hp->header_ip_last_offset == 0xFFFF &&
-	   !(opt_esp_decrypt && header_ip->_get_protocol() == IPPROTO_ESP)) {
+	   !(opt_esp_decrypt && header_ip->_get_protocol(header->caplen - ip_offset) == IPPROTO_ESP)) {
 		unsigned hops = 0;
 		while(hops++ < 20) {
 			int next_header_ip_offset = findNextHeaderIp(header_ip, ip_offset,
@@ -10390,13 +10475,11 @@ bool PcapQueue_readFromFifo::processPacket_analysis(sHeaderPacketPQout* hp) {
 			} else if(next_header_ip_offset < 0) {
 				return(false);
 			} else {
-				if((u_int32_t)next_header_ip_offset > header->caplen - ip_offset) {
+				u_int32_t new_ip_offset = (u_int32_t)ip_offset + (u_int32_t)next_header_ip_offset;
+				if(new_ip_offset >= 0xFFFF || new_ip_offset > header->caplen || header->caplen - new_ip_offset < sizeof(iphdr2)) {
 					return(false);
 				}
-				ip_offset += next_header_ip_offset;
-				if(header->caplen - ip_offset < sizeof(iphdr2)) {
-					return(false);
-				}
+				ip_offset = (u_int16_t)new_ip_offset;
 				header_ip = (iphdr2*)(hp->packet + ip_offset);
 				if(!(header_ip->version == 4 || (VM_IPV6_B && header_ip->version == 6 && header->caplen - ip_offset >= sizeof(ip6hdr2)))) {
 					return(false);
@@ -10418,7 +10501,7 @@ bool PcapQueue_readFromFifo::processPacket_analysis(sHeaderPacketPQout* hp) {
 			return(false);
 		}
 		header_ip_protocol = header_ip->get_protocol(header->caplen - ip_offset);
-		u_int16_t ip_hdr_size = header_ip->get_hdr_size();
+		u_int16_t ip_hdr_size = header_ip->get_hdr_size(NULL, header->caplen - ip_offset);
 		if(ip_hdr_size == (u_int16_t)-1 || header->caplen - ip_offset < ip_hdr_size) {
 			return(false);
 		}
@@ -10436,6 +10519,10 @@ bool PcapQueue_readFromFifo::processPacket_analysis(sHeaderPacketPQout* hp) {
 				return(false);
 			}
 			tcphdr2 *header_tcp = (tcphdr2*)((char*)header_ip + ip_hdr_size);
+			unsigned tcp_hdr_len = get_tcp_header_len(header_tcp);
+			if(tcp_hdr_len < sizeof(tcphdr2) || header->caplen - ip_offset - ip_hdr_size < tcp_hdr_len) {
+				return(false);
+			}
 			datalen = get_tcp_data_len(header_ip, header_tcp, &data, hp->packet, header->caplen);
 			pflags.set_tcp((hp->header->pid.flags & FLAG_TCP_NO_REASSEMBLY) ? 2 : 1);
 			sport = header_tcp->get_source();
@@ -10451,6 +10538,9 @@ bool PcapQueue_readFromFifo::processPacket_analysis(sHeaderPacketPQout* hp) {
 				pflags.set_bfcp_tcp(true);
 			}
 		} else if(opt_enable_ss7 && header_ip_protocol == IPPROTO_SCTP) {
+			if(header->caplen - ip_offset - ip_hdr_size < 12) {
+				return(false);
+			}
 			pflags.set_ss7(true);
 			datalen = get_sctp_data_len(header_ip, &data, hp->packet, header->caplen);
 		} else {
@@ -10938,6 +11028,7 @@ PcapQueue_outputThread::~PcapQueue_outputThread() {
 }
 
 void PcapQueue_outputThread::start() {
+	this->terminatingThread = false;
 	if(vm_pthread_create(("t2 out thread " + getNameOutputThread()).c_str(),
 			     &this->out_thread_handle, NULL, PcapQueue_outputThread::_outThreadFunction, this, __FILE__, __LINE__) == 0) {
 		this->out_thread_started = true;
@@ -10969,7 +11060,6 @@ void PcapQueue_outputThread::stop() {
 	}
 	this->next_threads_count = 0;
 	this->initThreadOk = false;
-	this->terminatingThread = false;
 }
 
 void PcapQueue_outputThread::addNextThread() {
@@ -11845,7 +11935,7 @@ void PcapQueue_outputThread::processDetach_findHeaderIp(sHeaderPacketPQout *hp) 
 		hp->header_ip_last_offset = ip_offset;
 		if(header_ip) {
 			extern bool opt_esp_decrypt;
-			if(opt_esp_decrypt && header_ip->_get_protocol() == IPPROTO_ESP) {
+			if(opt_esp_decrypt && header_ip->_get_protocol(caplen - ip_offset) == IPPROTO_ESP) {
 				return;
 			}
 			unsigned hops = 0;
@@ -11858,15 +11948,12 @@ void PcapQueue_outputThread::processDetach_findHeaderIp(sHeaderPacketPQout *hp) 
 					hp->header_ip_last_offset = 0xFFFF;
 					break;
 				} else {
-					if((u_int32_t)next_header_ip_offset > caplen - hp->header_ip_last_offset) {
+					u_int32_t new_offset = (u_int32_t)hp->header_ip_last_offset + (u_int32_t)next_header_ip_offset;
+					if(new_offset >= 0xFFFF || new_offset > caplen || caplen - new_offset < sizeof(iphdr2)) {
 						hp->header_ip_last_offset = 0xFFFF;
 						break;
 					}
-					hp->header_ip_last_offset += next_header_ip_offset;
-					if(caplen - hp->header_ip_last_offset < sizeof(iphdr2)) {
-						hp->header_ip_last_offset = 0xFFFF;
-						break;
-					}
+					hp->header_ip_last_offset = (u_int16_t)new_offset;
 					header_ip = (iphdr2*)(hp->packet + hp->header_ip_last_offset);
 					if(!(header_ip->version == 4 || (VM_IPV6_B && header_ip->version == 6 && caplen - hp->header_ip_last_offset >= sizeof(ip6hdr2)))) {
 						hp->header_ip_last_offset = 0xFFFF;
@@ -11955,7 +12042,7 @@ bool PcapQueue_outputThread::processDefrag_defrag(sHeaderPacketPQout *hp, int fd
 		hp->destroy_or_unlock_blockstore();
 		return(false);
 	}
-	u_int16_t frag_data = header_ip->get_frag_data();
+	u_int16_t frag_data = header_ip->get_frag_data(caplen - hp->header->header_ip_offset);
 	if(header_ip->is_more_frag(frag_data) || header_ip->get_frag_offset(frag_data)) {
 		if(header_ip->get_tot_len() + hp->header->header_ip_offset > hp->header->get_caplen()) {
 			extern TrafficDumper * volatile trafficDumper;
@@ -12014,7 +12101,7 @@ bool PcapQueue_outputThread::processDefrag_defrag(sHeaderPacketPQout *hp, int fd
 		}
 	}
 	extern bool opt_esp_decrypt;
-	if(opt_esp_decrypt && header_ip->_get_protocol() == IPPROTO_ESP) {
+	if(opt_esp_decrypt && header_ip->_get_protocol(hp->header->get_caplen() - hp->header->header_ip_offset) == IPPROTO_ESP) {
 		return(true);
 	}
 	unsigned headers_ip_counter = 0;
@@ -12031,22 +12118,19 @@ bool PcapQueue_outputThread::processDefrag_defrag(sHeaderPacketPQout *hp, int fd
 			return(false);
 		} else {
 			u_int32_t cur_caplen = hp->header->get_caplen();
-			if((u_int32_t)next_header_ip_offset > cur_caplen - hp->header->header_ip_offset) {
+			u_int32_t new_offset = (u_int32_t)hp->header->header_ip_offset + (u_int32_t)next_header_ip_offset;
+			if(new_offset >= 0xFFFF || new_offset > cur_caplen || cur_caplen - new_offset < sizeof(iphdr2)) {
 				hp->destroy_or_unlock_blockstore();
 				return(false);
 			}
-			hp->header->header_ip_offset += next_header_ip_offset;
-			if(cur_caplen - hp->header->header_ip_offset < sizeof(iphdr2)) {
-				hp->destroy_or_unlock_blockstore();
-				return(false);
-			}
+			hp->header->header_ip_offset = (u_int16_t)new_offset;
 			header_ip = (iphdr2*)(hp->packet + hp->header->header_ip_offset);
 			if(!(header_ip->version == 4 || (VM_IPV6_B && header_ip->version == 6 && cur_caplen - hp->header->header_ip_offset >= sizeof(ip6hdr2)))) {
 				hp->destroy_or_unlock_blockstore();
 				return(false);
 			}
 		}
-		int frag_data = header_ip->get_frag_data();
+		int frag_data = header_ip->get_frag_data(hp->header->get_caplen() - hp->header->header_ip_offset);
 		if(header_ip->is_more_frag(frag_data) || header_ip->get_frag_offset(frag_data)) {
 			if(header_ip->get_tot_len() + hp->header->header_ip_offset > hp->header->get_caplen()) {
 				extern TrafficDumper * volatile trafficDumper;
@@ -12173,7 +12257,7 @@ void PcapQueue_outputThread::processDedup(sHeaderPacketPQout *hp) {
 			tcphdr2 *header_tcp = NULL;
 			u_int32_t ip_rem = caplen - ip_offset;
 			u_int16_t ip_hdr_size = (header_ip->version == 4 || (VM_IPV6_B && header_ip->version == 6 && ip_rem >= sizeof(ip6hdr2))) ?
-						 header_ip->get_hdr_size() : 0xFFFF;
+						 header_ip->get_hdr_size(NULL, ip_rem) : 0xFFFF;
 			u_int8_t ip_protocol = 0;
 			if(ip_hdr_size != 0xFFFF && ip_hdr_size <= ip_rem) {
 				ip_protocol = header_ip->get_protocol(ip_rem);
@@ -12339,16 +12423,27 @@ void PcapQueue_outputThread::processDedup(sHeaderPacketPQout *hp) {
 }
 
 void PcapQueue_outputThread::processEsp(sHeaderPacketPQout *hp) {
-	if(hp->header->header_ip_offset != 0xFFFF &&
-	   hp->header->get_caplen() > hp->header->header_ip_offset) {
-		iphdr2 *header_ip = (iphdr2*)(hp->packet + hp->header->header_ip_offset);
-		if(header_ip->_get_protocol() == IPPROTO_ESP &&
-		   esp_decrypt_packet(header_ip, hp->header->get_caplen() - hp->header->header_ip_offset)) {
-			hp->header->set_caplen(hp->header->header_ip_offset + header_ip->get_tot_len());
-			hp->header->set_len(hp->header->get_caplen());
+	u_int32_t caplen = hp->header->get_caplen();
+	u_int16_t ip_offset = hp->header->header_ip_offset;
+	if(ip_offset != 0xFFFF &&
+	   caplen >= sizeof(iphdr2) &&
+	   ip_offset <= caplen - sizeof(iphdr2)) {
+		u_int32_t ip_caplen = caplen - ip_offset;
+		iphdr2 *header_ip = (iphdr2*)(hp->packet + ip_offset);
+		if((header_ip->version == 4 || (VM_IPV6_B && header_ip->version == 6 && ip_caplen >= sizeof(ip6hdr2))) &&
+		   header_ip->_get_protocol(ip_caplen) == IPPROTO_ESP &&
+		   esp_decrypt_packet(header_ip, ip_caplen)) {
+			u_int32_t new_tot_len = header_ip->get_tot_len();
+			if(new_tot_len <= ip_caplen) {
+				hp->header->set_caplen(ip_offset + new_tot_len);
+				hp->header->set_len(hp->header->get_caplen());
+				ip_caplen = new_tot_len;
+			}
 			hp->header_ip_last_offset = 0xFFFF;
-			u_int8_t protocol = header_ip->_get_protocol();
-			if(protocol == IPPROTO_UDP || protocol == IPPROTO_TCP) {
+			u_int8_t protocol = 0;
+			u_int16_t ip_hdr_size = header_ip->get_hdr_size(&protocol, ip_caplen);
+			if(ip_hdr_size != (u_int16_t)-1 && ip_hdr_size <= ip_caplen &&
+			   (protocol == IPPROTO_UDP || protocol == IPPROTO_TCP)) {
 				char *data = NULL;
 				int datalen = 0;
 				vmPort sport;
@@ -12356,19 +12451,25 @@ void PcapQueue_outputThread::processEsp(sHeaderPacketPQout *hp) {
 				u_int32_t seq = 0;
 				u_int32_t ack = 0;
 				if(protocol == IPPROTO_UDP) {
-					udphdr2 *header_udp = (udphdr2*)((char*)header_ip + header_ip->get_hdr_size());
-					datalen = get_udp_data_len(header_ip, header_udp, &data, hp->packet, hp->header->get_caplen());
-					sport = header_udp->get_source();
-					dport = header_udp->get_dest();
+					if(ip_caplen - ip_hdr_size >= sizeof(udphdr2)) {
+						udphdr2 *header_udp = (udphdr2*)((char*)header_ip + ip_hdr_size);
+						datalen = get_udp_data_len(header_ip, header_udp, &data, hp->packet, hp->header->get_caplen());
+						sport = header_udp->get_source();
+						dport = header_udp->get_dest();
+					}
 				} else {
-					tcphdr2 *header_tcp = (tcphdr2*)((char*)header_ip + header_ip->get_hdr_size());
-					datalen = get_tcp_data_len(header_ip, header_tcp, &data, hp->packet, hp->header->get_caplen());
-					sport = header_tcp->get_source();
-					dport = header_tcp->get_dest();
-					seq = ntohl(header_tcp->seq);
-					ack = ntohl(header_tcp->ack_seq);
+					if(ip_caplen - ip_hdr_size >= sizeof(tcphdr2)) {
+						tcphdr2 *header_tcp = (tcphdr2*)((char*)header_ip + ip_hdr_size);
+						datalen = get_tcp_data_len(header_ip, header_tcp, &data, hp->packet, hp->header->get_caplen());
+						sport = header_tcp->get_source();
+						dport = header_tcp->get_dest();
+						seq = ntohl(header_tcp->seq);
+						ack = ntohl(header_tcp->ack_seq);
+					}
 				}
 				if(data && datalen > 0 &&
+				   (u_char*)data >= hp->packet && (u_char*)data <= hp->packet + hp->header->get_caplen() &&
+				   (u_int32_t)datalen <= (u_int32_t)((hp->packet + hp->header->get_caplen()) - (u_char*)data) &&
 				   (sipportmatrix[sport] || sipportmatrix[dport])) {
 					esp_collect_keys((u_char*)data, datalen,
 							 header_ip->get_saddr(), sport,
@@ -12445,14 +12546,29 @@ double PcapQueue_outputThread::getCpuUsagePerc(int nextThreadIndexPlus, int psta
 	return(-1);
 }
 
-static volatile int _dpdk_init;
+static pthread_t dpdk_main_thread = 0;
+static volatile int _dpdk_init = 0;
+static volatile bool _dpdk_main_thread_stop = false;
 static void *dpdk_main_thread_fce(void *arg) {
 	dpdk_do_pre_init(NULL);
-	_dpdk_init = true;
-	while(!is_terminating()) {
+	if(!dpdk_is_eal_inited()) {
+		VM_ATOMIC_STORE_RELEASE(_dpdk_init, -1);
+		return(NULL);
+	}
+	VM_ATOMIC_STORE_RELEASE(_dpdk_init, 1);
+	while(!VM_ATOMIC_LOAD_ACQUIRE(_dpdk_main_thread_stop)) {
 		USLEEP(100000);
 	}
 	return(NULL);
+}
+
+void PcapQueue_stop_dpdk_main_thread() {
+	if(dpdk_main_thread) {
+		VM_ATOMIC_STORE_RELEASE(_dpdk_main_thread_stop, true);
+		pthread_join(dpdk_main_thread, NULL);
+		dpdk_main_thread = 0;
+		_dpdk_init = 0;
+	}
 }
 
 void PcapQueue_init() {
@@ -12465,20 +12581,37 @@ void PcapQueue_init() {
 		if(opt_dpdk_init == 0) {
 			dpdk_do_pre_init(NULL);
 		} else if(opt_dpdk_init == 1) {
-			pthread_t dpdk_main_thread;
-			vm_pthread_create_autodestroy("create dpdk main thread",
-						      &dpdk_main_thread, NULL,
-						      dpdk_main_thread_fce, NULL, 
-						      __FILE__, __LINE__);
-			while(!_dpdk_init) {
-				USLEEP(100000);
+			if(!dpdk_main_thread) {
+				VM_ATOMIC_STORE_RELAXED(_dpdk_init, 0);
+				VM_ATOMIC_STORE_RELEASE(_dpdk_main_thread_stop, false);
+				if(vm_pthread_create("create dpdk main thread",
+						     &dpdk_main_thread, NULL,
+						     dpdk_main_thread_fce, NULL,
+						     __FILE__, __LINE__) == 0) {
+					while(VM_ATOMIC_LOAD_ACQUIRE(_dpdk_init) == 0) {
+						USLEEP(10000);
+					}
+					if(VM_ATOMIC_LOAD_ACQUIRE(_dpdk_init) < 0) {
+						pthread_join(dpdk_main_thread, NULL);
+						dpdk_main_thread = 0;
+						_dpdk_init = 0;
+					}
+				} else {
+					dpdk_main_thread = 0;
+					dpdk_do_pre_init(NULL);
+				}
+			} else {
+				dpdk_do_pre_init(NULL);
 			}
 		}
+	} else if(dpdk_is_eal_inited()) {
+		dpdk_cleanup_vdevs();
 	}
 }
 
 void PcapQueue_term() {
 	delete blockStoreBypassQueue;
+	dpdk_free_deferred_mempools();
 }
 
 int getThreadingMode() {

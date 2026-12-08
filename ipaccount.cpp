@@ -192,6 +192,8 @@ Ipacc::Ipacc() {
 		sem_init(&sem_qring_filled_count, 0, 0);
 	}
 	memset(this->threadPstatData, 0, sizeof(this->threadPstatData));
+	out_thread_handle = 0;
+	outThreadId = 0;
 	save_thread_count = 2;
 	save_thread_data = new FILE_LINE(0) s_save_thread_data[save_thread_count];
 	for(unsigned i = 0; i < save_thread_count; i++) {
@@ -217,13 +219,22 @@ Ipacc::~Ipacc() {
 }
 
 inline void Ipacc::push(time_t timestamp, vmIP saddr, vmIP daddr, vmPort port, int proto, int packetlen, int voippacket) {
+	if(is_terminating() || terminating_save_threads) {
+		return;
+	}
 	extern int opt_ipacc_qring_sem_sync;
 	if(opt_ipacc_qring_sem_sync) {
 		if(sem_trywait(&this->sem_qring_free_count) == -1) {
 			vm_sem_wait(&this->sem_qring_free_count);
 		}
+		if(is_terminating() || terminating_save_threads) {
+			return;
+		}
 	} else {
 		while(this->qring[this->writeit].used != 0) {
+			if(is_terminating() || terminating_save_threads) {
+				return;
+			}
 			USLEEP(10);
 		}
 	}
@@ -659,12 +670,27 @@ void Ipacc::startThread() {
 
 void Ipacc::stopThread() {
 	terminating_save_threads = 1;
-	pthread_join(save_thread_data[0].thread, NULL);
+	extern int opt_ipacc_qring_sem_sync;
+	if(opt_ipacc_qring_sem_sync) {
+		sem_post(&this->sem_qring_filled_count);
+		sem_post(&this->sem_qring_free_count);
+	}
+	if(this->out_thread_handle) {
+		pthread_join(this->out_thread_handle, NULL);
+		this->out_thread_handle = 0;
+	}
+	if(save_thread_data[0].thread) {
+		pthread_join(save_thread_data[0].thread, NULL);
+		save_thread_data[0].thread = 0;
+	}
 	for(unsigned i = 1; i < save_thread_count; i++) {
-		sem_post(&save_thread_data[i].sem[0]);
-		pthread_join(save_thread_data[i].thread, NULL);
-		for(int j = 0; j < 2; j++) {
-			sem_destroy(&save_thread_data[i].sem[j]);
+		if(save_thread_data[i].thread) {
+			sem_post(&save_thread_data[i].sem[0]);
+			pthread_join(save_thread_data[i].thread, NULL);
+			save_thread_data[i].thread = 0;
+			for(int j = 0; j < 2; j++) {
+				sem_destroy(&save_thread_data[i].sem[j]);
+			}
 		}
 	}
 }
@@ -673,7 +699,7 @@ void *Ipacc::outThreadFunction() {
 	this->outThreadId = get_unix_tid();
 	syslog(LOG_NOTICE, "start Ipacc out thread %i", this->outThreadId);
 	extern int opt_ipacc_qring_sem_sync;
-	while(!is_terminating()) {
+	while(!is_terminating() && !terminating_save_threads) {
 		if(opt_ipacc_qring_sem_sync) {
 			SEM_TIMEDWAIT_MS(&this->sem_qring_filled_count, 1);
 		}
@@ -692,6 +718,9 @@ void *Ipacc::outThreadFunction() {
 		} else if(!opt_ipacc_qring_sem_sync) {
 			USLEEP(1000);
 		}
+	}
+	if(opt_ipacc_qring_sem_sync) {
+		sem_post(&this->sem_qring_free_count);
 	}
 	return(NULL);
 }
@@ -1777,7 +1806,10 @@ void initIpacc() {
 }
 
 void termIpacc() {
-	delete IPACC;
+	if(IPACC) {
+		delete IPACC;
+		IPACC = NULL;
+	}
 }
 
 void ipaccStartThread() {

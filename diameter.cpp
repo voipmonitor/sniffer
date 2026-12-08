@@ -26,6 +26,10 @@ void DiameterTcpData::processData(vmIP ip_src, vmIP ip_dst,
 				  u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
 				  void *uData, void */*uData2*/, void *uData2_last, TcpReassemblyLink */*reassemblyLink*/,
 				  std::ostream */*debugStream*/) {
+	if(!uData || ((PreProcessPacket*)uData)->isTerminating()) {
+		delete data;
+		return;
+	}
 	for(size_t i_data = 0; i_data < data->data.size(); i_data++) {
 		TcpReassemblyDataItem *dataItem = &data->data[i_data];
 		if(!dataItem->getData()) {

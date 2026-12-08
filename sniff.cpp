@@ -3559,6 +3559,7 @@ void *rtp_read_thread_func(void *arg) {
 		}
 	}
 	
+	read_thread->wake_free.notify_all();
 	if(read_thread->remove_flag) {
 		read_thread->remove_flag = false;
 		read_thread->last_use_time_s = 0;
@@ -11125,9 +11126,9 @@ void *PreProcessPacket::nextThreadFunction(int next_thread_index_plus) {
 	this->next_threads[next_thread_index_plus - 1].thread_id = tid;
 	syslog(LOG_NOTICE, "start PreProcessPacket next thread %s/%i", this->getNameTypeThread().c_str(), this->next_threads[next_thread_index_plus - 1].thread_id);
 	unsigned int usleepCounter = 0;
-	while(!this->term_preProcess) {
-		s_next_thread *next_thread = &this->next_threads[next_thread_index_plus - 1];
-		s_next_thread_data *next_thread_data = &next_thread->next_data;
+	s_next_thread *next_thread = &this->next_threads[next_thread_index_plus - 1];
+	s_next_thread_data *next_thread_data = &next_thread->next_data;
+	while(!next_thread->terminate) {
 	 
 		#if EXPERIMENTAL_T2_OUTTHREAD_SIP_MOD == 1
 	 
@@ -11186,7 +11187,7 @@ void *PreProcessPacket::nextThreadFunction(int next_thread_index_plus) {
 		if(opt_preprocess_packets_next_thread_sem_sync) {
 			vm_sem_wait(&next_thread->sem_sync);
 		} else {
-			while(!this->term_preProcess && !next_thread_data->data_ready && !next_thread->terminate) {
+			while(!next_thread_data->data_ready && !next_thread->terminate) {
 				extern unsigned int opt_sip_batch_usleep;
 				if(opt_sip_batch_usleep) {
 					USLEEP(opt_sip_batch_usleep);
@@ -11196,14 +11197,15 @@ void *PreProcessPacket::nextThreadFunction(int next_thread_index_plus) {
 			}
 			next_thread_data->data_ready = 0;
 		}
-		if(this->term_preProcess || next_thread->terminate) {
+		if(next_thread->terminate && !next_thread_data->processing) {
 			break;
 		}
-		if(next_thread_data->batch) {
+		if(next_thread_data->processing && next_thread_data->batch) {
 			unsigned batch_index_start = next_thread_data->start;
 			unsigned batch_index_end = next_thread_data->end;
 			unsigned batch_index_skip = next_thread_data->skip;
-			bool sem_consume_mode = opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready;
+			bool do_signal_done = next_thread_data->signal_done;
+			bool sem_consume_mode = opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready && !do_signal_done;
 			switch(this->typePreProcessThread) {
 			case ppt_detach_x: {
 				pcap_queue_packet_data **batch = (pcap_queue_packet_data**)next_thread_data->batch;
@@ -11392,7 +11394,7 @@ void *PreProcessPacket::nextThreadFunction(int next_thread_index_plus) {
 			next_thread_data->processing = 0;
 			__SYNC_DEC(this->active_threads_for_batch);
 			if(opt_preprocess_packets_next_thread_sem_sync == 2 && next_thread->sem_done_inited &&
-			   next_thread_data->signal_done) {
+			   do_signal_done) {
 				sem_post(&next_thread->sem_done);
 			}
 			usleepCounter = 0;
@@ -11615,6 +11617,12 @@ void *PreProcessPacket::outThreadFunction() {
 									vm_sem_wait(&this->sem_items_ready);
 								}
 							}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
+							}
+							while(sem_trywait(&this->sem_items_ready) == 0);
 						} else {
 							unsigned int wait_counter = 0;
 							while(this->active_threads_for_batch > 0) {
@@ -11647,12 +11655,10 @@ void *PreProcessPacket::outThreadFunction() {
 								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
-							for(int i = 0; i < _next_threads_count; i++) {
-								unsigned int wait_counter = 0;
-								while(this->next_threads[i].next_data.processing) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
 							}
 						}
 					}
@@ -11745,6 +11751,12 @@ void *PreProcessPacket::outThreadFunction() {
 									vm_sem_wait(&this->sem_items_ready);
 								}
 							}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
+							}
+							while(sem_trywait(&this->sem_items_ready) == 0);
 						} else {
 							unsigned int wait_counter = 0;
 							while(this->active_threads_for_batch > 0) {
@@ -11783,12 +11795,10 @@ void *PreProcessPacket::outThreadFunction() {
 								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
-							for(int i = 0; i < _next_threads_count; i++) {
-								unsigned int wait_counter = 0;
-								while(this->next_threads[i].next_data.processing) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
 							}
 						}
 					}
@@ -11981,6 +11991,12 @@ void *PreProcessPacket::outThreadFunction() {
 								vm_sem_wait(&this->sem_items_ready);
 							}
 						}
+						unsigned int wait_counter = 0;
+						while(this->active_threads_for_batch > 0) {
+							extern unsigned int opt_sip_batch_sync_usleep;
+							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
+						}
+						while(sem_trywait(&this->sem_items_ready) == 0);
 					} else {
 						unsigned int wait_counter = 0;
 						while(this->active_threads_for_batch > 0) {
@@ -12019,12 +12035,10 @@ void *PreProcessPacket::outThreadFunction() {
 								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
-							for(int i = 0; i < _next_threads_count; i++) {
-								unsigned int wait_counter = 0;
-								while(this->next_threads[i].next_data.processing) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
 							}
 						}
 					}
@@ -12130,7 +12144,7 @@ void *PreProcessPacket::outThreadFunction() {
 						if(_process_only_in_next_threads) {
 							if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
 								if(_lock_calls_listMAP) {
-									for(int i = 0; i < _next_threads_count; i++) {
+									while(this->next_threads_completed < _next_threads_count) {
 										vm_sem_wait(&this->sem_items_ready);
 									}
 									calltable->unlock_calls_listMAP();
@@ -12144,6 +12158,12 @@ void *PreProcessPacket::outThreadFunction() {
 										vm_sem_wait(&this->sem_items_ready);
 									}
 								}
+								unsigned int wait_counter = 0;
+								while(this->active_threads_for_batch > 0) {
+									extern unsigned int opt_sip_batch_sync_usleep;
+									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
+								}
+								while(sem_trywait(&this->sem_items_ready) == 0);
 							} else {
 								unsigned int wait_counter = 0;
 								while(this->active_threads_for_batch > 0) {
@@ -12192,12 +12212,10 @@ void *PreProcessPacket::outThreadFunction() {
 									vm_sem_wait(&this->next_threads[i].sem_done);
 								}
 							} else {
-								for(int i = 0; i < _next_threads_count; i++) {
-									unsigned int wait_counter = 0;
-									while(this->next_threads[i].next_data.processing) {
-										extern unsigned int opt_sip_batch_sync_usleep;
-										BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-									}
+								unsigned int wait_counter = 0;
+								while(this->active_threads_for_batch > 0) {
+									extern unsigned int opt_sip_batch_sync_usleep;
+									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
 								}
 							}
 						}
@@ -12259,6 +12277,12 @@ void *PreProcessPacket::outThreadFunction() {
 										vm_sem_wait(&this->sem_items_ready);
 									}
 								}
+								unsigned int wait_counter = 0;
+								while(this->active_threads_for_batch > 0) {
+									extern unsigned int opt_sip_batch_sync_usleep;
+									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
+								}
+								while(sem_trywait(&this->sem_items_ready) == 0);
 							} else {
 								unsigned int wait_counter = 0;
 								while(this->active_threads_for_batch > 0) {
@@ -12291,12 +12315,10 @@ void *PreProcessPacket::outThreadFunction() {
 									vm_sem_wait(&this->next_threads[i].sem_done);
 								}
 							} else {
-								for(int i = 0; i < _next_threads_count; i++) {
-									unsigned int wait_counter = 0;
-									while(this->next_threads[i].next_data.processing) {
-										extern unsigned int opt_sip_batch_sync_usleep;
-										BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-									}
+								unsigned int wait_counter = 0;
+								while(this->active_threads_for_batch > 0) {
+									extern unsigned int opt_sip_batch_sync_usleep;
+									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
 								}
 							}
 						}
@@ -12404,6 +12426,12 @@ void *PreProcessPacket::outThreadFunction() {
 									vm_sem_wait(&this->sem_items_ready);
 								}
 							}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
+							}
+							while(sem_trywait(&this->sem_items_ready) == 0);
 						} else {
 							unsigned int wait_counter = 0;
 							while(this->active_threads_for_batch > 0) {
@@ -12445,12 +12473,10 @@ void *PreProcessPacket::outThreadFunction() {
 								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
-							for(int i = 0; i < _next_threads_count; i++) {
-								unsigned int wait_counter = 0;
-								while(this->next_threads[i].next_data.processing) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
 							}
 						}
 					}
@@ -12540,6 +12566,12 @@ void *PreProcessPacket::outThreadFunction() {
 									vm_sem_wait(&this->sem_items_ready);
 								}
 							}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
+							}
+							while(sem_trywait(&this->sem_items_ready) == 0);
 						} else {
 							unsigned int wait_counter = 0;
 							while(this->active_threads_for_batch > 0) {
@@ -12572,12 +12604,10 @@ void *PreProcessPacket::outThreadFunction() {
 								vm_sem_wait(&this->next_threads[i].sem_done);
 							}
 						} else {
-							for(int i = 0; i < _next_threads_count; i++) {
-								unsigned int wait_counter = 0;
-								while(this->next_threads[i].next_data.processing) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
+							unsigned int wait_counter = 0;
+							while(this->active_threads_for_batch > 0) {
+								extern unsigned int opt_sip_batch_sync_usleep;
+								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
 							}
 						}
 					}
@@ -13002,18 +13032,6 @@ void PreProcessPacket::terminate() {
 	if(opt_preprocess_packets_qring_sem_sync) {
 		sem_post(&this->sem_qring_filled_count);
 		sem_post(&this->sem_qring_free_count);
-	}
-	if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-		if(opt_use_sem_items_ready) {
-			for(unsigned int i = 0; i < this->qring_batch_item_length; i++) {
-				sem_post(&this->sem_items_ready);
-			}
-		}
-		for(int i = 0; i < this->next_threads_count; i++) {
-			if(this->next_threads[i].sem_done_inited) {
-				sem_post(&this->next_threads[i].sem_done);
-			}
-		}
 	}
 	unsigned int usleepCounter = 0;
 	while(this->outThreadState) {
@@ -14565,7 +14583,7 @@ bool ProcessRtpPacket::_push_packet__new_batch(u_int64_t time_us, packet_s_proce
 			__ASM_PAUSE;
 		}
 		while(ATOMIC_LOAD(slot->used) != 0) {
-			if(is_terminating()) {
+			if(is_terminating() || this->term_processRtp) {
 				PACKET_S_PROCESS_DESTROY(packetS_ref);
 				return(false);
 			}
@@ -14573,7 +14591,7 @@ bool ProcessRtpPacket::_push_packet__new_batch(u_int64_t time_us, packet_s_proce
 				g_sip_rtp_sync.wake.notify_all();
 			}
 			uint32_t wake_tok = this->wake_free.prepare_sleep();
-			if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+			if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !this->term_processRtp) {
 				u_int64_t us_start = cThreadMonitor::sThread::buffer_push_account_sem_full_begin(thread_data);
 				this->wake_free.sleep_if_marked(wake_tok, 1000);
 				cThreadMonitor::sThread::buffer_push_account_sem_full_end(thread_data, us_start);
@@ -15421,7 +15439,8 @@ void *ProcessRtpPacket::nextThreadFunction(int next_thread_index_plus) {
 			unsigned batch_index_skip = hash_thread_data->skip;
 			bool ENABLE_DTLS_QUEUE_WITH_LOCK_ = ENABLE_DTLS_QUEUE_WITH_LOCK;
 			bool ENABLE_DTLS_QUEUE_LOCKLESS_ = ENABLE_DTLS_QUEUE_LOCKLESS;
-			bool sem_consume_mode = opt_process_rtp_packets_hash_next_thread_sem_sync == 2 && batch_index_skip > 1 && opt_use_sem_items_ready;
+			bool do_signal_done = hash_thread_data->signal_done;
+			bool sem_consume_mode = opt_process_rtp_packets_hash_next_thread_sem_sync == 2 && batch_index_skip > 1 && opt_use_sem_items_ready && !do_signal_done;
 			sBatchBlockUnlock batch_unlock;
 			const int rw_slot = next_thread_index_plus;
 			packet_s_process_0 **batch_packets = hash_thread_data->batch->batch;
@@ -15452,7 +15471,7 @@ void *ProcessRtpPacket::nextThreadFunction(int next_thread_index_plus) {
 			hash_thread_data->processing = 0;
 			__SYNC_DEC(this->active_threads_for_batch);
 			if(opt_process_rtp_packets_hash_next_thread_sem_sync == 2 && hash_thread->sem_done_inited &&
-			   hash_thread_data->signal_done) {
+			   do_signal_done) {
 				sem_post(&hash_thread->sem_done);
 			}
 			usleepCounter = 0;
@@ -15536,6 +15555,12 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 							vm_sem_wait(&this->sem_items_ready);
 						}
 					}
+					unsigned int wait_counter = 0;
+					while(this->active_threads_for_batch > 0) {
+						extern unsigned int opt_rtp_batch_usleep;
+						BATCH_SYNC_WAIT(opt_rtp_batch_usleep, &wait_counter);
+					}
+					while(sem_trywait(&this->sem_items_ready) == 0);
 				} else {
 					unsigned int wait_counter = 0;
 					while(this->active_threads_for_batch > 0) {
@@ -15582,12 +15607,10 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 						vm_sem_wait(&this->hash_next_threads[i].sem_done);
 					}
 				} else {
-					for(int i = 0; i < _process_rtp_packets_hash_next_threads; i++) {
-						unsigned int wait_counter = 0;
-						while(this->hash_next_threads[i].hash_data.processing) {
-							extern unsigned int opt_rtp_batch_usleep;
-							BATCH_SYNC_WAIT(opt_rtp_batch_usleep, &wait_counter);
-						}
+					unsigned int wait_counter = 0;
+					while(this->active_threads_for_batch > 0) {
+						extern unsigned int opt_rtp_batch_usleep;
+						BATCH_SYNC_WAIT(opt_rtp_batch_usleep, &wait_counter);
 					}
 				}
 				counter_rtp_packets[0] += rtp_counters[0];
@@ -15992,9 +16015,9 @@ void rtp_read_thread::flush_thread_buffer_locked(batch_packet_rtp_thread_buffer 
 		for(int sp = 0; sp < 16 && ATOMIC_LOAD(current_batch->used) != 0; sp++) {
 			__ASM_PAUSE;
 		}
-		while(ATOMIC_LOAD(current_batch->used) != 0 && !is_terminating()) {
+		while(ATOMIC_LOAD(current_batch->used) != 0 && !is_terminating() && !is_readend()) {
 			uint32_t wake_tok = this->wake_free.prepare_sleep();
-			if(ATOMIC_LOAD(current_batch->used) != 0 && !is_terminating()) {
+			if(ATOMIC_LOAD(current_batch->used) != 0 && !is_terminating() && !is_readend()) {
 				this->wake_free.sleep_if_marked(wake_tok, 1000);
 			} else {
 				this->wake_free.cancel_sleep();
@@ -16035,9 +16058,9 @@ bool rtp_read_thread::acquire_qring_slot_slow() {
 		for(int sp = 0; sp < 16 && ATOMIC_LOAD(slot->used) != 0; sp++) {
 			__ASM_PAUSE;
 		}
-		while(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+		while(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !is_readend()) {
 			uint32_t wake_tok = this->wake_free.prepare_sleep();
-			if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+			if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !is_readend()) {
 				this->wake_free.sleep_if_marked(wake_tok, 1000);
 			} else {
 				this->wake_free.cancel_sleep();

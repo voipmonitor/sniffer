@@ -11,15 +11,12 @@
 #include <malloc.h>
 #endif
 
-#include "heap_chunk.h"
-
 
 extern sVerbose sverb;
 extern int opt_abort_if_alloc_gt_gb;
 
 unsigned int HeapSafeCheck = 0;
 unsigned int MemoryStatQuick = 0;
-unsigned int HeapChunk = 0;
 volatile u_int64_t *memoryStat;
 volatile u_int64_t *memoryStatOther;
 u_int32_t memoryStatLength = 0;
@@ -37,16 +34,6 @@ bool notEnoughFreeMemory = false;
 sFileLine AllocFileLines[] = {
 #include "alloc_file_lines"
 };
-
-
-#if SEPARATE_HEAP_FOR_HUGETABLE
-extern cHeap *heap_vm_hp;
-extern bool heap_vm_hp_active;
-extern size_t heap_vm_hp_size_call;
-extern size_t heap_vm_hp_size_packetbuffer;
-
-static unsigned heap_vm_shift = 4;
-#endif //SEPARATE_HEAP_FOR_HUGETABLE
 
 
 static u_int16_t _get_unix_tid() {
@@ -75,17 +62,6 @@ inline size_t heapsafe_align_for_size(size_t sizeOfObject) {
 }
 
 inline void *_heapsafe_alloc_align(size_t align, size_t sizeOfObject) {
-	#if SEPARATE_HEAP_FOR_HUGETABLE
-	if(heap_vm_hp_active &&
-	   (sizeOfObject == heap_vm_hp_size_call || sizeOfObject == heap_vm_hp_size_packetbuffer)) {
-		u_int16_t heapItemIndex;
-		void *ptr = heap_vm_hp->MAlloc(sizeOfObject + heap_vm_shift, &heapItemIndex);
-		if(ptr) {
-			*(u_int16_t*)ptr = heapItemIndex;
-			return((char*)ptr + heap_vm_shift);
-		}
-	}
-	#endif //SEPARATE_HEAP_FOR_HUGETABLE
 	if(align > 16) {
 		void *ptr = NULL;
 		if(posix_memalign(&ptr, align, sizeOfObject) == 0) {
@@ -101,24 +77,10 @@ inline void *_heapsafe_alloc(size_t sizeOfObject) {
 }
  
 inline void _heapsafe_free(void *pointerToObject) {
-	#if SEPARATE_HEAP_FOR_HUGETABLE
-	if(heap_vm_hp_active && (char*)pointerToObject > heap_vm_hp->getMinPtr()) {
-		char *_pointerToObject = (char*)pointerToObject - heap_vm_shift;
-		if(heap_vm_hp->Free(_pointerToObject, *(u_int16_t*)_pointerToObject)) {
-			return;
-		}
-	}
-	#endif //SEPARATE_HEAP_FOR_HUGETABLE
 	free(pointerToObject);
 }
 
 inline void *_heapsafe_realloc(void *pointerToObject, size_t sizeOfObject) {
-	#if SEPARATE_HEAP_FOR_HUGETABLE
-	if(heap_vm_hp_active && (char*)pointerToObject > heap_vm_hp->getMinPtr()) {
-		_heapsafe_free(pointerToObject);
-		return(_heapsafe_alloc(sizeOfObject));
-	}
-	#endif //SEPARATE_HEAP_FOR_HUGETABLE
 	return(realloc(pointerToObject, sizeOfObject));
 }
 

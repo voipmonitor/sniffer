@@ -2,7 +2,6 @@
 #include "tools_global.h"
 #include "rrd.h"
 #include "tcmalloc_hugetables.h"
-#include "heap_chunk.h"
 #include "ipaccount.h"
 #include "calltable.h"
 #include "server.h"
@@ -108,7 +107,6 @@ static void appendSection(string &out, const string &s) {
 	X(rss_vsz)           \
 	X(hugepages)         \
 	X(tcm_alloc)         \
-	X(heap_hugepage)     \
 	X(heap_hashtable)    \
 	X(load_avg)          \
 	X(tlb)               \
@@ -2702,35 +2700,6 @@ void sPcapStatData::sTcmAlloc::get_values(vector<sValue> &out) const {
 	if(thread_cache > 0) out.push_back(sValue("thread_cache", intToString(thread_cache), "MB"));
 }
 
-void sPcapStatData::sHeapHugepage::load() {
-#if SEPARATE_HEAP_FOR_HUGETABLE
-	extern cHeap *heap_vm_hp;
-	if(heap_vm_hp) {
-		u_int64_t hugepages_vm_heap_size = heap_vm_hp->getSumSize();
-		if(hugepages_vm_heap_size) {
-			mb = (u_int64_t)round((double)hugepages_vm_heap_size/(1024*1024));
-			valid = true;
-		}
-	}
-#endif
-}
-
-string sPcapStatData::sHeapHugepage::render(bool with_title) const {
-	if(!valid) {
-		return("");
-	}
-	string out;
-	if(with_title) out += title() + "[";
-	out += intToString(mb);
-	out += with_title ? "]MB " : "MB";
-	return(out);
-}
-
-void sPcapStatData::sHeapHugepage::get_values(vector<sValue> &out) const {
-	if(!valid) return;
-	out.push_back(sValue("mb", intToString(mb), "MB"));
-}
-
 void sPcapStatData::sHeapHashtable::load() {
 	extern Calltable *calltable;
 	if(calltable) {
@@ -3258,11 +3227,6 @@ void sPcapStatData::sTcmAlloc::get_help(sHelp &out) const {
 	out.add("free", "free in the page heap");
 	out.add("unmapped", "unmapped in the page heap");
 	out.add("cache", "held in the thread caches");
-}
-
-void sPcapStatData::sHeapHugepage::get_help(sHelp &out) const {
-	out.set("separate heap allocated from hugepages - format: [<size>]MB, only in a build with SEPARATE_HEAP_FOR_HUGETABLE");
-	out.add("size", "sum size of that heap");
 }
 
 void sPcapStatData::sHeapHashtable::get_help(sHelp &out) const {

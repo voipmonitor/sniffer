@@ -131,6 +131,9 @@ void dpdk_check_affinity();
 
 void init_dpdk();
 void term_dpdk();
+void dpdk_free_deferred_mempools();
+bool dpdk_is_eal_inited();
+void dpdk_cleanup_vdevs();
 
 
 class cCpuCoreInfo;

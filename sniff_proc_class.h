@@ -889,9 +889,9 @@ public:
 				for(int sp = 0; sp < 16 && ATOMIC_LOAD(slot->used) != 0; sp++) {
 					__ASM_PAUSE;
 				}
-				while(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+				while(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !this->term_preProcess) {
 					uint32_t wake_tok = this->wake_free.prepare_sleep();
-					if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+					if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !this->term_preProcess) {
 						u_int64_t us_start = cThreadMonitor::sThread::buffer_push_account_sem_full_begin(thread_data);
 						this->wake_free.sleep_if_marked(wake_tok, 1000);
 						cThreadMonitor::sThread::buffer_push_account_sem_full_end(thread_data, us_start);
@@ -934,9 +934,9 @@ public:
 				for(int sp = 0; sp < 16 && ATOMIC_LOAD(slot->used) != 0; sp++) {
 					__ASM_PAUSE;
 				}
-				while(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+				while(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !this->term_preProcess) {
 					uint32_t wake_tok = this->wake_free.prepare_sleep();
-					if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+					if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !this->term_preProcess) {
 						u_int64_t us_start = cThreadMonitor::sThread::buffer_push_account_sem_full_begin(thread_data);
 						this->wake_free.sleep_if_marked(wake_tok, 1000);
 						cThreadMonitor::sThread::buffer_push_account_sem_full_end(thread_data, us_start);
@@ -1021,9 +1021,9 @@ public:
 				for(int sp = 0; sp < 16 && ATOMIC_LOAD(slot->used) != 0; sp++) {
 					__ASM_PAUSE;
 				}
-				while(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+				while(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !this->term_preProcess) {
 					uint32_t wake_tok = this->wake_free.prepare_sleep();
-					if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+					if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !this->term_preProcess) {
 						u_int64_t us_start = cThreadMonitor::sThread::buffer_push_account_sem_full_begin(thread_data);
 						this->wake_free.sleep_if_marked(wake_tok, 1000);
 						cThreadMonitor::sThread::buffer_push_account_sem_full_end(thread_data, us_start);
@@ -1066,7 +1066,7 @@ public:
 			push_thread = _tid;
 		}
 		#endif
-		if(is_terminating()) {
+		if(is_terminating() || this->term_preProcess) {
 			this->packetS_destroy(packetS);
 			return(false);
 		}
@@ -1086,7 +1086,7 @@ public:
 						__ASM_PAUSE;
 					}
 					while(ATOMIC_LOAD(slot->used) != 0) {
-						if(is_terminating()) {
+						if(is_terminating() || this->term_preProcess) {
 							this->packetS_destroy(packetS);
 							if(_lock) {
 								unlock_push();
@@ -1094,7 +1094,7 @@ public:
 							return(false);
 						}
 						uint32_t wake_tok = this->wake_free.prepare_sleep();
-						if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating()) {
+						if(ATOMIC_LOAD(slot->used) != 0 && !is_terminating() && !this->term_preProcess) {
 							u_int64_t us_start = cThreadMonitor::sThread::buffer_push_account_sem_full_begin(thread_data);
 							this->wake_free.sleep_if_marked(wake_tok, 1000);
 							cThreadMonitor::sThread::buffer_push_account_sem_full_end(thread_data, us_start);
@@ -1268,6 +1268,9 @@ public:
 	void preparePstatData(int nextThreadId, int pstatDataIndex);
 	double getCpuUsagePerc(int nextThreadId, int pstatDataIndex, bool preparePstatData = true);
 	void terminate();
+	inline bool isTerminating() {
+		return(this->term_preProcess);
+	}
 	inline void wakeAll() {
 		wake_free.notify_all();
 		wake_filled.notify_all();
@@ -2067,7 +2070,7 @@ private:
 	volatile int items_processed;
 	volatile int _sync_push;
 	volatile int _sync_count;
-	bool term_preProcess;
+	volatile bool term_preProcess;
 	cHeapItemsPointerStack *stackSipBasic;
 	cHeapItemsPointerStack *stackRtpBasic;
 	cHeapItemsPointerStack *stackOtherBasic;
@@ -2332,7 +2335,7 @@ public:
 			push_thread = _tid;
 		}
 		#endif
-		if(is_terminating()) {
+		if(is_terminating() || this->term_processRtp) {
 			PACKET_S_PROCESS_DESTROY(&packetS);
 			return;
 		}

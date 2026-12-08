@@ -241,7 +241,7 @@ private:
 	pstat_data threadPstatData[2][2];
 	unsigned save_thread_count;
 	s_save_thread_data *save_thread_data;
-	int terminating_save_threads;
+	volatile int terminating_save_threads;
 friend inline void *_Ipacc_outThreadFunction(void *arg);
 };
 

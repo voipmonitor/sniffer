@@ -10,6 +10,7 @@
 #include <sstream>
 
 #include "sync.h"
+#include "tools_define.h"
 
 #ifdef CLOUD_ROUTER_CLIENT
 #include "common.h"
@@ -213,10 +214,10 @@ public:
 		u_int64_t max_diff_10s = VM_ATOMIC_LOAD_RELAXED(cal.max_diff_10s);
 		VM_ATOMIC_FENCE_ACQUIRE();
 		uint32_t seq2 = VM_ATOMIC_LOAD_RELAXED(cal.seq);
-		if(__builtin_expect(!(seq1 & 1u) && seq1 == seq2 && ms_mul && last_rdtsc, 1)) {
+		if(if_likely(!(seq1 & 1u) && seq1 == seq2 && ms_mul && last_rdtsc)) {
 			u_int64_t act_rdtsc = rdtsc();
 			u_int64_t diff_rdtsc = act_rdtsc - last_rdtsc;
-			if(__builtin_expect(diff_rdtsc < max_diff_10s, 1)) {
+			if(if_likely(diff_rdtsc < max_diff_10s)) {
 				return(last_time + (u_int64_t)(((__uint128_t)diff_rdtsc * ms_mul) >> MS_SHIFT));
 			}
 		}
@@ -246,7 +247,7 @@ public:
 		const sCalibration &cal = calibration();
 		for(unsigned retry = 0; retry < 4; ++retry) {
 			uint32_t seq1 = VM_ATOMIC_LOAD_ACQUIRE(cal.seq);
-			if(__builtin_expect(seq1 & 1u, 0)) {
+			if(if_unlikely(seq1 & 1u)) {
 				#if defined(__x86_64__) || defined(__i386__)
 				__asm__ __volatile__ ("pause" ::: "memory");
 				#endif
@@ -256,8 +257,8 @@ public:
 			u_int64_t us_bits = VM_ATOMIC_LOAD_RELAXED(cal.us_per_tick_bits);
 			VM_ATOMIC_FENCE_ACQUIRE();
 			uint32_t seq2 = VM_ATOMIC_LOAD_RELAXED(cal.seq);
-			if(__builtin_expect(seq1 == seq2, 1)) {
-				if(__builtin_expect(ms_mul != 0, 1)) {
+			if(if_likely(seq1 == seq2)) {
+				if(if_likely(ms_mul != 0)) {
 					double us_per_tick;
 					memcpy(&us_per_tick, &us_bits, sizeof(us_per_tick));
 					return((double)ticks * us_per_tick);

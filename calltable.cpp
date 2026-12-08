@@ -65,7 +65,6 @@
 #include "ssl_dssl.h"
 #include "diameter.h"
 #include "transcribe.h"
-#include "heap_chunk.h"
 #include "audio_convert.h"
 
 #if HAVE_LIBJEMALLOC

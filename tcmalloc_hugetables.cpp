@@ -137,7 +137,9 @@ void* HugetlbSysAllocator::AllocInternal(size_t size, size_t* actual_size,
 
 		ptr += adjust;
 		
+		#ifdef MADV_HUGEPAGE
 		madvise((void*)ptr, size, MADV_HUGEPAGE);
+		#endif
 
 		return reinterpret_cast<void*>(ptr);
 	} else {
@@ -333,96 +335,9 @@ void munmap_hugepage(void *ptr, size_t size) {
 	munmap(ptr, size);
 }
 
-
-static void stat_hp();
-
-
-void alloc_test_1() {
-	stat_hp();
-	unsigned s = 1000000;
-	//char *p = (char*)heap_vm_hp->MAlloc(s);
-	char *p = new char[s];
-	cout << "** alloc " << hex << (long)p << dec << endl;
-	stat_hp();
-	memset(p, 1, s);
-	cout << "** memset" << endl;
-	stat_hp();
-	//heap_vm_hp->Free(p);
-	delete [] p;
-	cout << "** free" << endl;
-	stat_hp();
-}
-
-void *alloc_test_2t(void *arg) {
-	unsigned c = 1000;
-	unsigned s = 1000000;
-	char **p = new char*[c];
-	for(unsigned i = 0; i < c; i++) {
-		//p[i] = (char*)heap_vm_hp->MAlloc(s);
-		p[i] = new char[(s / 2) + (rand() % (s / 2))];
-	}
-	*(int*)arg = 1;
-	sleep(1);
-	for(unsigned i = 0; i < c; i++) {
-		unsigned ii = rand() % c;
-		if(p[ii]) {
-			//heap_vm_hp->Free(p[ii]);
-			delete p[ii];
-			p[ii] = NULL;
-		}
-	}
-	for(unsigned i = 0; i < c; i++) {
-		if(p[i]) {
-			//heap_vm_hp->Free(p[i]);
-			delete p[i];
-		}
-	}
-	delete [] p;
-	*(int*)arg = 2;
-	return(NULL);
-}
-
-void alloc_test_2() {
-	cout << "* before alloc" << endl;
-	stat_hp();
-	int threads = 4;
-	int threads_state[threads];
-	for(int i = 0; i < threads; i++) {
-		threads_state[i] = 0;
-		pthread_t thread;
-		pthread_create(&thread, NULL, alloc_test_2t, &threads_state[i]);
-	}
-	while(true) {
-		usleep(100000);
-		int i;
-		for(i = 0; i < threads && threads_state[i] == 1; i++);
-		if(i == threads) {
-			break;
-		}
-	}
-	cout << "* after alloc" << endl;
-	stat_hp();
-	while(true) {
-		usleep(100000);
-		int i;
-		for(i = 0; i < threads && threads_state[i] == 2; i++);
-		if(i == threads) {
-			break;
-		}
-	}
-	cout << "* after free" << endl;
-	stat_hp();
-	cout << "-----------------" << endl;
-}
-
-
-void stat_hp() {
-	system("cat /proc/meminfo | grep -i huge");
-}
-
 #else
 
-bool init_hugepages(int *fd, int64_t *page_size) {
+bool init_hugepages(int *fd, u_int64_t *page_size) {
 	return(false);
 }
 

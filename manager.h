@@ -11,6 +11,7 @@
 
 void *manager_client(void *dummy);
 void *manager_server(void *arg);
+int manager_socket_shutdown(int *manager_socket);
 void *manager_ssh(void *dummy);
 int Handle_pause_call(long long callref, int val);
 

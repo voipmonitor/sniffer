@@ -2893,7 +2893,7 @@ public:
 		__builtin_prefetch(&this->srtp, 0, 3);
 		__builtin_prefetch(&this->rtp, 0, 3);
 		__builtin_prefetch(&this->rtp.fix[0], 0, 3);
-		if(__builtin_expect(save_packet, 0)) {
+		if(if_unlikely(save_packet)) {
 			__builtin_prefetch(&this->media, 0, 3);
 			__builtin_prefetch(pcap_split ? (const void*)&this->pcap_dump.rtp : (const void*)&this->pcap_dump.all, 1, 3);
 		}
@@ -3131,7 +3131,7 @@ public:
 	*/
 	void setFlagForRemoveRTP(CallBranch *c_branch = NULL);
 	inline bool removeRTP_ifSetFlag() {
-		if(__builtin_expect(rtp.remove_flag, 0)) {
+		if(if_unlikely(rtp.remove_flag)) {
 			_removeRTP_branch();
 			return(true);
 		}

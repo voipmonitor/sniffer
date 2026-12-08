@@ -881,7 +881,7 @@ u_char *sgCalls::acquire_tx_frame(unsigned max_len) {
 	}
 	struct tpacket2_hdr *hdr = (struct tpacket2_hdr*)(tx_ring + (size_t)tx_ring_idx * TX_RING_FRAME_SIZE);
 	u_int32_t st = VM_ATOMIC_LOAD_ACQUIRE(hdr->tp_status);
-	if(__builtin_expect(st != TP_STATUS_AVAILABLE, 0)) {
+	if(if_unlikely(st != TP_STATUS_AVAILABLE)) {
 		if(st == TP_STATUS_WRONG_FORMAT) {
 			VM_ATOMIC_STORE_RELEASE(hdr->tp_status, TP_STATUS_AVAILABLE);
 			++tx_drops;
@@ -1706,7 +1706,7 @@ void sgCall::set_next_state() {
 		break;
 	case state_streams: {
 		u_int64_t next_rtp = (next_state_at ? next_state_at : last_state_at) + TIME_MS_TO_US(20);
-		if(__builtin_expect(last_state_at > next_rtp + 200000ULL, 0)) {
+		if(if_unlikely(last_state_at > next_rtp + 200000ULL)) {
 			next_rtp = last_state_at + TIME_MS_TO_US(20);
 		}
 		if(next_rtp >= begin_streams_at + streams_duration) {
@@ -2171,7 +2171,7 @@ void sgStream::init_ipv4_template() {
 }
 
 void sgStream::create_rtp_packet(u_int64_t time) {
-	if(__builtin_expect(is_ipv4, 1)) {
+	if(if_likely(is_ipv4)) {
 		call->calls->sendPrebuiltRtp(this, time);
 		return;
 	}

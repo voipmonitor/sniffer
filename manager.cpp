@@ -1757,38 +1757,65 @@ bool cManagerCommandConcurrencyLimit::getLimit(string command, sLimit *limit) {
 }
 
 
+static volatile int manager_socket_sync = 0;
+
+static void manager_socket_close(int *manager_socket, const string *file_socket = NULL) {
+	__SYNC_LOCK(manager_socket_sync);
+	int sock = *manager_socket;
+	*manager_socket = -1;
+	if(sock >= 0) {
+		close(sock);
+	}
+	__SYNC_UNLOCK(manager_socket_sync);
+	if(file_socket && !file_socket->empty()) {
+		unlink(file_socket->c_str());
+	}
+}
+
+int manager_socket_shutdown(int *manager_socket) {
+	__SYNC_LOCK(manager_socket_sync);
+	int sock = *manager_socket;
+	int res = sock >= 0 ? shutdown(sock, SHUT_RDWR) : -1;
+	__SYNC_UNLOCK(manager_socket_sync);
+	return(res);
+}
+
 void *manager_server(void *arg) {
  	sManagerServerArgs managerServerArgs;
 	if(arg) {
 		managerServerArgs = *(sManagerServerArgs*)arg;
 		delete (sManagerServerArgs*)arg;
 	}
-	if(!managerServerArgs.file_socket.empty()) {
-		manager_file_terminating = false;
-	}
 	int *manager_socket = managerServerArgs.file_socket.empty() ? &manager_socket_server : &manager_socket_file_server;
-	if((*manager_socket = (managerServerArgs.file_socket.empty() ?
-				socket_create(str_2_vmIP(opt_manager_ip), SOCK_STREAM, IPPROTO_TCP) :
-				socket(AF_UNIX, SOCK_STREAM, 0))) == -1) {
+	int sock_fd = managerServerArgs.file_socket.empty() ?
+		      socket_create(str_2_vmIP(opt_manager_ip), SOCK_STREAM, IPPROTO_TCP) :
+		      socket(AF_UNIX, SOCK_STREAM, 0);
+	if(sock_fd == -1) {
 		syslog(LOG_ERR, "Cannot create manager %s socket", managerServerArgs.file_socket.empty() ? "tcp": "file");
 		return 0;
 	}
 	int on = 1;
-	setsockopt(*manager_socket, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+	setsockopt(sock_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
 	if(opt_manager_nonblock_mode || managerServerArgs.non_block) {
-		int flags = fcntl(*manager_socket, F_GETFL, 0);
+		int flags = fcntl(sock_fd, F_GETFL, 0);
 		if(flags >= 0) {
-			fcntl(*manager_socket, F_SETFL, flags | O_NONBLOCK);
+			fcntl(sock_fd, F_SETFL, flags | O_NONBLOCK);
 		}
 	}
+	__SYNC_LOCK(manager_socket_sync);
+	*manager_socket = sock_fd;
+	__SYNC_UNLOCK(manager_socket_sync);
 	bool bindOk = false;
-	while(!bindOk) {
+	while(!bindOk && !is_terminating_without_error() &&
+	      (managerServerArgs.file_socket.empty() ? true : !manager_file_terminating)) {
 		if(managerServerArgs.file_socket.empty()) {
 			if(socket_bind(*manager_socket, str_2_vmIP(opt_manager_ip), opt_manager_port) != -1) {
 				bindOk = true;
 			} else {
 				syslog(LOG_ERR, "Cannot bind to port [%d]; trying again after 5 seconds intervals", opt_manager_port);
-				sleep(5);
+				for(int i = 0; i < 50 && !is_terminating_without_error(); i++) {
+					USLEEP(100000);
+				}
 			}
 		} else {
 			sockaddr_un file_socket_addr;
@@ -1802,22 +1829,31 @@ void *manager_server(void *arg) {
 				if(opt_fork) {
 					if(chown(file_socket_addr.sun_path, 0, 0) == -1) {
 						syslog(LOG_ERR, "Cannot chown root [%s]", file_socket_addr.sun_path);
+						manager_socket_close(manager_socket, &managerServerArgs.file_socket);
 						return 0;
 					}
 				}
 				if(chmod(file_socket_addr.sun_path, S_IRUSR | S_IWUSR) == -1) {
 					syslog(LOG_ERR, "Cannot chmod S_IRUSR | S_IWUSR [%s]", file_socket_addr.sun_path);
+					manager_socket_close(manager_socket, &managerServerArgs.file_socket);
 					return 0;
 				}
 				bindOk = true;
 			} else {
 				syslog(LOG_ERR, "Cannot bind to [%s]; trying again after 5 seconds intervals", file_socket_addr.sun_path);
-				sleep(5);
+				for(int i = 0; i < 50 && !is_terminating_without_error() && !manager_file_terminating; i++) {
+					USLEEP(100000);
+				}
 			}
 		}
 	}
+	if(!bindOk) {
+		manager_socket_close(manager_socket);
+		return 0;
+	}
 	if(listen(*manager_socket, 512) == -1) {
 		syslog(LOG_ERR, "Cannot create manager queue");
+		manager_socket_close(manager_socket, &managerServerArgs.file_socket);
 		return 0;
 	}
 	pthread_t threads;
@@ -1855,14 +1891,15 @@ void *manager_server(void *arg) {
 			if(sverb.manager) {
 				syslog(LOG_NOTICE, "manager connect from: %s %u", clientIP.getString().c_str(), clientPort.getPort());
 			}
-			if(is_terminating_without_error()) {
-				close(clientHandler);
-				close(*manager_socket);
-				return 0;
+			if(is_terminating_without_error() ||
+			   (!managerServerArgs.file_socket.empty() && manager_file_terminating)) {
+				if(clientHandler >= 0) {
+					close(clientHandler);
+				}
+				break;
 			}
 			if(clientHandler == -1) {
 				//cerr << "Problem with accept client" <<endl;
-				close(clientHandler);
 				continue;
 			}
 			sManagerClientInfo *clientInfo = new FILE_LINE(0) sManagerClientInfo(clientHandler, clientIP);
@@ -1874,20 +1911,18 @@ void *manager_server(void *arg) {
 			}
 		}
 	}
-	close(*manager_socket);
-	if(!managerServerArgs.file_socket.empty()) {
-		unlink(managerServerArgs.file_socket.c_str());
-	}
+	manager_socket_close(manager_socket, &managerServerArgs.file_socket);
 	return 0;
 }
 
 bool manager_file_server_start(string *file, string *error) {
-	if(manager_file_thread > 0) {
+	if(manager_file_thread) {
 		*error = string("running (") + (!opt_manager_socket.empty() ? opt_manager_socket : opt_manager_socket_run_via_manager) + ")";
 		return(false);
 	}
 	init_management_functions();
 	string managersocket = file->empty() ? tmpnam() : *file;
+	manager_file_terminating = false;
 	sManagerServerArgs *managerServerArgs = new FILE_LINE(0) sManagerServerArgs;
 	managerServerArgs->file_socket = managersocket;
 	managerServerArgs->non_block = true;
@@ -1899,7 +1934,7 @@ bool manager_file_server_start(string *file, string *error) {
 }
 
 bool manager_file_server_stop(string *error) {
-	if(manager_file_thread == 0) {
+	if(!manager_file_thread) {
 		*error = "not running";
 		return(false);
 	} else if(!opt_manager_socket.empty()) {
@@ -1907,6 +1942,7 @@ bool manager_file_server_stop(string *error) {
 		return(false);
 	}
 	manager_file_terminating = true;
+	manager_socket_shutdown(&manager_socket_file_server);
 	pthread_join(manager_file_thread, NULL);
 	manager_file_thread = 0;
 	return(true);
