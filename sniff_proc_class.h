@@ -89,8 +89,15 @@ public:
 	void processPacket(packet_s_process **packetS_ref, bool isSip, class PreProcessPacket *processPacket);
 	void clean(time_t ts = 0);
 private:
+	void _clean(time_t ts = 0);
 	bool addPacket(tcp_stream *stream, packet_s_process **packetS_ref, PreProcessPacket *processPacket);
-	void complete(tcp_stream *stream, tcp_stream_id id, PreProcessPacket *processPacket);
+	void complete(tcp_stream *stream, tcp_stream_id id, PreProcessPacket *processPacket, packet_s_process *packetS_orig = NULL);
+	void lock() {
+		__SYNC_LOCK_USLEEP(_sync, 10);
+	}
+	void unlock() {
+		__SYNC_UNLOCK(_sync);
+	}
 	tcp_stream_packet *getLastStreamPacket(tcp_stream *stream) {
 		if(!stream->packets) {
 			return(NULL);
@@ -210,7 +217,7 @@ public:
 		}
 		return(data_len >= MAX_SIP_HDR_LEN ? -1 : 0);
 	}
-	static int checkSip(u_char *data, int data_len, int8_t strict_mode, list<d_u_int32_t> *offsets = NULL, int *data_len_used = NULL) {
+	static int checkSip(u_char *data, int data_len, int8_t strict_mode, list<d_u_int32_t> *offsets = NULL, int *data_len_used = NULL, unsigned ws_depth = 0) {
 		if(data_len_used) {
 			*data_len_used = 0;
 		}
@@ -218,11 +225,14 @@ public:
 			return(false);
 		}
 		if(check_websocket(data, data_len)) {
+			if(ws_depth >= 4) {
+				return(false);
+			}
 			cWebSocketHeader ws(data, data_len);
 			bool allocData;
 			u_char *ws_data = ws.decodeData(&allocData);
 			if(ws_data) {
-				int rslt = checkSip(ws_data, (int)ws.getDataLength(), strict_mode, offsets);
+				int rslt = checkSip(ws_data, (int)ws.getDataLength(), strict_mode, offsets, NULL, ws_depth + 1);
 				if(rslt && offsets && offsets->size()) {
 					unsigned count = 0;
 					unsigned wsHdrLen = ws.getHeaderLength();
@@ -369,6 +379,7 @@ public:
 private:
 	map<tcp_stream_id, tcp_stream> tcp_streams;
 	time_t last_cleanup;
+	volatile int _sync;
 };
 
 
@@ -535,6 +546,22 @@ public:
 		}
 		~batch_packet_s() {
 			for(unsigned i = 0; i < max_count; i++) {
+				if(i < count && !batch[i]->skip) {
+					batch[i]->blockstore_unlock();
+					batch[i]->packetdelete();
+					batch[i]->term();
+					if(batch[i]->p_pointer[0]) {
+						packet_s *p = (packet_s*)batch[i]->p_pointer[0];
+						if(p->__type == _t_packet_s_process) {
+							delete (packet_s_process*)p;
+						} else if(p->__type == _t_packet_s_process_0) {
+							packet_s_process_0::free((packet_s_process_0*)p);
+						} else if(p->__type == _t_packet_s_stack) {
+							delete (packet_s_stack*)p;
+						}
+						batch[i]->p_pointer[0] = NULL;
+					}
+				}
 				delete batch[i];
 			}
 			delete [] batch;
@@ -564,11 +591,10 @@ public:
 			this->max_count = max_count;
 		}
 		~batch_packet_s_process() {
-			for(int i = 0; i < used; i++) {
+			for(unsigned i = 0; i < count; i++) {
 				if(batch[i]) {
-					batch[i]->blockstore_clear();
-					batch[i]->packetdelete();
-					delete batch[i];
+					PreProcessPacket::destroy_packet(batch[i]);
+					batch[i] = NULL;
 				}
 			}
 			delete [] batch;
@@ -594,9 +620,10 @@ public:
 		}
 		inline ~batch_packet_s_time() {
 			for(unsigned i = count_processed; i < count; i++) {
-				batch[i]->blockstore_clear();
-				batch[i]->packetdelete();
-				delete batch[i];
+				if(batch[i]) {
+					PreProcessPacket::destroy_packet(batch[i]);
+					batch[i] = NULL;
+				}
 			}
 			delete [] batch;
 		}
@@ -707,6 +734,7 @@ public:
 			if(_lock) {
 				this->unlock_push();
 			}
+			hp->destroy_or_unlock_blockstore();
 			return;
 		}
 		packet_data->header_ip_offset = header_ip_offset;
@@ -776,6 +804,11 @@ public:
 			       datalen > 2 ||
 			       blockstore_lock != 1;
 		if(!ok_push) {
+			#if not EXPERIMENTAL_SUPPRESS_AUDIOCODES
+			if(audiocodes) {
+				delete audiocodes;
+			}
+			#endif
 			if(packet_alloc_type > _t_packet_alloc_na) {
 				if(packet_alloc_type &_t_packet_alloc_header_plus) {
 					delete (pcap_pkthdr_plus*)header;
@@ -997,20 +1030,31 @@ public:
 		}
 	}
 	inline void push_packet_detach(packet_s *packetS) {
-		if(this->outThreadState == 2) {
-			packet_s *packetS_pointer = push_packet_detach__get_pointer();
-			if(if_unlikely(!packetS_pointer)) {
-				packetS->term();
+		while(true) {
+			if(ATOMIC_LOAD(this->outThreadState) == 2) {
+				packet_s *packetS_pointer = push_packet_detach__get_pointer();
+				if(if_unlikely(!packetS_pointer)) {
+					packetS->term();
+					return;
+				}
+				*packetS_pointer = *packetS;
+				push_packet_detach__finish(packetS_pointer);
+				return;
+			} else {
+				this->lock_nothread();
+				if(ATOMIC_LOAD(this->outThreadState) == 2) {
+					this->unlock_nothread();
+					continue;
+				}
+				unsigned int usleepCounter = 0;
+				while(ATOMIC_LOAD(this->outThreadState)) {
+					USLEEP_C(10, usleepCounter++);
+				}
+				this->drain_pending_qring_nothread();
+				this->process_DETACH(packetS);
+				this->unlock_nothread();
 				return;
 			}
-			*packetS_pointer = *packetS;
-			push_packet_detach__finish(packetS_pointer);
-		} else {
-			unsigned int usleepCounter = 0;
-			while(this->outThreadState) {
-				USLEEP_C(10, usleepCounter++);
-			}
-			this->process_DETACH(packetS);
 		}
 	}
 	inline bool push_packet_detach__active__prepare() {
@@ -1077,7 +1121,8 @@ public:
 			lock_push();
 			_lock = true;
 		}
-		if(this->outThreadState == 2) {
+		while(true) {
+		if(ATOMIC_LOAD(this->outThreadState) == 2) {
 			cThreadMonitor::sThread::buffer_push_account_all(thread_data);
 			if(!qring_push_index) {
 				batch_packet_s_process *slot = this->qring[this->writeit];
@@ -1120,57 +1165,22 @@ public:
 				qring_push_index = 0;
 				qring_push_index_count = 0;
 			}
+			break;
 		} else {
+			this->lock_nothread();
+			if(ATOMIC_LOAD(this->outThreadState) == 2) {
+				this->unlock_nothread();
+				continue;
+			}
 			extern ParsePacket _parse_packet_global_process_packet;
 			extern int opt_enable_ss7;
 			extern PreProcessPacket *preProcessPacket[PreProcessPacket::ppt_end_base];
 			extern void _process_packet__cleanup_ss7(packet_s *packetS);
 			unsigned int usleepCounter = 0;
-			while(this->outThreadState) {
+			while(ATOMIC_LOAD(this->outThreadState)) {
 				USLEEP_C(10, usleepCounter++);
 			}
-			if(qring_push_index && qring_push_index_count) {
-				for(unsigned int i = 0; i < qring_push_index_count; i++) {
-					packet_s_process *_packetS = qring[qring_push_index - 1]->batch[i];
-					switch(this->typePreProcessThread) {
-					case ppt_detach_x:
-						break;
-					case ppt_detach:
-						break;
-					case ppt_sip:
-						this->process_SIP(_packetS);
-						break;
-					case ppt_extend:
-						this->process_SIP_EXTEND(_packetS);
-						break;
-					case ppt_pp_find_call:
-						this->process_FIND_CALL(_packetS);
-						break;
-					case ppt_pp_process_call:
-						this->process_PROCESS_CALL(_packetS);
-						break;
-					case ppt_pp_register:
-						this->process_REGISTER(_packetS);
-						break;
-					case ppt_pp_sip_other:
-						this->process_SIP_OTHER(_packetS);
-						break;
-					case ppt_pp_diameter:
-						this->process_DIAMETER(_packetS);
-						break;
-					case ppt_pp_rtp:
-						this->process_RTP(_packetS, i == 0);
-						break;
-					case ppt_pp_other:
-						this->process_OTHER(_packetS);
-						break;
-					case ppt_end_base:
-						break;
-					}
-				}
-				qring_push_index = 0;
-				qring_push_index_count = 0;
-			}
+			this->drain_pending_qring_nothread();
 			switch(this->typePreProcessThread) {
 			case ppt_detach_x:
 				break;
@@ -1210,6 +1220,9 @@ public:
 			case ppt_end_base:
 				break;
 			}
+			this->unlock_nothread();
+			break;
+		}
 		}
 		if(_lock) {
 			unlock_push();
@@ -1236,7 +1249,8 @@ public:
 			this->lock_push();
 			_lock = true;
 		}
-		if(this->outThreadState == 2) {
+		while(true) {
+		if(ATOMIC_LOAD(this->outThreadState) == 2) {
 			if(qring_push_index && qring_push_index_count) {
 				if(typePreProcessThread == ppt_detach_x) {
 					qring_detach_x_active_push_item->count = qring_push_index_count;
@@ -1253,15 +1267,107 @@ public:
 				qring_push_index = 0;
 				qring_push_index_count = 0;
 			}
+			break;
 		} else {
+			this->lock_nothread();
+			if(ATOMIC_LOAD(this->outThreadState) == 2) {
+				this->unlock_nothread();
+				continue;
+			}
 			unsigned int usleepCounter = 0;
-			while(this->outThreadState) {
+			while(ATOMIC_LOAD(this->outThreadState)) {
 				USLEEP_C(10, usleepCounter++);
 			}
+			this->drain_pending_qring_nothread();
 			push_batch_nothread();
+			this->unlock_nothread();
+			break;
+		}
 		}
 		if(_lock) {
 			this->unlock_push();
+		}
+	}
+	inline void drain_pending_qring_nothread() {
+		if(this->typePreProcessThread == ppt_detach) {
+			if(this->qring_detach) {
+				while(ATOMIC_LOAD(this->qring_detach[this->readit]->used) == 1) {
+					batch_packet_s *batch = this->qring_detach[this->readit];
+					unsigned count = batch->count;
+					for(unsigned int i = 0; i < count; i++) {
+						this->process_DETACH_plus(batch->batch[i]);
+						batch->batch[i]->_packet_alloc_type = _t_packet_alloc_na;
+					}
+					batch->count = 0;
+					__SYNC_NULL(batch->used);
+					__SYNC_INCR(this->readit, this->qring_length);
+				}
+				if(qring_push_index && qring_push_index_count) {
+					batch_packet_s *batch = this->qring_detach[qring_push_index - 1];
+					for(unsigned int i = 0; i < qring_push_index_count; i++) {
+						this->process_DETACH_plus(batch->batch[i]);
+						batch->batch[i]->_packet_alloc_type = _t_packet_alloc_na;
+					}
+					qring_push_index = 0;
+					qring_push_index_count = 0;
+				}
+			}
+		} else if(this->qring) {
+			while(ATOMIC_LOAD(this->qring[this->readit]->used) == 1) {
+				batch_packet_s_process *batch = this->qring[this->readit];
+				unsigned count = batch->count;
+				for(unsigned int i = 0; i < count; i++) {
+					this->dispatch_nothread_packet(batch->batch[i], i == 0);
+				}
+				batch->count = 0;
+				__SYNC_NULL(batch->used);
+				__SYNC_INCR(this->readit, this->qring_length);
+			}
+			if(qring_push_index && qring_push_index_count) {
+				batch_packet_s_process *batch = this->qring[qring_push_index - 1];
+				for(unsigned int i = 0; i < qring_push_index_count; i++) {
+					this->dispatch_nothread_packet(batch->batch[i], i == 0);
+				}
+				qring_push_index = 0;
+				qring_push_index_count = 0;
+			}
+		}
+	}
+	inline void dispatch_nothread_packet(packet_s_process *_packetS, bool first_in_batch) {
+		switch(this->typePreProcessThread) {
+		case ppt_detach_x:
+			break;
+		case ppt_detach:
+			break;
+		case ppt_sip:
+			this->process_SIP(_packetS);
+			break;
+		case ppt_extend:
+			this->process_SIP_EXTEND(_packetS);
+			break;
+		case ppt_pp_find_call:
+			this->process_FIND_CALL(_packetS);
+			break;
+		case ppt_pp_process_call:
+			this->process_PROCESS_CALL(_packetS);
+			break;
+		case ppt_pp_register:
+			this->process_REGISTER(_packetS);
+			break;
+		case ppt_pp_sip_other:
+			this->process_SIP_OTHER(_packetS);
+			break;
+		case ppt_pp_diameter:
+			this->process_DIAMETER(_packetS);
+			break;
+		case ppt_pp_rtp:
+			this->process_RTP(_packetS, first_in_batch);
+			break;
+		case ppt_pp_other:
+			this->process_OTHER(_packetS);
+			break;
+		case ppt_end_base:
+			break;
 		}
 	}
 	void push_batch_nothread();
@@ -1354,12 +1460,54 @@ public:
 		++allocCountersPerThread[alloc_slot].alloc;
 		return(packetS);
 	}
+	static inline void destroy_packet(packet_s *p) {
+		if(!p) {
+			return;
+		}
+		if(p->__type >= _t_packet_s_process_0) {
+			packet_s_process_0 *p0 = (packet_s_process_0*)p;
+			if(p0->insert_packets) {
+				list<packet_s_process_0*> *insert_packets = (list<packet_s_process_0*>*)p0->insert_packets;
+				for(list<packet_s_process_0*>::iterator iter = insert_packets->begin(); iter != insert_packets->end(); iter++) {
+					destroy_packet(*iter);
+				}
+			}
+			if(p0->is_use_reuse_counter()) {
+				bool enable = false;
+				p0->reuse_counter_lock();
+				p0->reuse_counter_dec();
+				enable = p0->reuse_counter_c == 0;
+				if(enable) {
+					p0->use_reuse_counter = 0;
+				}
+				p0->reuse_counter_unlock();
+				if(!enable) {
+					return;
+				}
+			}
+		}
+		p->blockstore_unlock();
+		p->packetdelete();
+		if(p->__type == _t_packet_s_process) {
+			((packet_s_process*)p)->term();
+			delete (packet_s_process*)p;
+		} else if(p->__type == _t_packet_s_process_0) {
+			((packet_s_process_0*)p)->term();
+			packet_s_process_0::free((packet_s_process_0*)p);
+		} else if(p->__type == _t_packet_s_stack) {
+			((packet_s_stack*)p)->term();
+			delete (packet_s_stack*)p;
+		}
+	}
 	inline bool check_enable_destroy(packet_s_process_0 *packetS) {
 		if(packetS->is_use_reuse_counter()) {
 			bool enable = false;
 			packetS->reuse_counter_lock();
 			packetS->reuse_counter_dec();
 			enable = packetS->reuse_counter_c == 0;
+			if(enable) {
+				packetS->use_reuse_counter = 0;
+			}
 			packetS->reuse_counter_unlock();
 			return(enable);
 		}
@@ -1394,8 +1542,13 @@ public:
 		}
 		(*packetS)->blockstore_unlock();
 		(*packetS)->packetdelete();
-		(*packetS)->term();
-		packet_s_process_0::free(*packetS);
+		if((*packetS)->__type == _t_packet_s_process) {
+			((packet_s_process*)*packetS)->term();
+			delete (packet_s_process*)*packetS;
+		} else {
+			(*packetS)->term();
+			packet_s_process_0::free(*packetS);
+		}
 		*packetS = NULL;
 	}
 	inline void packetS_destroy(packet_s_stack **packetS) {
@@ -1473,12 +1626,20 @@ public:
 			#endif
 			delete [] (*packetS)->packet;
 		}
-		(*packetS)->term();
+		if(if_unlikely((*packetS)->__type == _t_packet_s_process)) {
+			((packet_s_process*)*packetS)->term();
+		} else {
+			(*packetS)->term();
+		}
 		extern int opt_block_alloc_stack;
 		if(opt_block_alloc_stack ||
 		   !(*packetS)->p_stack ||
 		   !_push_to_stack((packet_s_stack*)*packetS, queue_index)) {
-			packet_s_process_0::free(*packetS);
+			if(if_unlikely((*packetS)->__type == _t_packet_s_process)) {
+				delete (packet_s_process*)*packetS;
+			} else {
+				packet_s_process_0::free(*packetS);
+			}
 		}
 		*packetS = NULL;
 	}
@@ -1735,10 +1896,16 @@ private:
 			       (opt_t2_boost_direct_rtp ? is_rtp : packet_data->datalen > 2) ||
 			       blockstore_lock != 1;
 		if(!ok_push) {
+			#if not EXPERIMENTAL_SUPPRESS_AUDIOCODES
+			if(audiocodes) {
+				delete audiocodes;
+			}
+			#endif
 			if(!packet_data->hp.block_store) {
 				delete (pcap_pkthdr_plus*)header;
 				delete [] packet;
 			}
+			packetS_detach->header_pt = NULL;
 			packetS_detach->p_pointer[0] = NULL;
 			packetS_detach->p_pointer[1] = NULL;
 			packetS_detach->skip = true;
@@ -2042,8 +2209,6 @@ private:
 	volatile unsigned int writeit;
 	cAdaptiveWake wake_free;
 	cAdaptiveWake wake_filled;
-	sem_t sem_qring_free_count;
-	sem_t sem_qring_filled_count;
 	int outThreadId;
 	pthread_t out_thread_handle;
 	pstat_data threadPstatData[2][2];
@@ -2067,9 +2232,16 @@ private:
 		}
 		return(tm_caplen_buf);
 	}
+	void lock_nothread() {
+		__SYNC_LOCK_USLEEP(this->_sync_nothread, 10);
+	}
+	void unlock_nothread() {
+		__SYNC_UNLOCK(this->_sync_nothread);
+	}
 	volatile int items_processed;
 	volatile int _sync_push;
 	volatile int _sync_count;
+	volatile int _sync_nothread;
 	volatile bool term_preProcess;
 	cHeapItemsPointerStack *stackSipBasic;
 	cHeapItemsPointerStack *stackRtpBasic;
@@ -2226,11 +2398,10 @@ public:
 			this->max_count = max_count;
 		}
 		~batch_packet_s_process() {
-			for(int i = 0; i < used; i++) {
+			for(unsigned i = 0; i < count; i++) {
 				if(batch[i]) {
-					batch[i]->blockstore_clear();
-					delete batch[i];
-					batch[i]= NULL;
+					PreProcessPacket::destroy_packet(batch[i]);
+					batch[i] = NULL;
 				}
 			}
 			delete [] batch;
@@ -2540,8 +2711,6 @@ private:
 	volatile unsigned int writeit;
 	cAdaptiveWake wake_free;
 	cAdaptiveWake wake_filled;
-	sem_t sem_qring_free_count;
-	sem_t sem_qring_filled_count;
 	pthread_t out_thread_handle;
 	pstat_data threadPstatData[2][2];
 	volatile bool term_processRtp;

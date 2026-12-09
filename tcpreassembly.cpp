@@ -2870,11 +2870,11 @@ void TcpReassemblyLink::switchDirection() {
 	}
 }
 
-void TcpReassemblyLink::createEthHeader(u_char *packet, int dlt) {
+void TcpReassemblyLink::createEthHeader(u_char *packet, u_int32_t caplen, int dlt) {
 	u_int16_t header_ip_offset;
 	u_int16_t protocol;
 	u_int16_t vlan;
-	if(parseEtherHeader(dlt, packet,
+	if(parseEtherHeader(dlt, packet, caplen,
 			    NULL, NULL,
 			    header_ip_offset, protocol, vlan)) {
 		if(header_ip_offset > 0 && header_ip_offset < 50) {
@@ -3939,7 +3939,7 @@ void TcpReassembly::_push(pcap_pkthdr *header, iphdr2 *header_ip, u_char *packet
 						<< endl;
 				}
 				link = new FILE_LINE(36011) TcpReassemblyLink(this, header_ip->get_saddr(), header_ip->get_daddr(), header_tcp.get_source(), header_tcp.get_dest(),
-									      packet, header_ip,
+									      packet, header->caplen, header_ip,
 									      handle_index, dlt, sensor_id, sensor_ip, pid,
 									      uData, uData2);
 				this->links[id] = link;
@@ -3961,7 +3961,7 @@ void TcpReassembly::_push(pcap_pkthdr *header, iphdr2 *header_ip, u_char *packet
 						<< endl;
 				}
 				link = new FILE_LINE(36012) TcpReassemblyLink(this, header_ip->get_saddr(), header_ip->get_daddr(), header_tcp.get_source(), header_tcp.get_dest(),
-									      packet, header_ip,
+									      packet, header->caplen, header_ip,
 									      handle_index, dlt, sensor_id, sensor_ip, pid,
 									      uData, uData2);
 				this->links[id] = link;
@@ -3985,7 +3985,7 @@ void TcpReassembly::_push(pcap_pkthdr *header, iphdr2 *header_ip, u_char *packet
 					<< endl;
 			}
 			link = new FILE_LINE(36013) TcpReassemblyLink(this, header_ip->get_saddr(), header_ip->get_daddr(), header_tcp.get_source(), header_tcp.get_dest(),
-								      packet, header_ip,
+								      packet, header->caplen, header_ip,
 								      handle_index, dlt, sensor_id, sensor_ip, pid,
 								      uData, uData2);
 			this->links[id] = link;

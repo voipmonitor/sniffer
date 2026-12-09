@@ -653,6 +653,10 @@ struct ip6hdr2 {
 	in6_addr _saddr;
 	in6_addr _daddr; 
 };
+#else
+struct ip6hdr2 {
+	u_int8_t _hdr[40];
+};
 #endif
 
 
@@ -723,7 +727,7 @@ struct iphdr2 {
 	}
 	inline u_int32_t get_tot_len() {
 		#if VM_IPV6
-		if(version == 4) {
+		if(if_likely(version == 4)) {
 		#endif
 			return(ntohs(_tot_len));
 		#if VM_IPV6
@@ -778,7 +782,7 @@ struct iphdr2 {
 	}
 	inline bool is_more_frag(u_int16_t frag_data) {
 		#if VM_IPV6
-		if(version == 4) {
+		if(if_likely(version == 4)) {
 		#endif
 			return(frag_data & IP_MF);
 		#if VM_IPV6
@@ -789,7 +793,7 @@ struct iphdr2 {
 	}
 	inline u_int16_t get_frag_offset(u_int16_t frag_data) {
 		#if VM_IPV6
-		if(version == 4) {
+		if(if_likely(version == 4)) {
 		#endif
 			return((frag_data & IP_OFFMASK) << 3);
 		#if VM_IPV6
@@ -832,7 +836,7 @@ struct iphdr2 {
 	}
 	inline u_int8_t _get_protocol(unsigned max_len = 0) {
 		#if VM_IPV6
-		if(version == 4) {
+		if(if_likely(version == 4)) {
 		#endif
 			return(_protocol);
 		#if VM_IPV6
@@ -933,24 +937,29 @@ struct iphdr2 {
 		#endif
 		);
 	}
-	static inline iphdr2* create(unsigned version) {
+	static inline iphdr2* create(unsigned version, u_int16_t alloc_size = 0) {
 		#if VM_IPV6
 		if(version == 4) {
 		#endif
-			iphdr2 *iphdr = new iphdr2;
-			memset(iphdr, 0, sizeof(*iphdr));
+			u_int16_t size = alloc_size > sizeof(iphdr2) ? alloc_size : sizeof(iphdr2);
+			iphdr2 *iphdr = (iphdr2*)new u_char[size];
+			memset(iphdr, 0, size);
 			iphdr->version = 4;
 			iphdr->_ihl = 5;
 			iphdr->_ttl = 50;
 			return(iphdr);
 		#if VM_IPV6
 		} else {
-			ip6hdr2 *iphdr = new ip6hdr2;
-			memset(iphdr, 0, sizeof(*iphdr));
+			u_int16_t size = alloc_size > sizeof(ip6hdr2) ? alloc_size : sizeof(ip6hdr2);
+			ip6hdr2 *iphdr = (ip6hdr2*)new u_char[size];
+			memset(iphdr, 0, size);
 			iphdr->version = 6;
 			return((iphdr2*)iphdr);
 		}
 		#endif
+	}
+	static inline void destroy(iphdr2 *iphdr) {
+		delete [] (u_char*)iphdr;
 	}
 	inline void md5_update_ip(MD5_CTX *ctx) {
 		#if VM_IPV6

@@ -1413,13 +1413,20 @@ void usleep_stats_clear() {
 
 
 char *strnstr(const char *haystack, const char *needle, size_t len) {
-        int i;
+        size_t i;
         size_t needle_len;
 
-        if (0 == (needle_len = strnlen(needle, len)))
+        if (!haystack || !needle)
+                return NULL;
+
+        if (0 == (needle_len = strlen(needle)))
                 return (char *)haystack;
 
-        for (i=0; i<=(int)(len-needle_len); i++)
+        if (needle_len > len)
+                return NULL;
+
+        size_t limit = len - needle_len;
+        for (i=0; i<=limit; i++)
         {
                 if ((haystack[0] == needle[0]) &&
                         (0 == strncmp(haystack, needle, needle_len)))
@@ -1431,16 +1438,23 @@ char *strnstr(const char *haystack, const char *needle, size_t len) {
 }
 
 char *strncasestr(const char *haystack, const char *needle, size_t len) {
-        int i;
+        size_t i;
         size_t needle_len;
 
-        if (0 == (needle_len = strnlen(needle, len)))
+        if (!haystack || !needle)
+                return NULL;
+
+        if (0 == (needle_len = strlen(needle)))
                 return (char *)haystack;
 
-        char firstNeedleUpperChar = toupper(*needle);
-	char firstNeedleLowerChar = tolower(*needle);
+        if (needle_len > len)
+                return NULL;
+
+        char firstNeedleUpperChar = toupper((unsigned char)*needle);
+	char firstNeedleLowerChar = tolower((unsigned char)*needle);
 	
-        for (i=0; i<=(int)(len-needle_len); i++)
+        size_t limit = len - needle_len;
+        for (i=0; i<=limit; i++)
         {
                 if ((haystack[0] == firstNeedleUpperChar || haystack[0] == firstNeedleLowerChar) &&
                     (0 == strncasecmp(haystack, needle, needle_len)))
@@ -1683,7 +1697,7 @@ int base64decode(unsigned char *dst, const char *src, int max)
         while(*src && *src != '=' && (cnt < max)) {
                 /* Shift in 6 bits of input */
                 byte <<= 6;
-                byte |= (b2a[(int)(*src)]) & 0x3f;
+                byte |= (b2a[(unsigned char)(*src)]) & 0x3f;
                 bits += 6;
                 src++;
                 /* If we have at least 8 bits left over, take that character 

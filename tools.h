@@ -1283,7 +1283,7 @@ void convertAnonymousInPacket(struct sHeaderPacket *header_packet, struct pcapPr
 bool convertAnonymous_sip(u_char *sip_src, u_char **sip_dst, unsigned *sip_dst_length, void *_net_map, void *_domain_map);
 bool convertIPs_string(string &src, string *dst, void *_net_map);
 bool convertDomains_string(string &src, string &dst, void *_domain_map);
-int convertIPs_header_ip(iphdr2 *src, iphdr2 **dst, void *_net_map, bool force_create = false);
+int convertIPs_header_ip(iphdr2 *src, iphdr2 **dst, void *_net_map, bool force_create = false, unsigned src_max_len = 0, u_int16_t *dst_hdr_size = NULL);
 
 class RtpGraphSaver {
 public:
@@ -4972,6 +4972,12 @@ public:
 #define HEAP_ITEM_STACK_TLS_MAX_SLOTS 50
 
 class cHeapItemsPointerStack {
+public:
+	typedef void (*t_destroy_item)(void *);
+	template <class type_pool>
+	static void destroy_item_typed(void *item) {
+		delete (type_pool*)item;
+	}
 private:
 	struct sHeapItemsPool {
 		inline sHeapItemsPool() {
@@ -4990,27 +4996,40 @@ private:
 				delete [] (u_char*)pool[i];
 			}
 		}
+		inline void destroyAll(t_destroy_item destroy_item_fn) {
+			if(destroy_item_fn) {
+				for(unsigned i = 0; i < pool_size; i++) {
+					destroy_item_fn(pool[i]);
+				}
+			} else {
+				destroyAll_u_char();
+			}
+		}
 		u_int16_t pool_size;
 		void *pool[HEAP_ITEM_POOL_SIZE];
 	};
 	#if HEAP_ITEM_STACK_TLS
 	class cHeapItemsPoolAutoDestruct : public cVmThreadDestructItem {
 	public:
-		cHeapItemsPoolAutoDestruct(sHeapItemsPool *hip) {
+		cHeapItemsPoolAutoDestruct(sHeapItemsPool *hip, t_destroy_item destroy_item_fn) {
 			this->hip = hip;
+			this->destroy_item_fn = destroy_item_fn;
 		}
 		~cHeapItemsPoolAutoDestruct() {
-			hip->destroyAll_u_char();
+			hip->destroyAll(destroy_item_fn);
 			delete hip;
 		}
 	private:
 		sHeapItemsPool *hip;
+		t_destroy_item destroy_item_fn;
 	};
 	#endif
 public:
 	cHeapItemsPointerStack(u_int32_t size_max,
-			       u_int16_t pop_queues_max = 10, u_int16_t push_queues_max = 10) {
+			       u_int16_t pop_queues_max = 10, u_int16_t push_queues_max = 10,
+			       t_destroy_item destroy_item_fn = NULL) {
 		this->size_max = size_max;
+		this->destroy_item_fn = destroy_item_fn;
 		#if not HEAP_ITEM_STACK_TLS
 		this->pop_queues_max = pop_queues_max;
 		this->push_queues_max = push_queues_max;
@@ -5044,7 +5063,7 @@ public:
 		static __thread sHeapItemsPool *pool_slots[HEAP_ITEM_STACK_TLS_MAX_SLOTS];
 		if(!pool_slots[slot_id]) {
 			pool_slots[slot_id] = new FILE_LINE(0) sHeapItemsPool;
-			vm_thread_destruct_item(new cHeapItemsPoolAutoDestruct(pool_slots[slot_id]));
+			vm_thread_destruct_item(new cHeapItemsPoolAutoDestruct(pool_slots[slot_id], this->destroy_item_fn));
 		}
 		pool = pool_slots[slot_id];
 		#else
@@ -5079,7 +5098,7 @@ public:
 		static __thread sHeapItemsPool *pool_slots[HEAP_ITEM_STACK_TLS_MAX_SLOTS];
 		if(!pool_slots[slot_id]) {
 			pool_slots[slot_id] = new FILE_LINE(0) sHeapItemsPool;
-			vm_thread_destruct_item(new cHeapItemsPoolAutoDestruct(pool_slots[slot_id]));
+			vm_thread_destruct_item(new cHeapItemsPoolAutoDestruct(pool_slots[slot_id], this->destroy_item_fn));
 		}
 		pool = pool_slots[slot_id];
 		#else
@@ -5164,6 +5183,7 @@ public:
 	#endif
 public:
 	u_int32_t size_max;
+	t_destroy_item destroy_item_fn;
 	#if not HEAP_ITEM_STACK_TLS
 	u_int16_t pop_queues_max;
 	u_int16_t push_queues_max;

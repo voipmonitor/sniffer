@@ -688,6 +688,11 @@ RTP::~RTP() {
 }
 
 const int RTP::get_payload_len() {
+	if(!pkt.data || pkt.len < (int)sizeof(RTPFixedHeader)) {
+		pkt.payload_data = pkt.data;
+		pkt.payload_len = pkt.len - (int)sizeof(RTPFixedHeader);
+		return pkt.payload_len;
+	}
 	pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
 	pkt.payload_len = pkt.len - sizeof(RTPFixedHeader);
 	if(getPadding()) {
@@ -699,10 +704,12 @@ const int RTP::get_payload_len() {
 		* algorithms with fixed block sizes or for carrying several RTP
 		* packets in a lower-layer protocol data unit.
 		*/
-		u_int8_t padding = ((u_int8_t *)pkt.data)[pkt.len - 1];
-		if(padding > 0 && padding < pkt.payload_len) {
-			pkt.payload_len -= padding;
-			pkt.padding_len = padding;
+		if(pkt.payload_len > 0) {
+			u_int8_t padding = ((u_int8_t *)pkt.data)[pkt.len - 1];
+			if(padding > 0 && padding < pkt.payload_len) {
+				pkt.payload_len -= padding;
+				pkt.padding_len = padding;
+			}
 		}
 	}
 	if(getCC() > 0) {
@@ -719,15 +726,21 @@ const int RTP::get_payload_len() {
 		/*
 		* If set, the fixed header is followed by exactly one header extension.
 		*/
-		extension_hdr_t *rtpext;
-		// the extension, if present, is after the CSRC list.
-		rtpext = (extension_hdr_t *)((u_int8_t *)pkt.payload_data);
-		pkt.payload_data += sizeof(extension_hdr_t) + ntohs(rtpext->length) * 4;
-		pkt.payload_len -= sizeof(extension_hdr_t) + ntohs(rtpext->length) * 4;
-
-		if (pkt.payload_len < 2) {
+		if(pkt.payload_len < (int)sizeof(extension_hdr_t)) {
 			pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
 			pkt.payload_len = 0;
+		} else {
+			extension_hdr_t *rtpext;
+			// the extension, if present, is after the CSRC list.
+			rtpext = (extension_hdr_t *)((u_int8_t *)pkt.payload_data);
+			int ext_len = sizeof(extension_hdr_t) + ntohs(rtpext->length) * 4;
+			if(ext_len > pkt.payload_len || pkt.payload_len - ext_len < 2) {
+				pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
+				pkt.payload_len = 0;
+			} else {
+				pkt.payload_data += ext_len;
+				pkt.payload_len -= ext_len;
+			}
 		}
 
 	}
@@ -925,29 +938,44 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 			* algorithms with fixed block sizes or for carrying several RTP
 			* packets in a lower-layer protocol data unit.
 			*/
-			pkt.payload_len -= ((u_int8_t *)pkt.data)[pkt.payload_len - 1];
-			pkt.padding_len = ((u_int8_t *)pkt.data)[pkt.payload_len - 1];
+			if(mylen > (int)sizeof(RTPFixedHeader)) {
+				u_int8_t padding = ((u_int8_t *)pkt.data)[mylen - 1];
+				if(padding > 0 && padding < pkt.payload_len) {
+					pkt.payload_len -= padding;
+					pkt.padding_len = padding;
+				}
+			}
 		}
 		if(getCC() > 0) {
 			/*
 			* The number of CSRC identifiers that follow the fixed header.
 			*/
-			pkt.payload_data += 4 * getCC();
-			pkt.payload_len -= 4 * getCC();
+			int cc = 4 * getCC();
+			if(cc > 0 && cc < pkt.payload_len) {
+				pkt.payload_data += cc;
+				pkt.payload_len -= cc;
+			}
 		}
 		if(getExtension()) {
 			/*
 			* If set, the fixed header is followed by exactly one header extension.
 			*/
-			extension_hdr_t *rtpext;
-
-			// the extension, if present, is after the CSRC list.
-			rtpext = (extension_hdr_t *)((u_int8_t *)pkt.payload_data);
-			pkt.payload_data += sizeof(extension_hdr_t) + ntohs(rtpext->length) * 4;
-			pkt.payload_len -= sizeof(extension_hdr_t) + ntohs(rtpext->length) * 4;
-			if (pkt.payload_len < 4) {
+			if(pkt.payload_len < (int)sizeof(extension_hdr_t)) {
 				pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
 				pkt.payload_len = 0;
+			} else {
+				extension_hdr_t *rtpext;
+
+				// the extension, if present, is after the CSRC list.
+				rtpext = (extension_hdr_t *)((u_int8_t *)pkt.payload_data);
+				int ext_len = sizeof(extension_hdr_t) + ntohs(rtpext->length) * 4;
+				if(ext_len > pkt.payload_len || pkt.payload_len - ext_len < 4) {
+					pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
+					pkt.payload_len = 0;
+				} else {
+					pkt.payload_data += ext_len;
+					pkt.payload_len -= ext_len;
+				}
 			}
 			
 		}
@@ -956,7 +984,7 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 
 		if(media.codec == PAYLOAD_G723) {
 			// voipmonitor does not handle SID packets well (silence packets) it causes out of sync
-			if((unsigned char)pkt.payload_data[0] & 2)  {
+			if(pkt.payload_len > 0 && ((unsigned char)pkt.payload_data[0] & 2))  {
 
 				/* check if jitterbuffer is already created. If not we have to create it because 
 				   if call starts with SID packets first it will than cause out of sync calls 
@@ -1181,7 +1209,7 @@ RTP::jitterbuffer_mos_all() {
 void 
 RTP::process_dtmf_rfc2833() {
  
-	if(pkt.len <= (int)sizeof(RTPFixedHeader)) {
+	if(pkt.len < (int)(sizeof(RTPFixedHeader) + sizeof(unsigned int))) {
 		return;
 	}
 
@@ -1604,7 +1632,7 @@ bool RTP::read(CallBranch *c_branch,
 					syslog(LOG_NOTICE, "warning - packet from sensor (%i/%s) in RTP created for sensor (%i/%s) - call %s", 
 					       sensor_id, sensor_ip.isSet() ? sensor_ip.getString().c_str() : "-", 
 					       id.sensor_id, id.sensor_ip.isSet() ? id.sensor_ip.getString().c_str() : "-",
-					       owner->fbasename);
+					       owner ? owner->fbasename : "-");
 					diag.lastTimeSyslog = actTime;
 				}
 			}
@@ -2163,7 +2191,7 @@ bool RTP::read(CallBranch *c_branch,
 		if(media.defer_codec_change) {
 			media.defer_codec_change = false;
 		}
-		if(curpayload == PAYLOAD_G723 and *(data + sizeof(RTPFixedHeader)) & 2) {
+		if(curpayload == PAYLOAD_G723 and pkt.len > (int)sizeof(RTPFixedHeader) and *(data + sizeof(RTPFixedHeader)) & 2) {
 			// codec changed but it is still SID frames (silence) we have to defer this until first valid speech frame otherwise call will be out of sync
 			media.defer_codec_change = true;
 		} else {
@@ -2253,7 +2281,7 @@ bool RTP::read(CallBranch *c_branch,
 			   packetization and if call starts with SID packets it will guess wrong packetization.
 			   typical sitation is for 60ms packetization and 30ms SID packetization */
 			pkt.payload_data = data + sizeof(RTPFixedHeader);
-			media.sid = (unsigned char)pkt.payload_data[0] & 2;
+			media.sid = pkt.len > (int)sizeof(RTPFixedHeader) ? ((unsigned char)pkt.payload_data[0] & 2) : 0;
 		} else if(curpayload == PAYLOAD_AMR or curpayload == PAYLOAD_AMRWB or curpayload == PAYLOAD_EVS) {
 			if(pkt.payload_len == 7) {
 				media.sid = 1;
@@ -2537,7 +2565,7 @@ bool RTP::read(CallBranch *c_branch,
 				} else if(pkt.payload_len == 24*3) {
 					curpacketization = 90;
 				}
-				if((unsigned char)*(data + sizeof(RTPFixedHeader)) & 2) {
+				if(pkt.len > (int)sizeof(RTPFixedHeader) && ((unsigned char)*(data + sizeof(RTPFixedHeader)) & 2)) {
 					//it is sid data - do not change packetization
 					curpacketization = media.last_packetization;
 				}

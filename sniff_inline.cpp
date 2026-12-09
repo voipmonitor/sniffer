@@ -76,28 +76,28 @@ inline
 unsigned get_udp_data_len(iphdr2 *header_ip, udphdr2 *header_udp, char** data, u_char *packet, unsigned caplen) {
 	unsigned udp_hdr_len = get_udp_header_len(header_udp);
 	u_char *udp_ptr = (u_char*)header_udp;
-	if(udp_ptr < packet || (unsigned)(udp_ptr - packet) > caplen ||
-	   caplen - (unsigned)(udp_ptr - packet) < udp_hdr_len) {
+	if(if_unlikely(udp_ptr < packet || (unsigned)(udp_ptr - packet) > caplen ||
+	   caplen - (unsigned)(udp_ptr - packet) < udp_hdr_len)) {
 		*data = (char*)header_udp;
 		return(0);
 	}
 	*data = (char*)header_udp + udp_hdr_len;
 	unsigned cap_rem = caplen - (unsigned)((u_char*)*data - packet);
 	u_int8_t proto = 0;
-	unsigned ip_rem = (u_char*)header_ip >= packet && (unsigned)((u_char*)header_ip - packet) <= caplen ?
+	unsigned ip_rem = if_likely((u_char*)header_ip >= packet && (unsigned)((u_char*)header_ip - packet) <= caplen) ?
 			  caplen - (unsigned)((u_char*)header_ip - packet) : 0;
 	u_int16_t ip_hdr_size = header_ip->get_hdr_size(&proto, ip_rem);
-	if(ip_hdr_size == (u_int16_t)-1) {
+	if(if_unlikely(ip_hdr_size == (u_int16_t)-1)) {
 		return(0);
 	}
-	u_int16_t ip_footer_size = header_ip->get_footer_size(proto, ip_rem);
+	u_int16_t ip_footer_size = if_unlikely(proto == IPPROTO_ESP) ? header_ip->get_footer_size(proto, ip_rem) : 0;
 	u_int32_t tot_len = header_ip->get_tot_len();
 	u_int32_t hdr_total = (u_int32_t)ip_hdr_size + (u_int32_t)ip_footer_size + udp_hdr_len;
-	bool unspec_tot_len = (header_ip->version == 4 && tot_len == 0) ||
-			      (header_ip->version == 6 && VM_IPV6_B && tot_len == sizeof(ip6hdr2) && proto != IPPROTO_ESP);
-	unsigned tot_rem = unspec_tot_len ? cap_rem : (tot_len > hdr_total ? (unsigned)(tot_len - hdr_total) : 0);
+	bool unspec_tot_len = if_unlikely(tot_len == 0) ? (header_ip->version == 4) :
+			      (VM_IPV6 && if_unlikely(tot_len == sizeof(ip6hdr2)) && header_ip->version == 6 && proto != IPPROTO_ESP);
+	unsigned tot_rem = if_unlikely(unspec_tot_len) ? cap_rem : (tot_len > hdr_total ? (unsigned)(tot_len - hdr_total) : 0);
 	u_int16_t udp_len = ntohs(header_udp->len);
-	unsigned udp_rem = !udp_len ? cap_rem : (udp_len > sizeof(udphdr2) ? (unsigned)(udp_len - sizeof(udphdr2)) : 0);
+	unsigned udp_rem = if_unlikely(!udp_len) ? cap_rem : (udp_len > sizeof(udphdr2) ? (unsigned)(udp_len - sizeof(udphdr2)) : 0);
 	return(MIN(tot_rem, MIN(udp_rem, cap_rem)));
 }
 
@@ -113,32 +113,32 @@ inline
 #endif
 unsigned get_tcp_data_len(iphdr2 *header_ip, tcphdr2 *header_tcp, char** data, u_char *packet, unsigned caplen) {
 	u_char *tcp_ptr = (u_char*)header_tcp;
-	if(tcp_ptr < packet || (unsigned)(tcp_ptr - packet) > caplen ||
-	   caplen - (unsigned)(tcp_ptr - packet) < sizeof(tcphdr2)) {
+	if(if_unlikely(tcp_ptr < packet || (unsigned)(tcp_ptr - packet) > caplen ||
+	   caplen - (unsigned)(tcp_ptr - packet) < sizeof(tcphdr2))) {
 		*data = (char*)header_tcp;
 		return(0);
 	}
 	unsigned tcp_hdr_len = get_tcp_header_len(header_tcp);
-	if(tcp_hdr_len < sizeof(tcphdr2) ||
-	   caplen - (unsigned)(tcp_ptr - packet) < tcp_hdr_len) {
+	if(if_unlikely(tcp_hdr_len < sizeof(tcphdr2) ||
+	   caplen - (unsigned)(tcp_ptr - packet) < tcp_hdr_len)) {
 		*data = (char*)header_tcp;
 		return(0);
 	}
 	*data = (char*)header_tcp + tcp_hdr_len;
 	unsigned cap_rem = caplen - (unsigned)((u_char*)*data - packet);
 	u_int8_t proto = 0;
-	unsigned ip_rem = (u_char*)header_ip >= packet && (unsigned)((u_char*)header_ip - packet) <= caplen ?
+	unsigned ip_rem = if_likely((u_char*)header_ip >= packet && (unsigned)((u_char*)header_ip - packet) <= caplen) ?
 			  caplen - (unsigned)((u_char*)header_ip - packet) : 0;
 	u_int16_t ip_hdr_size = header_ip->get_hdr_size(&proto, ip_rem);
-	if(ip_hdr_size == (u_int16_t)-1) {
+	if(if_unlikely(ip_hdr_size == (u_int16_t)-1)) {
 		return(0);
 	}
-	u_int16_t ip_footer_size = header_ip->get_footer_size(proto, ip_rem);
+	u_int16_t ip_footer_size = if_unlikely(proto == IPPROTO_ESP) ? header_ip->get_footer_size(proto, ip_rem) : 0;
 	u_int32_t tot_len = header_ip->get_tot_len();
 	u_int32_t hdr_total = (u_int32_t)ip_hdr_size + (u_int32_t)ip_footer_size + tcp_hdr_len;
-	bool unspec_tot_len = (header_ip->version == 4 && tot_len == 0) ||
-			      (header_ip->version == 6 && VM_IPV6_B && tot_len == sizeof(ip6hdr2) && proto != IPPROTO_ESP);
-	unsigned tot_rem = unspec_tot_len ? cap_rem : (tot_len > hdr_total ? (unsigned)(tot_len - hdr_total) : 0);
+	bool unspec_tot_len = if_unlikely(tot_len == 0) ? (header_ip->version == 4) :
+			      (VM_IPV6 && if_unlikely(tot_len == sizeof(ip6hdr2)) && header_ip->version == 6 && proto != IPPROTO_ESP);
+	unsigned tot_rem = if_unlikely(unspec_tot_len) ? cap_rem : (tot_len > hdr_total ? (unsigned)(tot_len - hdr_total) : 0);
 	return(MIN(tot_rem, cap_rem));
 }
 
@@ -285,64 +285,103 @@ iphdr2 *convertHeaderIP_GRE(iphdr2 *header_ip, unsigned max_len) {
 }
 
 #if SNIFFER_INLINE_FUNCTIONS
-inline 
+inline __attribute__((noinline))
+#else
+static __attribute__((noinline))
 #endif
-bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet,
-		      ether_header **header_eth, u_char **header_ppp_o_e,
-		      u_int16_t &header_ip_offset, u_int16_t &protocol, u_int16_t &vlan) {
+bool parseEtherHeader_slow(int pcapLinklayerHeaderType, u_char* packet, u_int32_t caplen,
+			   ether_header **header_eth, u_char **header_ppp_o_e,
+			   u_int16_t &header_ip_offset, u_int16_t &protocol, u_int16_t &vlan,
+			   bool *bad_dlt) {
+	header_ip_offset = 0;
+	protocol = 0;
 	vlan = VLAN_NOSET;
+	if(header_eth) {
+		*header_eth = NULL;
+	}
+	if(header_ppp_o_e) {
+		*header_ppp_o_e = NULL;
+	}
+	if(bad_dlt) {
+		*bad_dlt = false;
+	}
+	if(if_unlikely(!packet)) {
+		return(false);
+	}
 	bool exists_vlan = false;
 	switch(pcapLinklayerHeaderType) {
 		case DLT_LINUX_SLL:
 		case DLT_LINUX_SLL2:
 			{
+			const u_int32_t sll_hdr_size = pcapLinklayerHeaderType == DLT_LINUX_SLL ?
+						       sizeof(sll_header) :
+						       sizeof(sll2_header);
+			if(if_unlikely(caplen < sll_hdr_size)) {
+				return(false);
+			}
+			const u_int32_t rem = caplen - sll_hdr_size;
+			u_int32_t ip_offset = 0;
 			u_int16_t _protocol = htons(pcapLinklayerHeaderType == DLT_LINUX_SLL ?
 						     ((sll_header*)packet)->sll_protocol :
 						     ((sll2_header*)packet)->sll2_protocol);
 			if(_protocol == 0x8100) {
 				// VLAN tag
-				header_ip_offset = 0;
 				exists_vlan = true;
 			} else {
-				header_ip_offset = 0;
 				protocol = _protocol;
 			}
 			if(exists_vlan) {
 				u_int16_t _protocol;
 				do {
-					vlan = htons(*(u_int16_t*)(packet + sizeof(sll_header) + header_ip_offset)) & 0xFFF;
-					_protocol = htons(*(u_int16_t*)(packet + sizeof(sll_header) + header_ip_offset + 2));
-					header_ip_offset += 4;
+					if(if_unlikely(rem - ip_offset < 4)) {
+						return(false);
+					}
+					vlan = htons(*(u_int16_t*)(packet + sll_hdr_size + ip_offset)) & 0xFFF;
+					_protocol = htons(*(u_int16_t*)(packet + sll_hdr_size + ip_offset + 2));
+					ip_offset += 4;
 				} while(_protocol == 0x8100);
 				protocol = _protocol;
 			}
-			header_ip_offset += pcapLinklayerHeaderType == DLT_LINUX_SLL ?
-					     sizeof(sll_header) : 
-					     sizeof(sll2_header);
+			ip_offset += sll_hdr_size;
+			if(if_unlikely(ip_offset >= 0xFFFF)) {
+				return(false);
+			}
+			header_ip_offset = (u_int16_t)ip_offset;
 			}
 			break;
 		case DLT_ATM_RFC1483:
 		case DLT_EN10MB:
 			{
-			int link_header_offset = pcapLinklayerHeaderType == DLT_ATM_RFC1483 ? 10 : 0;
+			u_int32_t link_header_offset = pcapLinklayerHeaderType == DLT_ATM_RFC1483 ? 10 : 0;
+			if(if_unlikely(caplen < link_header_offset + sizeof(ether_header))) {
+				return(false);
+			}
 			ether_header *_header_eth = (ether_header*)((char*)packet + link_header_offset);
 			u_int16_t ether_type = htons(_header_eth->ether_type);
 			if(ether_type == 0x8903) { // Cisco FabricPath
 				link_header_offset += 20;
+				if(if_unlikely(caplen < link_header_offset + sizeof(ether_header))) {
+					return(false);
+				}
 				_header_eth = (ether_header*)((char*)packet + link_header_offset);
 				ether_type = htons(_header_eth->ether_type);
 			}
+			const u_int32_t eth_end = link_header_offset + sizeof(ether_header);
+			const u_int32_t rem = caplen - eth_end;
+			u_int32_t ip_offset = 0;
 			switch(ether_type) {
 			case 0x8100:
 				// VLAN tag
-				header_ip_offset = 0;
 				exists_vlan = true;
 				//XXX: this is very ugly hack, please do it right! (it will work for "08 00" which is IPV4 but not for others! (find vlan_header or something)
 				break;
 			case 0x88A8:
 				// IEEE 8021ad
-				header_ip_offset = 4;
-				protocol = htons(*(u_int16_t*)(packet + link_header_offset + sizeof(ether_header) + 2));
+				if(if_unlikely(rem < 4)) {
+					return(false);
+				}
+				ip_offset = 4;
+				protocol = htons(*(u_int16_t*)(packet + eth_end + 2));
 				if(protocol == 0x8100) {
 					// VLAN tag
 					exists_vlan = true;
@@ -350,8 +389,11 @@ bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet,
 				break;
 			case 0x8926:
 				// VN-Tag
-				header_ip_offset = 6;
-				protocol = htons(*(u_int16_t*)(packet + link_header_offset + sizeof(ether_header) + 4));
+				if(if_unlikely(rem < 6)) {
+					return(false);
+				}
+				ip_offset = 6;
+				protocol = htons(*(u_int16_t*)(packet + eth_end + 4));
 				if(protocol == 0x8100) {
 					// VLAN tag
 					exists_vlan = true;
@@ -359,50 +401,67 @@ bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet,
 				break;
 			case 0x8864:
 				// PPPoE
-				if(htons(*(u_int16_t*)(packet + link_header_offset + sizeof(ether_header) + 6)) == 0x0021) { // Point To Point protocol IPv4
+				if(if_unlikely(rem < 8)) {
+					return(false);
+				}
+				if(htons(*(u_int16_t*)(packet + eth_end + 6)) == 0x0021) { // Point To Point protocol IPv4
 					if(header_ppp_o_e) {
-						*header_ppp_o_e = packet + link_header_offset + sizeof(ether_header);
+						*header_ppp_o_e = packet + eth_end;
 					}
-					header_ip_offset = 8;
+					ip_offset = 8;
 					protocol = ETHERTYPE_IP;
 				} else {
-					header_ip_offset = 0;
+					ip_offset = 0;
 					protocol = 0;
 				}
 				break;
 			case 0x8847:
 				// MPLS
-				header_ip_offset = 0;
 				u_int8_t mpls_bottomOfLabelStackFlag;
 				do {
-					mpls_bottomOfLabelStackFlag = *((u_int8_t*)packet + link_header_offset + sizeof(ether_header) + header_ip_offset + 2) & 1;
-					header_ip_offset += 4;
+					if(if_unlikely(rem - ip_offset < 4)) {
+						return(false);
+					}
+					mpls_bottomOfLabelStackFlag = *((u_int8_t*)packet + eth_end + ip_offset + 2) & 1;
+					ip_offset += 4;
 				} while(mpls_bottomOfLabelStackFlag == 0);
 				protocol = ETHERTYPE_IP;
 				break;
 			default:
-				header_ip_offset = 0;
 				protocol = ether_type;
 			}
 			if(exists_vlan) {
 				u_int16_t _protocol;
 				do {
-					vlan = htons(*(u_int16_t*)(packet + link_header_offset + sizeof(ether_header) + header_ip_offset)) & 0xFFF;
-					_protocol = htons(*(u_int16_t*)(packet + link_header_offset + sizeof(ether_header) + header_ip_offset + 2));
-					header_ip_offset += 4;
-				} while(_protocol == 0x8100);
-				if(_protocol == 0x8864 && // PPPoE
-				   htons(*(u_int16_t*)(packet + link_header_offset + sizeof(ether_header) + header_ip_offset + 6)) == 0x0021) { // Point To Point protocol IPv4
-					if(header_ppp_o_e) {
-						*header_ppp_o_e = packet + link_header_offset + header_ip_offset + sizeof(ether_header);
+					if(if_unlikely(rem - ip_offset < 4)) {
+						return(false);
 					}
-					header_ip_offset += 8;
-					protocol = ETHERTYPE_IP;
+					vlan = htons(*(u_int16_t*)(packet + eth_end + ip_offset)) & 0xFFF;
+					_protocol = htons(*(u_int16_t*)(packet + eth_end + ip_offset + 2));
+					ip_offset += 4;
+				} while(_protocol == 0x8100);
+				if(_protocol == 0x8864) { // PPPoE
+					if(if_unlikely(rem - ip_offset < 8)) {
+						return(false);
+					}
+					if(htons(*(u_int16_t*)(packet + eth_end + ip_offset + 6)) == 0x0021) { // Point To Point protocol IPv4
+						if(header_ppp_o_e) {
+							*header_ppp_o_e = packet + eth_end + ip_offset;
+						}
+						ip_offset += 8;
+						protocol = ETHERTYPE_IP;
+					} else {
+						protocol = _protocol;
+					}
 				} else {
 					protocol = _protocol;
 				}
 			}
-			header_ip_offset += link_header_offset + sizeof(ether_header);
+			ip_offset += eth_end;
+			if(if_unlikely(ip_offset >= 0xFFFF)) {
+				return(false);
+			}
+			header_ip_offset = (u_int16_t)ip_offset;
 			if(header_eth) {
 				*header_eth = _header_eth;
 			}
@@ -413,6 +472,9 @@ bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet,
 			protocol = ETHERTYPE_IP;
 			break;
 		case DLT_IEEE802_11_RADIO:
+			if(if_unlikely(caplen < 52)) {
+				return(false);
+			}
 			header_ip_offset = 52;
 			protocol = ETHERTYPE_IP;
 			break;
@@ -422,10 +484,16 @@ bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet,
 			protocol = 0;
 			break;
 		case DLT_NULL:
+			if(if_unlikely(caplen < 4)) {
+				return(false);
+			}
 			header_ip_offset = 4;
 			protocol = ETHERTYPE_IP;
 			break;
 		default:
+			if(bad_dlt) {
+				*bad_dlt = true;
+			}
 			return(false);
 	}
 	return(true);
@@ -434,7 +502,39 @@ bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet,
 #if SNIFFER_INLINE_FUNCTIONS
 inline 
 #endif
-int findNextHeaderIp(iphdr2 *header_ip, unsigned header_ip_offset, u_char *packet, unsigned caplen, u_int8_t *flags) {
+bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet, u_int32_t caplen,
+		      ether_header **header_eth, u_char **header_ppp_o_e,
+		      u_int16_t &header_ip_offset, u_int16_t &protocol, u_int16_t &vlan,
+		      bool *bad_dlt) {
+	if(if_likely(pcapLinklayerHeaderType == DLT_EN10MB && packet && caplen >= sizeof(ether_header))) {
+		ether_header *_header_eth = (ether_header*)packet;
+		if(if_likely(_header_eth->ether_type == htons(ETHERTYPE_IP))) {
+			if(header_eth) {
+				*header_eth = _header_eth;
+			}
+			if(header_ppp_o_e) {
+				*header_ppp_o_e = NULL;
+			}
+			if(bad_dlt) {
+				*bad_dlt = false;
+			}
+			header_ip_offset = sizeof(ether_header);
+			protocol = ETHERTYPE_IP;
+			vlan = VLAN_NOSET;
+			return(true);
+		}
+	}
+	return(parseEtherHeader_slow(pcapLinklayerHeaderType, packet, caplen,
+				     header_eth, header_ppp_o_e,
+				     header_ip_offset, protocol, vlan, bad_dlt));
+}
+
+#if SNIFFER_INLINE_FUNCTIONS
+inline __attribute__((noinline))
+#else
+static __attribute__((noinline))
+#endif
+int findNextHeaderIp_slow(iphdr2 *header_ip, unsigned header_ip_offset, u_char *packet, unsigned caplen, u_int8_t *flags) {
 	extern unsigned opt_udp_port_l2tp;
 	extern unsigned opt_udp_port_tzsp;
 	extern unsigned opt_udp_port_vxlan;
@@ -448,7 +548,7 @@ int findNextHeaderIp(iphdr2 *header_ip, unsigned header_ip_offset, u_char *packe
 	}
 	unsigned ip_caplen = caplen - header_ip_offset;
 	if(ip_caplen < sizeof(iphdr2) ||
-	   (header_ip->version == 6 && VM_IPV6_B && ip_caplen < sizeof(ip6hdr2))) {
+	   (header_ip->version == 6 && VM_IPV6 && ip_caplen < sizeof(ip6hdr2))) {
 		return(0);
 	}
 	u_int8_t raw_proto = 0;
@@ -617,6 +717,58 @@ int findNextHeaderIp(iphdr2 *header_ip, unsigned header_ip_offset, u_char *packe
 	return(rslt_offset);
 }
 
+#if SNIFFER_INLINE_FUNCTIONS
+inline 
+#endif
+int findNextHeaderIp(iphdr2 *header_ip, unsigned header_ip_offset, u_char *packet, unsigned caplen, u_int8_t *flags) {
+	if(if_unlikely(caplen <= header_ip_offset)) {
+		return(0);
+	}
+	unsigned ip_caplen = caplen - header_ip_offset;
+	if(if_unlikely(ip_caplen < sizeof(iphdr2))) {
+		return(0);
+	}
+	if(if_likely(header_ip->version == 4)) {
+		u_int8_t proto = header_ip->_protocol;
+		if(if_likely(proto == IPPROTO_UDP)) {
+			if(if_unlikely(ip_caplen < sizeof(iphdr2) + sizeof(udphdr2))) {
+				return(0);
+			}
+			extern unsigned opt_udp_port_l2tp;
+			extern unsigned opt_udp_port_tzsp;
+			extern unsigned opt_udp_port_vxlan;
+			extern unsigned opt_udp_port_hperm;
+			extern bool opt_audiocodes;
+			extern unsigned opt_udp_port_audiocodes;
+			udphdr2 *udp = (udphdr2*)((char*)header_ip + sizeof(iphdr2));
+			u_int16_t dst = udp->get_dest();
+			u_int16_t src = udp->get_source();
+			if(if_likely(dst != opt_udp_port_vxlan &&
+				     dst != opt_udp_port_tzsp &&
+				     src != opt_udp_port_tzsp &&
+				     dst != opt_udp_port_l2tp &&
+				     dst != opt_udp_port_hperm &&
+				     (!opt_audiocodes || (dst != opt_udp_port_audiocodes && src != opt_udp_port_audiocodes)))) {
+				return(0);
+			}
+		} else if(proto == IPPROTO_TCP) {
+			extern bool opt_audiocodes;
+			extern unsigned opt_tcp_port_audiocodes;
+			if(if_likely(!opt_audiocodes || !opt_tcp_port_audiocodes)) {
+				return(0);
+			}
+		} else if(proto == IPPROTO_ICMP) {
+			extern bool opt_icmp_process_data;
+			if(if_likely(!opt_icmp_process_data)) {
+				return(0);
+			}
+		} else if(proto != IPPROTO_IPIP && proto != IPPROTO_GRE && proto != IPPROTO_ESP) {
+			return(0);
+		}
+	}
+	return(findNextHeaderIp_slow(header_ip, header_ip_offset, packet, caplen, flags));
+}
+
 enum error_type {
 	_na,
 	bad_datalink,
@@ -648,9 +800,10 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 			ppd->pid = (*header_packet)->pid;
 		} else {
 			ppd->pid.clear();
-			if(parseEtherHeader(pcapLinklayerHeaderType, HPP(*header_packet),
+			bool bad_dlt = false;
+			if(parseEtherHeader(pcapLinklayerHeaderType, HPP(*header_packet), HPH(*header_packet)->caplen,
 					    &ppd->header_eth, NULL,
-					    ppd->header_ip_offset, ppd->protocol, ppd->pid.vlan)) {
+					    ppd->header_ip_offset, ppd->protocol, ppd->pid.vlan, &bad_dlt)) {
 				ppd->header_ip_encaps_offset = 0xFFFF;
 				(*header_packet)->detect_headers |= 0x01;
 				(*header_packet)->header_ip_encaps_offset = ppd->header_ip_encaps_offset;
@@ -701,7 +854,8 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					}
 				}
 			} else {
-				pcapProcessEvalError(bad_datalink, *HPH(*header_packet), HPP(*header_packet),
+				ppd->header_ip = NULL;
+				pcapProcessEvalError(bad_dlt ? bad_datalink : bad_ip_length, *HPH(*header_packet), HPP(*header_packet),
 						     ppd, pcapLinklayerHeaderType, pcapDumpHandle, interfaceName);
 				return(0);
 			}
@@ -717,9 +871,10 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 			ppd->pid = pcap_header_plus2->pid;
 		} else {
 			ppd->pid.clear();
-			if(parseEtherHeader(pcapLinklayerHeaderType, packet,
+			bool bad_dlt = false;
+			if(parseEtherHeader(pcapLinklayerHeaderType, packet, pcap_header_plus2->get_caplen(),
 					    &ppd->header_eth, NULL,
-					    ppd->header_ip_offset, ppd->protocol, ppd->pid.vlan)) {
+					    ppd->header_ip_offset, ppd->protocol, ppd->pid.vlan, &bad_dlt)) {
 				ppd->header_ip_encaps_offset = 0xFFFF;
 				pcap_header_plus2->detect_headers |= 0x01;
 				pcap_header_plus2->header_ip_encaps_offset = ppd->header_ip_encaps_offset;
@@ -776,7 +931,8 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					}
 				}
 			} else {
-				pcapProcessEvalError(bad_datalink, pcap_header_plus2, packet,
+				ppd->header_ip = NULL;
+				pcapProcessEvalError(bad_dlt ? bad_datalink : bad_ip_length, pcap_header_plus2, packet,
 						     ppd, pcapLinklayerHeaderType, pcapDumpHandle, interfaceName);
 				pcap_header_plus2->ignore = true;
 				return(0);
@@ -785,17 +941,19 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 	}
 	
 	int is_ip_frag = 0;
+	u_int32_t pkt_caplen = 0;
 	if(ppd->header_ip) {
-		u_int32_t pkt_caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
-		if(pkt_caplen < ppd->header_ip_offset + sizeof(iphdr2) ||
-		   (ppd->header_ip->version == 6 && VM_IPV6_B && pkt_caplen < ppd->header_ip_offset + sizeof(ip6hdr2))) {
+		pkt_caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
+		u_int32_t ip_rem_init = pkt_caplen > ppd->header_ip_offset ? pkt_caplen - ppd->header_ip_offset : 0;
+		if(if_unlikely(ip_rem_init < sizeof(iphdr2) ||
+		   (VM_IPV6 && ppd->header_ip->version == 6 && ip_rem_init < sizeof(ip6hdr2)))) {
 			if(pcap_header_plus2) {
 				pcap_header_plus2->ignore = true;
 			}
 			return(0);
 		}
-		u_int16_t frag_data = ppd->header_ip->get_frag_data(pkt_caplen - ppd->header_ip_offset);
-		if(ppd->header_ip->is_more_frag(frag_data) || ppd->header_ip->get_frag_offset(frag_data)) {
+		u_int16_t frag_data = ppd->header_ip->get_frag_data(ip_rem_init);
+		if(if_unlikely(ppd->header_ip->is_more_frag(frag_data) || ppd->header_ip->get_frag_offset(frag_data))) {
 			is_ip_frag = 1;
 			if((ppf & ppf_defrag) && opt_udpfrag) {
 				if(ppd->header_ip->get_tot_len() + ppd->header_ip_offset > HPH(*header_packet)->caplen) {
@@ -817,6 +975,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				// packet is fragmented
 				if(ppd->get_ip_defrag()->defrag(ppd->header_ip, header_packet, NULL, 0, pushToStack_queue_index) > 0) {
 					// packets are reassembled
+					pkt_caplen = HPH(*header_packet)->caplen;
 					ppd->header_ip = (iphdr2*)(HPP(*header_packet) + ppd->header_ip_offset);
 					ppd->pid.flags |= FLAG_FRAGMENTED;
 					if(sverb.defrag) {
@@ -831,15 +990,14 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 			}
 		}
 		bool skip_headers_ip = false;
-		u_int32_t esp_caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
-		if(opt_esp_decrypt &&
-		   esp_caplen >= ppd->header_ip_offset + sizeof(iphdr2) &&
-		   ppd->header_ip->_get_protocol(esp_caplen - ppd->header_ip_offset) == IPPROTO_ESP) {
+		if(if_unlikely(opt_esp_decrypt &&
+		   pkt_caplen >= ppd->header_ip_offset + sizeof(iphdr2) &&
+		   ppd->header_ip->_get_protocol(pkt_caplen - ppd->header_ip_offset) == IPPROTO_ESP)) {
 			extern PcapQueue_outputThread *pcapQueueQ_outThread_esp;
 			if(!pcapQueueQ_outThread_esp &&
-			   esp_decrypt_packet(ppd->header_ip, esp_caplen - ppd->header_ip_offset)) {
+			   esp_decrypt_packet(ppd->header_ip, pkt_caplen - ppd->header_ip_offset)) {
 				unsigned esp_caplen_new = ppd->header_ip_offset + ppd->header_ip->get_tot_len();
-				if(esp_caplen_new <= esp_caplen) {
+				if(esp_caplen_new <= pkt_caplen) {
 					if(header_packet) {
 						HPH(*header_packet)->caplen = esp_caplen_new;
 						HPH(*header_packet)->len = esp_caplen_new;
@@ -847,11 +1005,11 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 						pcap_header_plus2->set_caplen(esp_caplen_new);
 						pcap_header_plus2->set_len(esp_caplen_new);
 					}
-					esp_caplen = esp_caplen_new;
+					pkt_caplen = esp_caplen_new;
 				}
 			}
-			skip_headers_ip = esp_caplen >= ppd->header_ip_offset + sizeof(iphdr2) &&
-					  ppd->header_ip->_get_protocol(esp_caplen - ppd->header_ip_offset) == IPPROTO_ESP;
+			skip_headers_ip = pkt_caplen >= ppd->header_ip_offset + sizeof(iphdr2) &&
+					  ppd->header_ip->_get_protocol(pkt_caplen - ppd->header_ip_offset) == IPPROTO_ESP;
 			if(skip_headers_ip &&
 			   ppd->header_ip_encaps_offset == 0xFFFF &&
 			   !opt_save_ip_from_encaps_ipheader_only_gre) {
@@ -862,18 +1020,16 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 		unsigned headers_ip_offset[20];
 		while(!skip_headers_ip &&
 		      headers_ip_counter < sizeof(headers_ip_offset) / sizeof(headers_ip_offset[0]) - 1) {
-			headers_ip_offset[headers_ip_counter] = ppd->header_ip_offset;
-			++headers_ip_counter;
 			if(ppd->header_ip_encaps_offset == 0xFFFF &&
 			   (!opt_save_ip_from_encaps_ipheader_only_gre || 
-			    ppd->header_ip->get_protocol((header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen()) - ppd->header_ip_offset) == IPPROTO_GRE)) {
+			    ppd->header_ip->get_protocol(pkt_caplen - ppd->header_ip_offset) == IPPROTO_GRE)) {
 				ppd->header_ip_encaps_offset = ppd->header_ip_offset;
 			}
 			int next_header_ip_offset = findNextHeaderIp(ppd->header_ip, ppd->header_ip_offset,
 								     header_packet ? HPP(*header_packet) : packet,
-								     header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen(),
+								     pkt_caplen,
 								     &ppd->pid.flags);
-			if(next_header_ip_offset == 0) {
+			if(if_likely(next_header_ip_offset == 0)) {
 				break;
 			} else if(next_header_ip_offset < 0) {
 				if(ppf & ppf_returnZeroInCheckData) {
@@ -886,12 +1042,13 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					break;
 				}
 			} else {
-				u_int32_t cur_caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
+				headers_ip_offset[headers_ip_counter] = ppd->header_ip_offset;
+				++headers_ip_counter;
 				u_int32_t new_offset = (u_int32_t)ppd->header_ip_offset + (u_int32_t)next_header_ip_offset;
-				iphdr2 *next_header_ip = (new_offset < 0xFFFF && new_offset <= cur_caplen && cur_caplen - new_offset >= sizeof(iphdr2)) ?
+				iphdr2 *next_header_ip = (new_offset < 0xFFFF && new_offset <= pkt_caplen && pkt_caplen - new_offset >= sizeof(iphdr2)) ?
 							 (iphdr2*)((u_char*)ppd->header_ip + next_header_ip_offset) : NULL;
 				if(!next_header_ip ||
-				   !(next_header_ip->version == 4 || (next_header_ip->version == 6 && VM_IPV6_B && cur_caplen - new_offset >= sizeof(ip6hdr2)))) {
+				   !(next_header_ip->version == 4 || (next_header_ip->version == 6 && VM_IPV6_B && pkt_caplen - new_offset >= sizeof(ip6hdr2)))) {
 					if(ppf & ppf_returnZeroInCheckData) {
 						if(pcap_header_plus2) {
 							pcap_header_plus2->ignore = true;
@@ -904,9 +1061,8 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				ppd->header_ip = next_header_ip;
 				ppd->header_ip_offset = (u_int16_t)new_offset;
 			}
-			u_int32_t cur_caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
-			u_int16_t frag_data = ppd->header_ip->get_frag_data(cur_caplen - ppd->header_ip_offset);
-			if(ppd->header_ip->is_more_frag(frag_data) || ppd->header_ip->get_frag_offset(frag_data)) {
+			u_int16_t frag_data = ppd->header_ip->get_frag_data(pkt_caplen - ppd->header_ip_offset);
+			if(if_unlikely(ppd->header_ip->is_more_frag(frag_data) || ppd->header_ip->get_frag_offset(frag_data))) {
 				is_ip_frag = 1;
 				if((ppf & ppf_defrag) && opt_udpfrag) {
 					if(ppd->header_ip->get_tot_len() + ppd->header_ip_offset > HPH(*header_packet)->caplen) {
@@ -925,6 +1081,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 						return(0);
 					}
 					if(ppd->get_ip_defrag()->defrag(ppd->header_ip, header_packet, NULL, 0, pushToStack_queue_index) > 0) {
+						pkt_caplen = HPH(*header_packet)->caplen;
 						ppd->header_ip = (iphdr2*)(HPP(*header_packet) + ppd->header_ip_offset);
 						ppd->header_ip->clear_frag_data();
 						for(unsigned i = 0; i < headers_ip_counter; i++) {
@@ -988,16 +1145,13 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				   (ppf & (ppf_calcMD5 | ppf_dedup | ppf_returnZeroInCheckData)) ||
 				   opt_esp_decrypt;
 	if(need_l4_parse && !((ppf & ppf_defragInPQout) && is_ip_frag == 1)) {
-		u_int32_t caplen;
 		if(header_packet) {
-			caplen = HPH(*header_packet)->caplen;
 			packet = HPP(*header_packet);
-		} else {
-			caplen = pcap_header_plus2->get_caplen();
 		}
 		if(ppd->header_ip) {
-			if(caplen < ppd->header_ip_offset + sizeof(iphdr2) ||
-			   (ppd->header_ip->version == 6 && VM_IPV6_B && caplen < ppd->header_ip_offset + sizeof(ip6hdr2))) {
+			u_int32_t caplen = pkt_caplen;
+			if(if_unlikely(caplen < ppd->header_ip_offset + sizeof(iphdr2) ||
+			   (VM_IPV6 && ppd->header_ip->version == 6 && caplen < ppd->header_ip_offset + sizeof(ip6hdr2)))) {
 				if(pcap_header_plus2) {
 					pcap_header_plus2->ignore = true;
 				}
@@ -1008,13 +1162,16 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 			u_int8_t raw_proto = 0;
 			u_int16_t ip_hdr_size = ppd->header_ip->get_hdr_size(&raw_proto, ip_rem);
 			extern PcapQueue_outputThread *pcapQueueQ_outThread_esp;
-			bool esp_to_decrypt = opt_esp_decrypt && pcapQueueQ_outThread_esp &&
-					      raw_proto == IPPROTO_ESP;
+			bool esp_to_decrypt = if_unlikely(opt_esp_decrypt && pcapQueueQ_outThread_esp &&
+					      raw_proto == IPPROTO_ESP);
 			u_int8_t protocol = esp_to_decrypt ?
 					     IPPROTO_ESP :
 					     (if_likely(raw_proto != IPPROTO_ESP) ? raw_proto : ppd->header_ip->get_protocol(ip_rem));
-			if (protocol == IPPROTO_UDP) {
-				if(ip_hdr_size == (u_int16_t)-1 || ip_rem < ip_hdr_size + sizeof(udphdr2)) {
+			u_int32_t ip_tot_len = ppd->header_ip->get_tot_len();
+			bool unspec_tot_len = if_unlikely(ip_tot_len == 0) ? (ppd->header_ip->version == 4) :
+					      (VM_IPV6 && if_unlikely(ip_tot_len == sizeof(ip6hdr2)) && ppd->header_ip->version == 6 && raw_proto != IPPROTO_ESP);
+			if (if_likely(protocol == IPPROTO_UDP)) {
+				if(if_unlikely(ip_hdr_size == (u_int16_t)-1 || ip_rem < ip_hdr_size + sizeof(udphdr2))) {
 					if(pcap_header_plus2) {
 						pcap_header_plus2->ignore = true;
 					}
@@ -1022,7 +1179,14 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				}
 				// prepare packet pointers 
 				ppd->header_udp = (udphdr2*) ((char*) ppd->header_ip + ip_hdr_size);
-				ppd->datalen = get_udp_data_len(ppd->header_ip, ppd->header_udp, &ppd->data, packet, caplen);
+				ppd->data = (char*) ppd->header_udp + sizeof(udphdr2);
+				unsigned cap_rem = ip_rem - ip_hdr_size - sizeof(udphdr2);
+				u_int16_t ip_footer_size = if_unlikely(raw_proto == IPPROTO_ESP) ? ppd->header_ip->get_footer_size(raw_proto, ip_rem) : 0;
+				u_int32_t hdr_total = (u_int32_t)ip_hdr_size + (u_int32_t)ip_footer_size + sizeof(udphdr2);
+				unsigned tot_rem = if_unlikely(unspec_tot_len) ? cap_rem : (ip_tot_len > hdr_total ? (unsigned)(ip_tot_len - hdr_total) : 0);
+				u_int16_t udp_len = ntohs(ppd->header_udp->len);
+				unsigned udp_rem = if_unlikely(!udp_len) ? cap_rem : (udp_len > sizeof(udphdr2) ? (unsigned)(udp_len - sizeof(udphdr2)) : 0);
+				ppd->datalen = (int32_t)MIN(tot_rem, MIN(udp_rem, cap_rem));
 				ppd->flags.init();
 				ppd->flags.set_ss7(opt_enable_ss7 && (ss7_rudp_portmatrix[ppd->header_udp->get_source()] || ss7_rudp_portmatrix[ppd->header_udp->get_dest()]));
 			} else if (protocol == IPPROTO_TCP) {
@@ -1087,6 +1251,8 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				ppd->datalen = get_sctp_data_len(ppd->header_ip, &ppd->data, packet, caplen);
 			} else {
 				//packet is not UDP and is not TCP, we are not interested, go to the next packet (but if ipaccount is enabled, do not skip IP
+				ppd->flags.init();
+				ppd->header_tcp = NULL;
 				ppd->datalen = 0;
 				if(!esp_to_decrypt && !opt_ipaccount && !DEBUG_ALL_PACKETS && (ppf & ppf_returnZeroInCheckData)) {
 					//cout << "pcapProcess exit 006 / protocol: " << (int)ppd->header_ip->protocol << endl;
@@ -1119,21 +1285,31 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				}
 				return(0);
 			}
-			if(caplen > ((u_char*)ppd->header_ip - packet) &&
-			   (caplen - ((u_char*)ppd->header_ip - packet)) > ppd->header_ip->get_tot_len()) {
-				ppd->traillen = (caplen - ((u_char*)ppd->header_ip - packet)) - ppd->header_ip->get_tot_len();
+			if(!unspec_tot_len && ip_rem > ip_tot_len) {
+				ppd->traillen = (int32_t)(ip_rem - ip_tot_len);
 			} else {
 				ppd->traillen = 0;
 			}
 		} else if(opt_enable_ss7) {
+			u_int32_t caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
 			ppd->flags.init();
 			ppd->flags.set_ss7(true);
 			ppd->data = (char*)packet;
 			ppd->datalen = caplen;
+			ppd->traillen = 0;
+		} else {
+			ppd->flags.init();
+			ppd->header_tcp = NULL;
+			ppd->data = NULL;
+			ppd->datalen = 0;
+			ppd->traillen = 0;
 		}
-	} else {
+	} else if(need_l4_parse) {
+		ppd->flags.init();
+		ppd->header_tcp = NULL;
 		ppd->data = NULL;
 		ppd->datalen = 0;
+		ppd->traillen = 0;
 	}
 
 	#ifdef DEDUP_DEBUG
@@ -1198,7 +1374,12 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				#endif
 				if((ppf & ppf_defragInPQout) && is_ip_frag == 1) {
 					u_int32_t caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
-					int data_dedup_size = MIN(caplen - ppd->header_ip_offset, ppd->header_ip->get_tot_len());
+					u_int32_t ip_tot_len = ppd->header_ip->get_tot_len();
+					bool unspec_tot_len = (ppd->header_ip->version == 4 && ip_tot_len == 0) ||
+							      (ppd->header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2));
+					int data_dedup_size = caplen > ppd->header_ip_offset ?
+							      (unspec_tot_len ? (int)(caplen - ppd->header_ip_offset) :
+										(int)MIN(caplen - ppd->header_ip_offset, ip_tot_len)) : 0;
 					if(data_dedup_size < 0 || data_dedup_size > 0xFFFFF) {
 						if(pcap_header_plus2) {
 							pcap_header_plus2->ignore = true;
@@ -1212,7 +1393,11 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					}
 					#endif
 				} else if(opt_dup_check_ipheader == 1) {
-					int data_dedup_size = MIN(ppd->datalen + (ppd->data - (char*)ppd->header_ip), ppd->header_ip->get_tot_len());
+					u_int32_t ip_tot_len = ppd->header_ip->get_tot_len();
+					bool unspec_tot_len = (ppd->header_ip->version == 4 && ip_tot_len == 0) ||
+							      (ppd->header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2));
+					int pkt_ip_len = ppd->datalen + (ppd->data - (char*)ppd->header_ip);
+					int data_dedup_size = unspec_tot_len ? pkt_ip_len : MIN(pkt_ip_len, (int)ip_tot_len);
 					if(data_dedup_size < 0 || data_dedup_size > 0xFFFFF) {
 						if(pcap_header_plus2) {
 							pcap_header_plus2->ignore = true;
@@ -1237,7 +1422,11 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 						return(0);
 					}
 					u_char *data_dedup = (u_char*)ppd->header_ip;
-					int data_dedup_size = MIN(ppd->datalen + (ppd->data - (char*)ppd->header_ip), ppd->header_ip->get_tot_len());
+					u_int32_t ip_tot_len = ppd->header_ip->get_tot_len();
+					bool unspec_tot_len = (ppd->header_ip->version == 4 && ip_tot_len == 0) ||
+							      (ppd->header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2));
+					int pkt_ip_len = ppd->datalen + (ppd->data - (char*)ppd->header_ip);
+					int data_dedup_size = unspec_tot_len ? pkt_ip_len : MIN(pkt_ip_len, (int)ip_tot_len);
 					if(data_dedup_size > header_ip_size) {
 						data_dedup += header_ip_size;
 						data_dedup_size -= header_ip_size;

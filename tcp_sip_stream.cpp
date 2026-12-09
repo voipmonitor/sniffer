@@ -1289,7 +1289,7 @@ void TcpSipStreamEngine::push(pcap_pkthdr *header, iphdr2 *header_ip, u_char *pa
 		link->sensor_ip = sensor_ip;
 		link->pid = pid;
 		u_int16_t h_ip_off = 0, h_proto = 0, h_vlan = 0;
-		if(parseEtherHeader(dlt, packet, NULL, NULL, h_ip_off, h_proto, h_vlan) &&
+		if(parseEtherHeader(dlt, packet, header->caplen, NULL, NULL, h_ip_off, h_proto, h_vlan) &&
 		   h_ip_off > 0 && h_ip_off < 50) {
 			link->eth_header_len = h_ip_off;
 			memcpy(link->eth_header, packet, h_ip_off);

@@ -734,7 +734,7 @@ public:
 	TcpReassemblyLink(class TcpReassembly *reassembly,
 			  vmIP ip_src, vmIP ip_dst, 
 			  vmPort port_src, vmPort port_dst,
-			  u_char *packet, iphdr2 *header_ip,
+			  u_char *packet, u_int32_t caplen, iphdr2 *header_ip,
 			  u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
 			  void *uData, void *uData2) {
 		this->reassembly = reassembly;
@@ -767,7 +767,7 @@ public:
 		this->ethHeader = NULL;
 		this->ethHeaderLength = 0;
 		if(packet && header_ip) {
-			this->createEthHeader(packet, dlt);
+			this->createEthHeader(packet, caplen, dlt);
 		}
 		this->handle_index = handle_index;
 		this->dlt = dlt;
@@ -1005,7 +1005,7 @@ private:
 	void setLastSeq(TcpReassemblyStream::eDirection direction, 
 			u_int32_t lastSeq);
 	void switchDirection();
-	void createEthHeader(u_char *packet, int dlt);
+	void createEthHeader(u_char *packet, u_int32_t caplen, int dlt);
 	void extCleanup(int id, bool all);
 private:
 	TcpReassembly *reassembly;
@@ -1303,15 +1303,19 @@ public:
 			}
 			ip_footer_size = header_ip->get_footer_size(proto);
 		}
-		if(ip_tot_len < (u_int32_t)ip_hdr_size + ip_footer_size + tcp_hdr_size) {
-			return(false);
-		}
-		u_int32_t tcp_data_length = ip_tot_len - ip_hdr_size - ip_footer_size - tcp_hdr_size;
-		if(datalen > tcp_data_length) {
-			datalen = tcp_data_length;
-		}
-		if(datacaplen > tcp_data_length) {
-			datacaplen = tcp_data_length;
+		bool unspec_tot_len = (header_ip->version == 4 && ip_tot_len == 0 && proto != IPPROTO_ESP) ||
+				      (header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2) && proto != IPPROTO_ESP);
+		if(!unspec_tot_len) {
+			if(ip_tot_len < (u_int32_t)ip_hdr_size + ip_footer_size + tcp_hdr_size) {
+				return(false);
+			}
+			u_int32_t tcp_data_length = ip_tot_len - ip_hdr_size - ip_footer_size - tcp_hdr_size;
+			if(datalen > tcp_data_length) {
+				datalen = tcp_data_length;
+			}
+			if(datacaplen > tcp_data_length) {
+				datacaplen = tcp_data_length;
+			}
 		}
 		*header_tcp_out = tcp_ptr;
 		*data_out = data;

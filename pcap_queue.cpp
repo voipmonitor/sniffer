@@ -4010,7 +4010,7 @@ checkProtocol:
 }
 
 bool PcapQueue_readFromInterface_base::check_protocol(pcap_pkthdr* header, u_char* packet, sCheckProtocolData *checkProtocolData) {
-	if(parseEtherHeader(pcapLinklayerHeaderType, packet,
+	if(parseEtherHeader(pcapLinklayerHeaderType, packet, header->caplen,
 			    &checkProtocolData->header_eth, NULL,
 			    checkProtocolData->header_ip_offset, checkProtocolData->protocol, checkProtocolData->vlan)) {
 		if((checkProtocolData->protocol == ETHERTYPE_IP ||
@@ -6475,7 +6475,7 @@ bool PcapQueue_readFromInterfaceThread::dpdk_check_block(pcap_dispatch_data *dd,
 		u_int16_t header_ip_offset;
 		u_int16_t protocol;
 		u_int16_t vlan;
-		if(!parseEtherHeader(dd->block->dlink, dd->block->get_packet(i),
+		if(!parseEtherHeader(dd->block->dlink, dd->block->get_packet(i), caplen,
 				     &eth, NULL,
 				     header_ip_offset, protocol, vlan) ||
 		   !eth ||
@@ -12029,7 +12029,7 @@ bool PcapQueue_outputThread::processDefrag_defrag(sHeaderPacketPQout *hp, int fd
 		u_int16_t header_ip_offset = 0;
 		u_int16_t protocol;
 		u_int16_t vlan;
-		if(parseEtherHeader(hp->dlt, hp->packet,
+		if(parseEtherHeader(hp->dlt, hp->packet, caplen,
 				    NULL, NULL,
 				    header_ip_offset, protocol, vlan) &&
 		   (protocol == ETHERTYPE_IP || (VM_IPV6_B && protocol == ETHERTYPE_IPV6))) {
@@ -12316,7 +12316,11 @@ void PcapQueue_outputThread::processDedup(sHeaderPacketPQout *hp) {
 						header_udp_set_orig = true;
 					}
 					if(opt_dup_check_ipheader == 1) {
-						int data_dedup_size = MIN((int)(datalen + (data - (char*)header_ip)), (int)header_ip->get_tot_len());
+						u_int32_t ip_tot_len = header_ip->get_tot_len();
+						bool unspec_tot_len = (header_ip->version == 4 && ip_tot_len == 0) ||
+								      (header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2));
+						int pkt_ip_len = (int)(datalen + (data - (char*)header_ip));
+						int data_dedup_size = unspec_tot_len ? pkt_ip_len : MIN(pkt_ip_len, (int)ip_tot_len);
 						if(data_dedup_size < 0 || data_dedup_size > 0xFFFFF || (u_int32_t)data_dedup_size > ip_rem) {
 							if(header_ip_set_orig) {
 								header_ip->set_ttl(header_ip_ttl_orig);
@@ -12337,7 +12341,11 @@ void PcapQueue_outputThread::processDedup(sHeaderPacketPQout *hp) {
 					} else if(opt_dup_check_ipheader == 2) {
 						u_int16_t header_ip_size = header_ip->get_hdr_size();
 						u_char *data_dedup = (u_char*)header_ip;
-						int data_dedup_size = MIN((int)(datalen + (data - (char*)header_ip)), (int)header_ip->get_tot_len());
+						u_int32_t ip_tot_len = header_ip->get_tot_len();
+						bool unspec_tot_len = (header_ip->version == 4 && ip_tot_len == 0) ||
+								      (header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2));
+						int pkt_ip_len = (int)(datalen + (data - (char*)header_ip));
+						int data_dedup_size = unspec_tot_len ? pkt_ip_len : MIN(pkt_ip_len, (int)ip_tot_len);
 						if(data_dedup_size > header_ip_size) {
 							data_dedup += header_ip_size;
 							data_dedup_size -= header_ip_size;

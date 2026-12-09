@@ -5,26 +5,35 @@
 
 
 u_char *cWebSocketHeader::decodeData(bool *allocData, unsigned dataLength) {
+	if(!isHeaderSizeOk()) {
+		*allocData = false;
+		return(NULL);
+	}
+	u_int64_t hdrLen = getHeaderLength();
+	u_int64_t dataLengthMax = getDataLength();
 	if(isMask()) {
+		u_int64_t decodeLen = 0;
 		if(dataLength) {
-			if(dataLength > getHeaderLength()) {
-				dataLength -= getHeaderLength();
-				unsigned dataLengthMax = getDataLength();
-				if(dataLength > dataLengthMax) {
-					dataLength = dataLengthMax;
-				}
+			unsigned avail = min(dataLength, size);
+			if(avail > hdrLen) {
+				decodeLen = min((u_int64_t)(avail - hdrLen), dataLengthMax);
 			} else {
 				*allocData = false;
 				return(NULL);
 			}
 		} else {
-			dataLength = getDataLength();
+			if(size >= hdrLen && dataLengthMax <= (u_int64_t)(size - hdrLen)) {
+				decodeLen = dataLengthMax;
+			} else {
+				*allocData = false;
+				return(NULL);
+			}
 		}
-		if(dataLength > 0 && dataLength <= 0xFFFF) {
+		if(decodeLen > 0 && decodeLen <= 0xFFFF) {
 			*allocData = true;
-			u_char *data = new FILE_LINE(0) u_char[dataLength];
-			memcpy(data, getData(), dataLength);
-			xorData(data, dataLength, (const char*)getMask(), 4, 0);
+			u_char *data = new FILE_LINE(0) u_char[decodeLen];
+			memcpy(data, getData(), decodeLen);
+			xorData(data, decodeLen, (const char*)getMask(), 4, 0);
 			return(data);
 		} else {
 			*allocData = false;
@@ -32,6 +41,16 @@ u_char *cWebSocketHeader::decodeData(bool *allocData, unsigned dataLength) {
 		}
 	} else {
 		*allocData = false;
+		if(dataLength) {
+			unsigned avail = min(dataLength, size);
+			if(avail <= hdrLen || !dataLengthMax) {
+				return(NULL);
+			}
+		} else {
+			if(dataLengthMax > (u_int64_t)(size - hdrLen)) {
+				return(NULL);
+			}
+		}
 		return(getData());
 	}
 }

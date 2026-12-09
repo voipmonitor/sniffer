@@ -282,6 +282,20 @@ sSipRtpSync::sSipRtpSync()
 	slots[1u & RING_MASK].pending = 1; // sentinel +1 keeps open_seq > 0 until sealed
 }
 
+void sSipRtpSync::reset() {
+	_seal_lock.lock(0);
+	_advance_lock.lock(0);
+	open_seq = 1;
+	last_sealed_seq = 0;
+	open_has_sip = 0;
+	completed_seq = 0;
+	rtp_wait_target = NULL;
+	memset((void*)slots, 0, sizeof(slots));
+	slots[1u & RING_MASK].pending = 1;
+	_advance_lock.unlock();
+	_seal_lock.unlock();
+}
+
 u_int32_t sSipRtpSync::acquire_packet() {
 	_seal_lock.lock(0);
 	u_int32_t seq = open_seq;
@@ -377,6 +391,31 @@ sSipRtpSync::~sSipRtpSync() {
 			tables[i] = NULL;
 		}
 	}
+}
+
+void sSipRtpSync::reset() {
+	_seal_lock.lock(0);
+	_advance_lock.lock(0);
+	for(unsigned i = 1; i < MAX_RING_GENS; i++) {
+		if(tables[i]) {
+			free(tables[i]);
+			tables[i] = NULL;
+		}
+		gen_start_raw[i] = 0;
+	}
+	tables[0] = init_slots;
+	gen_start_raw[0] = 1u;
+	open_seq = make_seq(0, 1);
+	last_sealed_seq = 0;
+	open_has_sip = 0;
+	open_gen = 0;
+	completed_seq = 0;
+	completed_gen = 0;
+	rtp_wait_target = NULL;
+	memset((void*)init_slots, 0, sizeof(init_slots));
+	init_slots[1u & (INIT_RING_SIZE - 1u)].pending = 1;
+	_advance_lock.unlock();
+	_seal_lock.unlock();
 }
 
 sSipRtpSync::sSlot *sSipRtpSync::alloc_next_gen_locked(unsigned next_gen, u_int32_t start_raw) {
@@ -845,17 +884,18 @@ inline void save_packet_sql(Call *call, packet_s_process *packetS, int uid,
 			enable_base64 = true;
 		}
 	}
-	strcat(query_buff, ", data = ");
+	string query_str(query_buff);
+	query_str += ", data = ";
 	if(enable_base64) {
-		strcat(query_buff, "concat('#', from_base64('");
-		_base64_encode((unsigned char*)mpacket, savePacketLenWithHeaders, query_buff + strlen(query_buff));
-		strcat(query_buff, "'), '#')");
+		query_str += "concat('#', from_base64('";
+		query_str += base64_encode((unsigned char*)mpacket, savePacketLenWithHeaders);
+		query_str += "'), '#')";
 	} else {
-		strcat(query_buff, "_latin1'#");
-		_sqlEscapeString(mpacket, savePacketLenWithHeaders, query_buff + strlen(query_buff), NULL);
-		strcat(query_buff, "#'");
+		query_str += "_latin1'#";
+		query_str += _sqlEscapeString(mpacket, savePacketLenWithHeaders, NULL);
+		query_str += "#'";
 	}
-	sqlStore->query_lock(MYSQL_ADD_QUERY_END(string(query_buff)), STORE_PROC_ID_SAVE_PACKET_SQL, 0);
+	sqlStore->query_lock(MYSQL_ADD_QUERY_END(query_str), STORE_PROC_ID_SAVE_PACKET_SQL, 0);
 }
 
 
@@ -1082,7 +1122,7 @@ void save_live_packet(packet_s_process *packetS, pcap_pkthdr *header = NULL, u_c
 					ws_data = ws.decodeData(&ws_alloc, sip_data_len);
 					if(ws_data) {
 						sip_data = ws_data;
-						sip_data_len = ws.getDataLength();
+						sip_data_len = min((u_int64_t)(sip_data_len - ws.getHeaderLength()), ws.getDataLength());
 					} else {
 						sip_data = NULL;
 					}
@@ -1227,16 +1267,21 @@ void save_packet(Call *call, packet_s_process *packetS, int type, u_int8_t force
 							}
 						}
 						if(pointToBeginContent) {
-							int contentLengthOrig = atoi(pointToModifyContLength);
+							char origBuf[32];
+							unsigned origLen = MIN(l, sizeof(origBuf) - 1);
+							memcpy(origBuf, pointToModifyContLength, origLen);
+							origBuf[origLen] = '\0';
+							int contentLengthOrig = atoi(origBuf);
 							int contentLengthNew = packetLen - (pointToBeginContent - (char*)packet);
 							if(contentLengthNew > 0 && contentLengthOrig != contentLengthNew) {
 								char contLengthStr[20];
 								snprintf(contLengthStr, sizeof(contLengthStr), "%i", contentLengthNew);
-								memcpy(pointToModifyContLength, contLengthStr, strlen(contLengthStr));
-								char *pointToEndModifyContLength = pointToModifyContLength + strlen(contLengthStr);
-								while(*pointToEndModifyContLength != CR_CHAR && *pointToEndModifyContLength != LF_CHAR) {
-									*pointToEndModifyContLength = ' ';
-									++pointToEndModifyContLength;
+								size_t newLen = strlen(contLengthStr);
+								if(newLen <= l) {
+									memcpy(pointToModifyContLength, contLengthStr, newLen);
+									for(size_t i = newLen; i < l; i++) {
+										pointToModifyContLength[i] = ' ';
+									}
 								}
 							}
 						}
@@ -1270,7 +1315,7 @@ void save_packet(Call *call, packet_s_process *packetS, int type, u_int8_t force
 				ws_data = ws.decodeData(&ws_alloc, sip_data_len);
 				if(ws_data) {
 					sip_data = ws_data;
-					sip_data_len = ws.getDataLength();
+					sip_data_len = min((u_int64_t)(sip_data_len - ws.getHeaderLength()), ws.getDataLength());
 				} else {
 					sip_data = NULL;
 				}
@@ -1447,28 +1492,23 @@ void save_packet(Call *call, packet_s *packetS, int type, u_int8_t forceVirtualU
 ParsePacket _parse_packet_global_process_packet;
 
 int check_sip(char *data, unsigned long len, ParsePacket::ppContentsX *parseContents, bool isTcp) {
+	u_char *ws_data = NULL;
+	bool allocData = false;
 	if(check_websocket(data, len, isTcp ? cWebSocketHeader::_chdst_na : cWebSocketHeader::_chdst_ge_limit)) {
 		cWebSocketHeader ws((u_char*)data, len);
 		if(len > ws.getHeaderLength()) {
-			bool allocData;
-			u_char *ws_data = ws.decodeData(&allocData, len);
+			ws_data = ws.decodeData(&allocData, len);
 			if(!ws_data) {
 				return(0);
 			}
-			int rslt = check_sip((char*)ws_data,
-					     isTcp ?
-					      min((u_int64_t)(len - ws.getHeaderLength()),
-						  ws.getDataLength()) :
-					      ws.getDataLength(),
-					     parseContents, isTcp);
-			if(allocData) {
-				delete [] ws_data;
-			}
-			return(rslt);
+			data = (char*)ws_data;
+			len = min((u_int64_t)(len - ws.getHeaderLength()),
+				  ws.getDataLength());
 		} else {
 			return(0);
 		}
 	}
+	int rslt = 0;
 	while(isTcp && len >= 13) {
 		if(data[0] == CR_CHAR && data[1] == LF_CHAR) {
 			data += 2;
@@ -1480,17 +1520,25 @@ int check_sip(char *data, unsigned long len, ParsePacket::ppContentsX *parseCont
 			break;
 		}
 	}
-	if(len < 11) {
-		return(0);
+	if(len >= 11) {
+		if(parseContents && parseContents->getParseData() == data) {
+			rslt = parseContents->isSip();
+		} else {
+			rslt = parse_sip_method(data, len, true, NULL) > 0;
+		}
 	}
-	if(parseContents && parseContents->getParseData() == data) {
-		return(parseContents->isSip());
+	if(allocData) {
+		delete [] ws_data;
 	}
-	return(parse_sip_method(data, len, true, NULL) > 0);
+	return(rslt);
 }
 
 inline char * _gettag(const void *ptr, unsigned long len,
 		      const char *tag, unsigned long *gettaglen) {
+	if(!ptr || !len) {
+		*gettaglen = 0;
+		return(NULL);
+	}
 	char endChar = ((char*)ptr)[len - 1];
 	((char*)ptr)[len - 1] = 0;
 	char *tagPtr = strcasestr((char*)ptr, tag);
@@ -2448,6 +2496,9 @@ fail_exit:
 }
 
 int get_sip_via_ip_hostname(packet_s_process *packetS, char *ip_hostname, unsigned int ip_hostname_len){
+	if (!ip_hostname_len) {
+		return 1;
+	}
 	unsigned long via_tag_len;
 	char *p1, *p2;
 	int len;
@@ -2462,7 +2513,7 @@ int get_sip_via_ip_hostname(packet_s_process *packetS, char *ip_hostname, unsign
 	if (!(p2 = (char*)memmem(p1, (via_tag_len - (p1 - via_tag)), ":", 1))) {
 		goto fail_exit;
 	}
-	len = (p2 - p1 > ip_hostname_len) ? ip_hostname_len : p2 - p1;
+	len = (p2 - p1 > (ptrdiff_t)(ip_hostname_len - 1)) ? (int)(ip_hostname_len - 1) : (int)(p2 - p1);
 	memcpy(ip_hostname, p1, len);
 	*(ip_hostname + len) = '\0';
 	return 0;
@@ -2708,12 +2759,13 @@ int get_rtpmap_from_sdp(char *sdp_text, unsigned long len, bool is_video, RTPMAP
 			if(codec == PAYLOAD_ILBC || (codec >= PAYLOAD_G72218 && codec <= PAYLOAD_G722148)) {
 				char tagFmtpWithPayload[100];
 				snprintf(tagFmtpWithPayload, sizeof(tagFmtpWithPayload), "a=fmtp:%i", payload);
-				char *s = _gettag(sdp_text, len, tagFmtpWithPayload , &l);
+				unsigned long l_fmtp = 0;
+				char *s = _gettag(sdp_text, len, tagFmtpWithPayload , &l_fmtp);
 				if(codec == PAYLOAD_ILBC) {
-					rtpmap[i].frame_size = s && strncasestr(s, "mode=20", l) ? 20 : 30;
+					rtpmap[i].frame_size = s && l_fmtp >= 7 && strncasestr(s, "mode=20", l_fmtp) ? 20 : 30;
 				} else {
 					if(s) {
-						s = _gettag(s, len - (s - sdp_text), "bitrate=", &l);
+						s = _gettag(s, len - (s - sdp_text), "bitrate=", &l_fmtp);
 						if(s) {
 							rtpmap[i].bit_rate = atoi(s);
 						}
@@ -2736,8 +2788,8 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 	unsigned long l;
 	char *s;
 
-	if(!sdp_text_len) {
-		sdp_text_len = strlen(sdp_text);
+	if(!sdp_text || !sdp_text_len) {
+		return 0;
 	}
 	
 	s = _gettag(sdp_text,sdp_text_len, "o=", &l);
@@ -2838,23 +2890,33 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 							!strncasecmp(s, "video", 5) ? sdp_media_type_video :
 							l > 11 && !strncasecmp(s, "application", 11) ? sdp_media_type_application : sdp_media_type_na) :
 						       sdp_media_type_na;
+			char *sdp_end = sdp_text + sdp_text_len;
 			if(media_type != sdp_media_type_na) {
-				while(isalpha(*s)) {
+				while(s < sdp_end && isalpha((unsigned char)*s)) {
 					++s;
 				}
-				while(*s == ' ') {
+				while(s < sdp_end && *s == ' ') {
 					++s;
 				}
-				vmPort port;
-				if(port.setFromString(s).isSet()) {
-					sdp_media_start[sdp_media_start_count] = s;
-					sdp_media_stop[sdp_media_start_count] = NULL;
-					sdp_media_type[sdp_media_start_count] = media_type;
-					sdp_media_port[sdp_media_start_count] = port;
-					++sdp_media_start_count;
+				if(s < sdp_end) {
+					char port_str[16];
+					unsigned port_len = 0;
+					while(s + port_len < sdp_end && port_len < sizeof(port_str) - 1 && isdigit((unsigned char)s[port_len])) {
+						port_str[port_len] = s[port_len];
+						++port_len;
+					}
+					port_str[port_len] = '\0';
+					vmPort port;
+					if(port_len > 0 && port.setFromString(port_str).isSet()) {
+						sdp_media_start[sdp_media_start_count] = s;
+						sdp_media_stop[sdp_media_start_count] = NULL;
+						sdp_media_type[sdp_media_start_count] = media_type;
+						sdp_media_port[sdp_media_start_count] = port;
+						++sdp_media_start_count;
+					}
 				}
 			}
-			sdp_text_pointer = s + 1;
+			sdp_text_pointer = s < sdp_end ? s + 1 : sdp_end;
 		} else {
 			break;
 		}
@@ -2996,11 +3058,11 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 							crypto.suite = string(pointToParam, lengthParam);
 							break;
 						case 3:
-							if(!strncasecmp(pointToParam, "inline:", 7)) {
+							if(lengthParam >= 7 && !strncasecmp(pointToParam, "inline:", 7)) {
 								pointToParam += 7;
 								lengthParam -= 7;
 							}
-							char *lifeTimeSeparator = strnchr(pointToParam, '|', lengthParam);
+							char *lifeTimeSeparator = lengthParam ? strnchr(pointToParam, '|', lengthParam) : NULL;
 							crypto.key = string(pointToParam, lifeTimeSeparator ? (lifeTimeSeparator - pointToParam) : lengthParam);
 							break;
 						}
@@ -3165,10 +3227,13 @@ void get_expires_from_contact(packet_s_process *packetS, const char *from, int *
 	bool expires_set = false;
 	if(contacts_count > 0) {
 		for(unsigned i = 0; i < contacts_count; i++) {
+			if(contacts[i].length <= 8) {
+				continue;
+			}
 			const char *expires_pos = strncasestr(contacts[i].pos, "expires=", contacts[i].length);
 			if(expires_pos) {
 				expires_pos += 8;
-				if((expires_pos - contacts[i].pos) < contacts[i].length - 1) {
+				if((unsigned)(expires_pos - contacts[i].pos) < contacts[i].length) {
 					unsigned expires_str_max = 10;
 					char expires_str[expires_str_max + 1];
 					unsigned expires_str_length = min(expires_str_max, contacts[i].length - (unsigned)(expires_pos - contacts[i].pos));
@@ -3505,6 +3570,7 @@ void *rtp_read_thread_func(void *arg) {
 	read_thread->last_use_time_s = getTimeMS_rdtsc() / 1000;
 	unsigned long usleepSumTime = 0;
 	unsigned long usleepSumTime_lastPush = 0;
+	bool locked_add_remove = false;
 	while(!is_terminating() && !is_readend()) {
 		if(ATOMIC_LOAD(read_thread->qring[read_thread->readit]->used) == 1) {
 			rtp_read_thread::batch_packet_rtp *batch = read_thread->qring[read_thread->readit];
@@ -3527,6 +3593,7 @@ void *rtp_read_thread_func(void *arg) {
 				  ((getTimeMS_rdtsc() / 1000) > (read_thread->last_use_time_s + (opt_ipaccount ? 10 : 60)))) {
 				lock_add_remove_rtp_threads();
 				if(read_thread->remove_flag && !read_thread->calls) {
+					locked_add_remove = true;
 					break;
 				}
 				unlock_add_remove_rtp_threads();
@@ -3569,7 +3636,9 @@ void *rtp_read_thread_func(void *arg) {
 	read_thread->thread = 0;
 	read_thread->threadId = 0;
 	
-	unlock_add_remove_rtp_threads();
+	if(locked_add_remove) {
+		unlock_add_remove_rtp_threads();
+	}
 	
 	if(verbosity) {
 		syslog(LOG_NOTICE, "end rtp thread %i", read_thread->threadNum);
@@ -4007,6 +4076,9 @@ inline void detect_callerd(packet_s_process *packetS, int sip_method, s_detect_c
 				}
 			}
 		}
+		if(!anonymous_useFrom) {
+			caller_useFrom = false;
+		}
 	}
 
 	// called number
@@ -4304,10 +4376,11 @@ inline bool init_call_branch(Call *call, CallBranch *c_branch, packet_s_process 
 			// get expires header
 			s = gettag_sip(packetS, "\nExpires:", &l);
 			if(s) {
-				char c = s[l];
-				s[l] = '\0';
-				call->reg.register_expires = atoi(s);
-				s[l] = c;
+				char buf[32];
+				unsigned len = MIN(l, sizeof(buf) - 1);
+				memcpy(buf, s, len);
+				buf[len] = '\0';
+				call->reg.register_expires = atoi(buf);
 			}
 			// the expire can be also in contact header Contact: 79438652 <sip:6600006@192.168.10.202:1026>;expires=240
 			get_expires_from_contact(packetS, NULL, &call->reg.register_expires, NULL);
@@ -4327,11 +4400,24 @@ inline bool init_call_branch(Call *call, CallBranch *c_branch, packet_s_process 
 						}
 						((Calltable*)calltable)->lock_registers_listMAP();
 						map<string, Call*>::iterator registerMAPIT = ((Calltable*)calltable)->registers_listMAP.find(call->id.call_id);
-						if(registerMAPIT != ((Calltable*)calltable)->registers_listMAP.end()) {
+						bool erased = false;
+						if(registerMAPIT != ((Calltable*)calltable)->registers_listMAP.end() && registerMAPIT->second == call) {
 							((Calltable*)calltable)->registers_listMAP.erase(registerMAPIT);
+							erased = true;
 						}
 						((Calltable*)calltable)->unlock_registers_listMAP();
-						delete call;
+						if(erased) {
+							call->proc.stopProcessing = true;
+							call->lifecycle.stopProcessingAt_s = getTimeS_rdtsc();
+							call->getPcap()->close();
+							call->getPcapSip()->close();
+							((Calltable*)calltable)->lock_registers_deletequeue();
+							if(!call->lifecycle.push_register_to_registers_queue) {
+								call->lifecycle.push_register_to_registers_queue = 1;
+								((Calltable*)calltable)->registers_deletequeue.push_back(call);
+							}
+							((Calltable*)calltable)->unlock_registers_deletequeue();
+						}
 						return(false);
 					}
 					call->addRegTcpSeq(seq);
@@ -4763,25 +4849,36 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 		ssl_stats_add_delay_parseSdp(packetS->getTimeUS());
 	}
  
+	if(!from_data) {
+		return;
+	}
 	char *sdp;
 	if(sdplen) {
 		sdp = from_data;
 	} else {
 		if(call->typeIs(MGCP)) {
+			if(from_data < packetS->data_() || (size_t)(from_data - packetS->data_()) >= packetS->datalen_()) {
+				return;
+			}
 			unsigned datalen = packetS->datalen_() - (from_data - packetS->data_());
 			sdp = from_data;
 			sdplen = datalen;
 		} else {
-			unsigned datalen = packetS->sipDataLen - (from_data - (packetS->data_() + packetS->sipDataOffset));
+			char *sip_data = packetS->data_() + packetS->sipDataOffset;
+			if(from_data < sip_data || (size_t)(from_data - sip_data) >= packetS->sipDataLen) {
+				return;
+			}
+			unsigned datalen = packetS->sipDataLen - (from_data - sip_data);
 			sdp = NULL;
 			for(int pass_line_separator = 0; pass_line_separator < 2 && !sdp; pass_line_separator++) {
-				sdp = strnstr(from_data, SIP_DBLLINE_SEPARATOR(pass_line_separator == 1), datalen);
+				sdp = (char*)memmem(from_data, datalen, SIP_DBLLINE_SEPARATOR(pass_line_separator == 1), SIP_DBLLINE_SEPARATOR_SIZE(pass_line_separator == 1));
 				if(sdp) {
 					sdp += SIP_DBLLINE_SEPARATOR_SIZE(pass_line_separator == 1);
 				}
 			}
 			if(!sdp) return;
 			sdplen = datalen - (sdp - from_data);
+			if(!sdplen) return;
 		}
 	}
 	string sessid;
@@ -4920,7 +5017,7 @@ void process_sdp(Call *call, CallBranch *c_branch, packet_s_process *packetS, in
 		}
 	} else {
 		if(verbosity >= 2){
-			syslog(LOG_ERR, "callid[%s] Can't get ip/port from SDP:\n%s\n\n", callidstr, sdp);
+			syslog(LOG_ERR, "callid[%s] Can't get ip/port from SDP:\n%.*s\n\n", callidstr, (int)sdplen, sdp);
 		}
 	}
 }
@@ -5114,7 +5211,7 @@ void process_packet_sip_call(packet_s_process *packetS, bool batch_process) {
 					++boundary;
 				}
 				char *boundaryEnd = boundary;
-				while(*boundaryEnd && *boundary != ' ' && *boundary != '"' && *boundary != ';') {
+				while(*boundaryEnd && *boundaryEnd != ' ' && *boundaryEnd != '"' && *boundaryEnd != ';') {
 					++boundaryEnd;
 				}
 				if(boundaryEnd > boundary) {
@@ -5871,11 +5968,11 @@ void process_packet_sip_call(packet_s_process *packetS, bool batch_process) {
 					       1, NULL,
 					       number, sizeof(number), 
 					       ppntt_undefined, ppndt_undefined);
-				char *partyBegin = strncasestr(remoteParty, "party=", remotePartyLen);
+				char *partyBegin = remotePartyLen >= 6 ? strncasestr(remoteParty, "party=", remotePartyLen) : NULL;
 				if(partyBegin) {
 					partyBegin += 6;
 					char *partyEnd = partyBegin;
-					while(*partyEnd != ';' && (partyEnd - remoteParty) < (int)remotePartyLen) {
+					while((partyEnd - remoteParty) < (int)remotePartyLen && *partyEnd != ';') {
 						++partyEnd;
 					}
 					unsigned partyLen = MIN(partyEnd - partyBegin, (int)sizeof(party) - 1);
@@ -6807,7 +6904,7 @@ void process_packet_sip_call(packet_s_process *packetS, bool batch_process) {
 						if (logPacketSipMethodCall_enable) 
 							 syslog(LOG_DEBUG, "opt_182queuedpauserecording OK on UPDATE unpausing recording");
 						call->media.recordingpausedby182 = 0;
-						call->media.silencerecording = 1;
+						call->media.silencerecording = 0;
 					}
 				} else {
 					if (logPacketSipMethodCall_enable) 
@@ -6960,11 +7057,15 @@ void process_packet_sip_call(packet_s_process *packetS, bool batch_process) {
 				unsigned content_boundary_max = 10;
 				unsigned content_boundary_count = 0;
 				char *content_boundary_ptr[content_boundary_max];
-				if(content_boundary[0]) {
+				if(content_boundary[0] && content_boundary_length > 0) {
 					while(content_boundary_count < content_boundary_max) {
-						char *_content_boundary_ptr = strncasestr(content_boundary_count ? content_boundary_ptr[content_boundary_count - 1] + 1 : content_data,
+						char *search_start = content_boundary_count ? content_boundary_ptr[content_boundary_count - 1] + content_boundary_length : content_data;
+						if(search_start >= content_data + content_data_len) {
+							break;
+						}
+						char *_content_boundary_ptr = strncasestr(search_start,
 											  content_boundary,
-											  content_data_len - (content_boundary_count ? content_boundary_ptr[content_boundary_count - 1] + 1 - content_data: 0));
+											  content_data_len - (search_start - content_data));
 						if(_content_boundary_ptr) {
 							content_boundary_ptr[content_boundary_count] = _content_boundary_ptr;
 							++content_boundary_count;
@@ -6976,7 +7077,10 @@ void process_packet_sip_call(packet_s_process *packetS, bool batch_process) {
 				if(content_boundary_count > 1) {
 					for(unsigned content_boundary_i = 0; content_boundary_i < content_boundary_count - 1; content_boundary_i++) {
 						char *content_data_item = content_boundary_ptr[content_boundary_i] + content_boundary_length;
-						unsigned content_data_item_length = content_boundary_ptr[content_boundary_i + 1] - content_boundary_ptr[content_boundary_i] - content_boundary_length;
+						if(content_boundary_ptr[content_boundary_i + 1] <= content_data_item) {
+							continue;
+						}
+						unsigned content_data_item_length = content_boundary_ptr[content_boundary_i + 1] - content_data_item;
 						while(content_data_item_length > 0 && 
 						      content_data_item[content_data_item_length - 1] == '-') {
 							--content_data_item_length;
@@ -6985,6 +7089,9 @@ void process_packet_sip_call(packet_s_process *packetS, bool batch_process) {
 						      (content_data_item[content_data_item_length - 1] == CR_CHAR ||
 						       content_data_item[content_data_item_length - 1] == LF_CHAR)) {
 							--content_data_item_length;
+						}
+						if(!content_data_item_length) {
+							continue;
 						}
 						char content_type[1024] = "";
 						for(unsigned pass = 0; pass < 2; pass++) {
@@ -7044,7 +7151,7 @@ void process_packet_sip_call(packet_s_process *packetS, bool batch_process) {
 						s2 = gettag_sip_from(packetS, s, "\nContent-Type:", "\nc:", &l);
 						if(s2 and l > 0) {
 							//Content-Type found try if it is SDP 
-							if(l > 0 && strcasestr(s2, "application/sdp")){
+							if(l > 0 && strncasestr(s2, "application/sdp", l)){
 								detect_to(packetS, to, sizeof(to), &to_detected);
 								detect_to_uri(packetS, to_uri, sizeof(to_uri), &to_uri_detected);
 								detect_domain_to(packetS, domain_to, sizeof(domain_to), &domain_to_detected);
@@ -7386,6 +7493,7 @@ void process_packet_sip_register(packet_s_process *packetS) {
 			new_invite_register__copy_packet_flags(call, packetS);
 			if(!init_call_branch(call, c_branch, packetS, REGISTER, &data_callerd)) {
 				call = NULL;
+				c_branch = NULL;
 				goto endsip;
 			}
 			new_invite_register__no_record_header(call, packetS);
@@ -7434,8 +7542,10 @@ void process_packet_sip_register(packet_s_process *packetS) {
 			call->saveregister(packetS->getTimeval_pt());
 			call = new_invite_register(packetS, packetS->sip_method, packetS->get_callid());
 			if(call == NULL) {
+				c_branch = NULL;
 				goto endsip;
 			}
+			c_branch = call->branch_main();
 			call->reg.msgcount = 1;
 			call->reg.regcount = 1;
 			if(packetS->cseq.is_set()) {
@@ -7452,8 +7562,10 @@ void process_packet_sip_register(packet_s_process *packetS) {
 			call->saveregister(packetS->getTimeval_pt());
 			call = new_invite_register(packetS, packetS->sip_method, packetS->get_callid());
 			if(call == NULL) {
+				c_branch = NULL;
 				goto endsip;
 			}
+			c_branch = call->branch_main();
 			call->reg.msgcount = 1;
 			call->reg.regcount = 1;
 			if(packetS->cseq.is_set()) {
@@ -7500,10 +7612,11 @@ void process_packet_sip_register(packet_s_process *packetS) {
 		if(call->reg.register_expires != 0) {
 			s = gettag_sip(packetS, "\nExpires:", &l);
 			if(s) {
-				char c = s[l];
-				s[l] = '\0';
-				call->reg.register_expires = atoi(s);
-				s[l] = c;
+				char buf[32];
+				unsigned len = MIN(l, sizeof(buf) - 1);
+				memcpy(buf, s, len);
+				buf[len] = '\0';
+				call->reg.register_expires = atoi(buf);
 			}
 			// the expire can be also in contact header Contact: 79438652 <sip:6600006@192.168.10.202:1026>;expires=240
 			get_expires_from_contact(packetS, NULL, &call->reg.register_expires, c_branch);
@@ -7895,6 +8008,14 @@ static __attribute__((noinline)) void process_packet__rtp_call_info_direct(CallB
 			call->set_last_rtp_packet_time_us(packetS->getTimeUS());
 		}
 	}
+	if(if_unlikely(packetS->insert_packets)) {
+		list<packet_s_process_0*> *insert_packets = (list<packet_s_process_0*>*)packetS->insert_packets;
+		for(list<packet_s_process_0*>::iterator iter = insert_packets->begin(); iter != insert_packets->end(); iter++) {
+			packet_s_process_0 *packetS_i = *iter;
+			packetS_i->blockstore_addflag(124 /*pb lock flag*/);
+			PACKET_S_PROCESS_DESTROY(&packetS_i);
+		}
+	}
 	packetS->blockstore_addflag(59 /*pb lock flag*/);
 	PACKET_S_PROCESS_DESTROY(&packetS);
 }
@@ -7902,7 +8023,8 @@ static __attribute__((noinline)) void process_packet__rtp_call_info_direct(CallB
 template<bool single_call>
 static inline void process_packet__rtp_call_info_impl(packet_s_process_calls_info *call_info, int call_info_length,
 						      packet_s_process_0 *packetS, int threadIndex, int threadIndex2,
-						      packet_s_process_rtp_call_info *call_info_temp, bool *queued_to_rtp_thread) {
+						      packet_s_process_rtp_call_info *call_info_temp, bool *queued_to_rtp_thread,
+						      Call **drop_calls) {
 	Call *call;
 	CallBranch *c_branch;
 	int iscaller;
@@ -7910,6 +8032,7 @@ static inline void process_packet__rtp_call_info_impl(packet_s_process_calls_inf
 	bool stream_in_multiple_calls;
 	s_sdp_flags sdp_flags;
 	int call_info_index;
+	bool find_by_dest = call_info->find_by_dest;
 	bool use_rtp_threads = rtp_threaded && !sverb.disable_threads_rtp;
 	size_t call_info_temp_length = 0;
 	for(call_info_index = 0; call_info_index < (single_call ? 1 : call_info_length); call_info_index++) {
@@ -7938,7 +8061,7 @@ static inline void process_packet__rtp_call_info_impl(packet_s_process_calls_inf
 		}
 		stream_in_multiple_calls = call_info->calls[call_info_index].multiple_calls;
 		
-		if(!call_info->find_by_dest && iscaller_is_set(iscaller)) {
+		if(!find_by_dest && iscaller_is_set(iscaller)) {
 			iscaller = iscaller_inv_index(iscaller);
 		}
 		
@@ -7973,39 +8096,32 @@ static inline void process_packet__rtp_call_info_impl(packet_s_process_calls_inf
 			call->fax.seenudptl = 1;
 		}
 		
-		if(if_likely(use_rtp_threads)) {
-			if(single_call) {
-				call->shift_destroy_call_at(c_branch, packetS->getTime_s());
-				process_packet__rtp_call_info_queue(c_branch, call, packetS,
-								    iscaller, call_info->find_by_dest, is_rtcp,
-								    stream_in_multiple_calls, sdp_flags, threadIndex);
-				return;
-			} else {
-				call_info_temp[call_info_temp_length].c_branch = c_branch;
-				call_info_temp[call_info_temp_length].iscaller = iscaller;
-				call_info_temp[call_info_temp_length].sdp_flags = sdp_flags;
-				call_info_temp[call_info_temp_length].is_rtcp = is_rtcp;
-				call_info_temp[call_info_temp_length].multiple_calls = stream_in_multiple_calls;
-				queued_to_rtp_thread[call_info_index] = true;
-				++call_info_temp_length;
-			}
-		} else {
-			process_packet__rtp_call_info_direct(c_branch, call, packetS,
-							     iscaller, call_info->find_by_dest, is_rtcp,
-							     stream_in_multiple_calls, sdp_flags);
-			if(single_call) {
-				__SYNC_INC(call->queue.rtp_out);
-				return;
-			}
-		}
-		
-		if(packetS) {
+		if(single_call) {
 			call->shift_destroy_call_at(c_branch, packetS->getTime_s());
+			if(if_likely(use_rtp_threads)) {
+				process_packet__rtp_call_info_queue(c_branch, call, packetS,
+								    iscaller, find_by_dest, is_rtcp,
+								    stream_in_multiple_calls, sdp_flags, threadIndex);
+			} else {
+				process_packet__rtp_call_info_direct(c_branch, call, packetS,
+								     iscaller, find_by_dest, is_rtcp,
+								     stream_in_multiple_calls, sdp_flags);
+				__SYNC_INC(call->queue.rtp_out);
+			}
+			return;
 		} else {
-			break;
+			call_info_temp[call_info_temp_length].c_branch = c_branch;
+			call_info_temp[call_info_temp_length].iscaller = iscaller;
+			call_info_temp[call_info_temp_length].sdp_flags = sdp_flags;
+			call_info_temp[call_info_temp_length].is_rtcp = is_rtcp;
+			call_info_temp[call_info_temp_length].multiple_calls = stream_in_multiple_calls;
+			queued_to_rtp_thread[call_info_index] = true;
+			++call_info_temp_length;
+			call->shift_destroy_call_at(c_branch, packetS->getTime_s());
 		}
 	}
 	if(!single_call) {
+		size_t drop_calls_count = 0;
 		for(call_info_index = 0; call_info_index < call_info_length; call_info_index++) {
 			if(threadIndex &&
 			   call_info->calls[call_info_index].thread_num_rd != (threadIndex - 1)) {
@@ -8014,13 +8130,15 @@ static inline void process_packet__rtp_call_info_impl(packet_s_process_calls_inf
 			if(queued_to_rtp_thread[call_info_index]) {
 				continue;
 			}
-			__SYNC_INC(call_info->calls[call_info_index].c_branch->call->queue.rtp_out);
+			drop_calls[drop_calls_count++] = call_info->calls[call_info_index].c_branch->call;
+		}
+		for(size_t i = 0; i < drop_calls_count; i++) {
+			__SYNC_INC(drop_calls[i]->queue.rtp_out);
 			if(packetS) {
 				process_packet__rtp_call_info_drop(packetS, threadIndex, threadIndex2);
 			}
 		}
 		if(packetS &&
-		   use_rtp_threads &&
 		   call_info_temp_length) {
 			for(unsigned i = 0; i < call_info_temp_length; i++) {
 				c_branch = call_info_temp[i].c_branch;
@@ -8029,9 +8147,18 @@ static inline void process_packet__rtp_call_info_impl(packet_s_process_calls_inf
 				sdp_flags = call_info_temp[i].sdp_flags;
 				is_rtcp = call_info_temp[i].is_rtcp;
 				stream_in_multiple_calls = call_info_temp[i].multiple_calls;
-				process_packet__rtp_call_info_queue(c_branch, call, packetS,
-								    iscaller, call_info->find_by_dest, is_rtcp,
-								    stream_in_multiple_calls, sdp_flags, threadIndex);
+				if(if_likely(use_rtp_threads)) {
+					process_packet__rtp_call_info_queue(c_branch, call, packetS,
+									    iscaller, find_by_dest, is_rtcp,
+									    stream_in_multiple_calls, sdp_flags, threadIndex);
+				} else {
+					if(packetS) {
+						process_packet__rtp_call_info_direct(c_branch, call, packetS,
+										     iscaller, find_by_dest, is_rtcp,
+										     stream_in_multiple_calls, sdp_flags);
+					}
+					__SYNC_INC(call->queue.rtp_out);
+				}
 			}
 		}
 	}
@@ -8041,11 +8168,12 @@ static __attribute__((noinline, cold)) void process_packet__rtp_call_info_multi(
 										 packet_s_process_0 *packetS, int threadIndex, int threadIndex2) {
 	packet_s_process_rtp_call_info call_info_temp[packet_s_process_calls_info::max_calls()];
 	bool queued_to_rtp_thread[call_info_length];
+	Call *drop_calls[call_info_length];
 	for(int i = 0; i < call_info_length; i++) {
 		queued_to_rtp_thread[i] = false;
 	}
 	process_packet__rtp_call_info_impl<false>(call_info, call_info_length, packetS, threadIndex, threadIndex2,
-						  call_info_temp, queued_to_rtp_thread);
+						  call_info_temp, queued_to_rtp_thread, drop_calls);
 }
 
 inline void process_packet__rtp_call_info(packet_s_process_calls_info *call_info, packet_s_process_0 *packetS,
@@ -8053,7 +8181,7 @@ inline void process_packet__rtp_call_info(packet_s_process_calls_info *call_info
 	packetS->blockstore_addflag(51 /*pb lock flag*/);
 	int call_info_length = call_info->length;
 	if(if_likely(call_info_length == 1)) {
-		process_packet__rtp_call_info_impl<true>(call_info, 1, packetS, threadIndex, threadIndex2, NULL, NULL);
+		process_packet__rtp_call_info_impl<true>(call_info, 1, packetS, threadIndex, threadIndex2, NULL, NULL, NULL);
 	} else if(call_info_length > 1) {
 		process_packet__rtp_call_info_multi(call_info, call_info_length, packetS, threadIndex, threadIndex2);
 	}
@@ -8066,6 +8194,10 @@ Call *process_packet__rtp_nosip(vmIP saddr, vmPort source, vmIP daddr, vmPort de
 				pcap_t *handle) {
  
 #if not EXPERIMENTAL_LITE_RTP_MOD
+
+	if(!data || datalen < sizeof(RTPFixedHeader)) {
+		return NULL;
+	}
 
 	unsigned long int flags = 0;
 	sNatAliases *nat_aliases = NULL;
@@ -8087,7 +8219,10 @@ Call *process_packet__rtp_nosip(vmIP saddr, vmPort source, vmIP daddr, vmPort de
 
 	rtp.read(NULL, (unsigned char*)data, header_ip, &datalen, header, saddr, daddr, source, dest, sensor_id, sensor_ip);
 
-	if(rtp.getVersion() != 2 && rtp.getPayload() > 18) {
+	if(rtp.pkt.payload_len < 0 || rtp.getVersion() != 2 || rtp.getPayload() > 18) {
+		if(nat_aliases) {
+			delete nat_aliases;
+		}
 		return NULL;
 	}
 	snprintf(s, 256, "%u-%x", (unsigned int)time(NULL), rtp.getSSRC());
@@ -8377,7 +8512,7 @@ bool _process_packet_rtp(packet_s_process_0 *packetS) {
 	if(call_info->length) {
 		if(call_info->length > 1) {
 			packetS->set_reuse_counter_with_insert_packets(call_info->length,
-								       call_info->length - (opt_ssl_dtls_queue_keep || opt_ssl_enable_dtls_queue == 2 ? 1 : 0));
+								       call_info->length - (opt_ssl_dtls_queue_keep ? 1 : 0));
 		}
 		process_packet__rtp_call_info(call_info, packetS, 0, 0);
 		packet_s_process_calls_info::free(call_info);
@@ -8541,9 +8676,8 @@ inline void process_packet__parse_rtcpxr(CallBranch *c_branch, packet_s_process 
 	unsigned long localAddrLen;
 	char *localAddrPtr = gettag_sip(packetS, "\nLocalAddr:", &localAddrLen);
 	if(localAddrPtr && localAddrLen) {
-		char endChar = localAddrPtr[localAddrLen];
-		localAddrPtr[localAddrLen] = 0;
-		char *ssrcPtr = strcasestr(localAddrPtr, "SSRC=");
+		string localAddr(localAddrPtr, localAddrLen);
+		const char *ssrcPtr = strcasestr(localAddr.c_str(), "SSRC=");
 		if(ssrcPtr) {
 			ssrcPtr += 5;
 			int ssrcLen = 0;
@@ -8554,7 +8688,7 @@ inline void process_packet__parse_rtcpxr(CallBranch *c_branch, packet_s_process 
 				ssrc = string(ssrcPtr, ssrcLen);
 			}
 		}
-		char *ipPtr = strcasestr(localAddrPtr, "IP=");
+		const char *ipPtr = strcasestr(localAddr.c_str(), "IP=");
 		if(ipPtr) {
 			ipPtr += 3;
 			int ipLen = 0;
@@ -8565,12 +8699,11 @@ inline void process_packet__parse_rtcpxr(CallBranch *c_branch, packet_s_process 
 				ipLocal.setFromString(string(ipPtr, ipLen).c_str());
 			}
 		}
-		char *portPtr = strcasestr(localAddrPtr, "PORT=");
+		const char *portPtr = strcasestr(localAddr.c_str(), "PORT=");
 		if(portPtr) {
 			portPtr += 5;
 			portLocal = atoi(portPtr);
 		}
-		localAddrPtr[localAddrLen] = endChar;
 	}
 	if(ssrc.empty()) {
 		return;
@@ -8578,9 +8711,8 @@ inline void process_packet__parse_rtcpxr(CallBranch *c_branch, packet_s_process 
 	unsigned long remoteAddrLen;
 	char *remoteAddrPtr = gettag_sip(packetS, "\nRemoteAddr:", &remoteAddrLen);
 	if(remoteAddrPtr && remoteAddrLen) {
-		char endChar = remoteAddrPtr[remoteAddrLen];
-		remoteAddrPtr[remoteAddrLen] = 0;
-		char *ipPtr = strcasestr(remoteAddrPtr, "IP=");
+		string remoteAddr(remoteAddrPtr, remoteAddrLen);
+		const char *ipPtr = strcasestr(remoteAddr.c_str(), "IP=");
 		if(ipPtr) {
 			ipPtr += 3;
 			int ipLen = 0;
@@ -8591,40 +8723,35 @@ inline void process_packet__parse_rtcpxr(CallBranch *c_branch, packet_s_process 
 				ipRemote.setFromString(string(ipPtr, ipLen).c_str());
 			}
 		}
-		char *portPtr = strcasestr(remoteAddrPtr, "PORT=");
+		const char *portPtr = strcasestr(remoteAddr.c_str(), "PORT=");
 		if(portPtr) {
 			portPtr += 5;
 			portRemote = atoi(portPtr);
 		}
-		remoteAddrPtr[remoteAddrLen] = endChar;
 	}
 	bool moslq_set = false;
 	int16_t moslq = 0;
 	unsigned long qualityEstLen;
 	char *qualityEstPtr = gettag_sip(packetS, "\nQualityEst:", &qualityEstLen);
 	if(qualityEstPtr && qualityEstLen) {
-		char endChar = qualityEstPtr[qualityEstLen];
-		qualityEstPtr[qualityEstLen] = 0;
-		char *moslqPtr = strcasestr(qualityEstPtr, "MOSLQ=");
+		string qualityEst(qualityEstPtr, qualityEstLen);
+		const char *moslqPtr = strcasestr(qualityEst.c_str(), "MOSLQ=");
 		if(moslqPtr) {
 			moslq = round(atof(moslqPtr + 6) * 10);
 			moslq_set = true;
 		}
-		qualityEstPtr[qualityEstLen] = endChar;
 	}
 	bool nlr_set = false;
 	int16_t nlr = 0;
 	unsigned long packetLossLen;
 	char *packetLossPtr = gettag_sip(packetS, "\nPacketLoss:", &packetLossLen);
 	if(packetLossPtr && packetLossLen) {
-		char endChar = packetLossPtr[packetLossLen];
-		packetLossPtr[packetLossLen] = 0;
-		char *nlrPtr = strcasestr(packetLossPtr, "NLR=");
+		string packetLoss(packetLossPtr, packetLossLen);
+		const char *nlrPtr = strcasestr(packetLoss.c_str(), "NLR=");
 		if(nlrPtr) {
 			nlr= round(atof(nlrPtr + 4) * 255 / 100);
 			nlr_set = true;
 		}
-		packetLossPtr[packetLossLen] = endChar;
 	}
 	int ssrc_is_hex = false;
 	int ssrc_is_dec = false;
@@ -8848,13 +8975,14 @@ inline int parse_packet__message(packet_s_process *packetS, bool strictCheckLeng
 					   &l);
 	}
 	if(contLengthPos) {
-		char endCharContentLength = contLengthPos[l];
-		contLengthPos[l] = '\0';
-		contentLength = atoi(contLengthPos);
+		char buf[32];
+		unsigned len = MIN(l, sizeof(buf) - 1);
+		memcpy(buf, contLengthPos, len);
+		buf[len] = '\0';
+		contentLength = atoi(buf);
 		if(rsltContentLength) {
 			*rsltContentLength = contentLength;
 		}
-		contLengthPos[l] = endCharContentLength;
 	}
 	if(contentLength > 0 && (unsigned)contentLength < packetS->sipDataLen) {
 		char *contentEnd = strcasestr(contentBegin, "\n\nContent-Length:");
@@ -8893,14 +9021,14 @@ inline Call *process_packet__merge(packet_s_process *packetS, char *callidstr, i
 		long unsigned int l2 = 0;
 		unsigned char buf[1024];
 		s2 = gettag_sip(packetS, opt_callidmerge_header, &l2);
-		if(l2 && l2 < 1024) { // header exists
+		if(s2 && l2 && l2 < 1024) { // header exists
 			if(opt_callidmerge_secret[0] != '\0') {
 				// header is encoded - decode it 
-				char c = s2[l2];
-				s2[l2] = '\0';
-				int enclen = base64decode(buf, (const char*)s2, l2);
+				char enc_buf[1024];
+				memcpy(enc_buf, s2, l2);
+				enc_buf[l2] = '\0';
+				int enclen = base64decode(buf, enc_buf, l2);
 				static int keysize = strlen(opt_callidmerge_secret);
-				s2[l2] = c;
 				for(int i = 0; i < enclen; i++) {
 					buf[i] = buf[i] ^ opt_callidmerge_secret[i % keysize];
 				}
@@ -9005,7 +9133,7 @@ struct sGsmMessage {
 					case 2: userDataLength = value; break;
 					}
 				} else {
-					break;
+					return(false);
 				}
 			}
 			break;
@@ -9013,7 +9141,9 @@ struct sGsmMessage {
 			break;
 		case gsm_mt_ack_net_to_ms:
 			if(messageLength > getLength()) {
-				userDataLength = message[getLength()];
+				userDataLength = (unsigned char)message[getLength()];
+			} else {
+				return(false);
 			}
 			break;
 		case gsm_mt_na:
@@ -9084,7 +9214,7 @@ struct sGsmMessageData {
 	}
 	bool load(char *data, unsigned int dataLength) {
 		if(!dataLength) {
-			return(-1);
+			return(false);
 		}
 		if(isDeliver(data)) {
 			type = gsm_mt_data_type_deliver;
@@ -9095,22 +9225,26 @@ struct sGsmMessageData {
 		}
 		for(int pass = 0; pass < 3; pass++) {
 			if(dataLength > getLength()) {
-				int value = (unsigned char)data[getLength()];
+				unsigned int pos = getLength();
+				int value = (unsigned char)data[pos];
 				switch(pass) {
 				case 0: addressLength = value; break;
 				case 1: dcs = value; break;
-				case 2: if(getLength() + 2 < dataLength - 1 &&
-					   (unsigned char)data[getLength() + 2] == 0) {
-						int _userDataHeaderLength = (unsigned char)data[getLength() + 1];
+				case 2: if(pos + 3 < dataLength &&
+					   (unsigned char)data[pos + 2] == 0) {
+						int _userDataHeaderLength = (unsigned char)data[pos + 1];
 						if(_userDataHeaderLength < value) {
 							userDataHeaderLength = _userDataHeaderLength;
 						}
 					}
-					userDataLength = value; 
+					userDataLength = value;
+					if(getUserDataEncodeLength() == (unsigned int)-1) {
+						return(false);
+					}
 					break;
 				}
 			} else {
-				break;
+				return(false);
 			}
 		}
 		return(dataLength == getLength());
@@ -9120,7 +9254,7 @@ struct sGsmMessageData {
 		char *addressData = data + getOffsetToAddress();
 		if((addressData[-1] & 0x50) == 0x50) {
 			unsigned int addressDecodeLength;
-			unsigned char *addressDecode = conv7bit::decode((unsigned char*)addressData, conv7bit::encode_length(addressLength), addressDecodeLength);
+			unsigned char *addressDecode = conv7bit::decode((unsigned char*)addressData, getAddressLength(), addressDecodeLength);
 			if(addressDecode) {
 				address = string((char*)addressDecode, addressDecodeLength);
 				delete [] addressDecode;
@@ -9144,7 +9278,7 @@ struct sGsmMessageData {
 	sConcatenatedInfo getConcatenatedInfo(char *data) {
 		sConcatenatedInfo concInfo;
 		memset(&concInfo, 0, sizeof(concInfo));
-		if(userDataHeaderLength == 5) {
+		if(userDataHeaderLength == 5 && getUserDataEncodeLength() >= 6) {
 			unsigned char *userDataSrc = (unsigned char*)data + getOffsetToUserData();
 			if(userDataSrc[1] == 0 && userDataSrc[2] == 3 &&
 			   userDataSrc[5] <= userDataSrc[4]) {
@@ -9169,7 +9303,7 @@ struct sGsmMessageData {
 		if(userDataDecode) {
 			string userDataDecodeString = string((char*)userDataDecode, userDataDecodeLength);
 			delete [] userDataDecode;
-			return(userDataHeaderLength >= 0 && userDataHeaderLength < (int)userDataDecodeString.length() ?
+			return(userDataHeaderLength >= 0 && (size_t)(1 + userDataHeaderLength + 1) <= userDataDecodeString.length() ?
 				userDataDecodeString.substr(1 + userDataHeaderLength + 1) : 
 				userDataDecodeString);
 		} else {
@@ -9237,9 +9371,9 @@ struct sGsmMessageAck {
 	bool checkValues() {
 		return(year >=0 && year < 99 &&
 		       month >= 1 && month <= 12 &&
-		       day >= 1 && month <= 31 &&
-		       hour >= 0 && month <= 23 &&
-		       minute >= 0 && month <= 59 &&
+		       day >= 1 && day <= 31 &&
+		       hour >= 0 && hour <= 23 &&
+		       minute >= 0 && minute <= 59 &&
 		       second >= 0 && second <= 59 &&
 		       timezone >= 0);
 	}
@@ -9279,8 +9413,8 @@ void parse_packet__message_content(char *message, unsigned int messageLength,
 			case sGsmMessage::gsm_mt_data_net_to_ms:
 			case sGsmMessage::gsm_mt_data_ms_to_net:{
 				sGsmMessageData gsmMessageData;
-				if(gsmMessageData.load(userData, gsmMessage.userDataLength)) {
-					if(gsmMessageData.addressLength) {
+				if(gsmMessage.userDataLength > 0 && gsmMessageData.load(userData, gsmMessage.userDataLength)) {
+					if(gsmMessageData.addressLength > 0) {
 						if(rsltDestNumber && gsmMessageData.type == sGsmMessageData::gsm_mt_data_type_submit) {
 							*rsltDestNumber = gsmMessageData.getAddress(userData);
 						} else if(rsltSrcNumber && gsmMessageData.type == sGsmMessageData::gsm_mt_data_type_deliver) {
@@ -9331,7 +9465,7 @@ void parse_packet__message_content(char *message, unsigned int messageLength,
 				break;
 			case sGsmMessage::gsm_mt_ack_net_to_ms: {
 				sGsmMessageAck sGsmMessageAck;
-				if(sGsmMessageAck.load(userData, gsmMessage.userDataLength)) {
+				if(gsmMessage.userDataLength > 0 && sGsmMessageAck.load(userData, gsmMessage.userDataLength)) {
 					if(rsltMessageInfo) {
 						char rslt_message_info_buff[100];
 						snprintf(rslt_message_info_buff, 100, 
@@ -9861,7 +9995,7 @@ void readdump_libpcap(pcap_t *handle, u_int16_t handle_index, int handle_dlt, Pc
 						payload_dump[extract_payload] = (FILE*)-1;
 					}
 				}
-				if(payload_dump[extract_payload]) {
+				if(payload_dump[extract_payload] && payload_dump[extract_payload] != (FILE*)-1) {
 					fwrite(ppd.data, 1, ppd.datalen, payload_dump[extract_payload]);
 				}
 			}
@@ -9888,7 +10022,7 @@ void readdump_libpcap(pcap_t *handle, u_int16_t handle_index, int handle_dlt, Pc
 								payload_dump[rtp_stream_filename] = (FILE*)-1;
 							}
 						}
-						if(payload_dump[rtp_stream_filename]) {
+						if(payload_dump[rtp_stream_filename] && payload_dump[rtp_stream_filename] != (FILE*)-1) {
 							fwrite(rtp.pkt.payload_data, 1, payload_len, payload_dump[rtp_stream_filename]);
 						}
 					}
@@ -10203,17 +10337,26 @@ void _process_packet__cleanup_ss7(packet_s *packetS) {
 
 TcpReassemblySip::TcpReassemblySip() {
 	last_cleanup = 0;
+	_sync = 0;
 }
 
 void TcpReassemblySip::processPacket(packet_s_process **packetS_ref, bool isSip, PreProcessPacket *processPacket) {
 	packet_s_process *packetS = *packetS_ref;
+	bool parallel_mode = (packetS->next_action == _ppna_set);
+	packet_s_process *packetS_orig = parallel_mode ? packetS : NULL;
+	lock();
 	extern int opt_sip_tcp_reassembly_clean_period;
 	if(packetS->getTime_s() - last_cleanup > opt_sip_tcp_reassembly_clean_period) {
-		this->clean(packetS->getTime_s());
+		this->_clean(packetS->getTime_s());
 		last_cleanup = packetS->getTime_s();
 	}
 	if(packetS->datalen_() < 2) {
-		PACKET_S_PROCESS_DESTROY(&packetS);
+		unlock();
+		if(parallel_mode) {
+			packetS->next_action = _ppna_destroy;
+		} else {
+			PACKET_S_PROCESS_DESTROY(&packetS);
+		}
 		return;
 	}
  
@@ -10238,7 +10381,7 @@ void TcpReassemblySip::processPacket(packet_s_process **packetS_ref, bool isSip,
 				if(sverb.reassembly_sip) {
 					cout << " + call complete (reverse stream)" << endl;
 				}
-				complete(&rev_it->second, rev_id, processPacket);
+				complete(&rev_it->second, rev_id, processPacket, packetS_orig);
 			} else {
 				if(sverb.reassembly_sip) {
 					cout << " + clean (reverse stream)" << endl;
@@ -10264,7 +10407,7 @@ void TcpReassemblySip::processPacket(packet_s_process **packetS_ref, bool isSip,
 				if(sverb.reassembly_sip) {
 					cout << " + call complete (diff ack)" << endl;
 				}
-				complete(&it->second, id, processPacket);
+				complete(&it->second, id, processPacket, packetS_orig);
 			} else {
 				if(sverb.reassembly_sip) {
 					cout << " + clean (diff ack)" << endl;
@@ -10285,7 +10428,7 @@ void TcpReassemblySip::processPacket(packet_s_process **packetS_ref, bool isSip,
 					if(sverb.reassembly_sip) {
 						cout << " + call complete (next packet issip)" << endl;
 					}
-					complete(&it->second, id, processPacket);
+					complete(&it->second, id, processPacket, packetS_orig);
 				} else {
 					if(sverb.reassembly_sip) {
 						cout << " + clean (next packet issip)" << endl;
@@ -10301,7 +10444,7 @@ void TcpReassemblySip::processPacket(packet_s_process **packetS_ref, bool isSip,
 					if(sverb.reassembly_sip) {
 						cout << " + call complete (check complete after add 1)" << endl;
 					}
-					complete(&it->second, id, processPacket);
+					complete(&it->second, id, processPacket, packetS_orig);
 				} else if(it->second.complete_data && it->second.complete_data->size() > 65535) {
 					cleanStream(&it->second);
 				}
@@ -10316,21 +10459,30 @@ void TcpReassemblySip::processPacket(packet_s_process **packetS_ref, bool isSip,
 					if(sverb.reassembly_sip) {
 						cout << " + call complete (check complete after add 2)" << endl;
 					}
-					complete(stream, id, processPacket);
+					complete(stream, id, processPacket, packetS_orig);
 				}
 			}
 		}
 	}
-	if(!usePacketS) {
+	unlock();
+	if(parallel_mode) {
+		packetS->next_action = _ppna_destroy;
+	} else if(!usePacketS) {
 		PACKET_S_PROCESS_DESTROY(&packetS);
 	}
 }
 
 void TcpReassemblySip::clean(time_t ts) {
+	lock();
+	_clean(ts);
+	unlock();
+}
+
+void TcpReassemblySip::_clean(time_t ts) {
 	extern int opt_sip_tcp_reassembly_stream_timeout;
 	map<tcp_stream_id, tcp_stream>::iterator it;
 	for(it = tcp_streams.begin(); it != tcp_streams.end();) {
-		if(!ts || (ts - TIME_US_TO_S(it->second.last_time_us)) > (unsigned)opt_sip_tcp_reassembly_stream_timeout) {
+		if(!ts || ((u_int64_t)ts > TIME_US_TO_S(it->second.last_time_us) && (ts - TIME_US_TO_S(it->second.last_time_us)) > (unsigned)opt_sip_tcp_reassembly_stream_timeout)) {
 			cleanStream(&it->second, true);
 			tcp_streams.erase(it++);
 		} else {
@@ -10376,15 +10528,27 @@ bool TcpReassemblySip::addPacket(tcp_stream *stream, packet_s_process **packetS_
 	
 	tcp_stream_packet *lastPacket = stream->packets ? getLastStreamPacket(stream) : NULL;
 	
+	packet_s_process *storePacketS = packetS;
+	if(packetS->next_action == _ppna_set) {
+		storePacketS = PACKET_S_PROCESS_SIP_CREATE();
+		*storePacketS = *packetS;
+		storePacketS->p_stack = NULL;
+		storePacketS->next_action = _ppna_na;
+		storePacketS->parseContents.clean();
+		storePacketS->clone_sip_rtp_sync_from(packetS);
+		packetS->complete_sip_rtp_sync();
+		packetS->_packet_alloc_type = _t_packet_alloc_na;
+		packetS->_blockstore_lock = false;
+	}
 	tcp_stream_packet *newPacket = new FILE_LINE(26019) tcp_stream_packet;
-	newPacket->packetS = packetS;
+	newPacket->packetS = storePacketS;
 	newPacket->next = NULL;
-	newPacket->ts = packetS->getTime_s();
+	newPacket->ts = storePacketS->getTime_s();
 
 	newPacket->lastpsh = header_tcp->flags_bit.psh;
 	newPacket->seq = seq;
 	newPacket->ack_seq = ack_seq;
-	newPacket->next_seq = newPacket->seq + (unsigned long int)packetS->header_pt->caplen - ((unsigned long int)header_tcp - (unsigned long int)packetS->packet + header_tcp->doff * 4);
+	newPacket->next_seq = newPacket->seq + (unsigned long int)storePacketS->header_pt->caplen - ((unsigned long int)header_tcp - (unsigned long int)storePacketS->packet + header_tcp->doff * 4);
 
 	// append new created node at the end of list of TCP packets within this TCP connection
 	if(lastPacket) {
@@ -10393,23 +10557,23 @@ bool TcpReassemblySip::addPacket(tcp_stream *stream, packet_s_process **packetS_
 
 	if(stream->packets) {
 		if(stream->complete_data) {
-			stream->complete_data->add(packetS->data_(), packetS->datalen_());
+			stream->complete_data->add(storePacketS->data_(), storePacketS->datalen_());
 		} else {
 			stream->complete_data =  new FILE_LINE(26020) SimpleBuffer(10000);
 			stream->complete_data->add(stream->packets->packetS->data_(), stream->packets->packetS->datalen_());
-			stream->complete_data->add(packetS->data_(), packetS->datalen_());
+			stream->complete_data->add(storePacketS->data_(), storePacketS->datalen_());
 		}
 	} else {
 		stream->packets = newPacket;
 	}
 	stream->last_seq = seq;
 	stream->last_ack_seq = ack_seq;
-	stream->last_time_us = packetS->getTimeUS();
+	stream->last_time_us = storePacketS->getTimeUS();
 	
 	return(true);
 }
 
-void TcpReassemblySip::complete(tcp_stream *stream, tcp_stream_id /*id*/, PreProcessPacket *processPacket) {
+void TcpReassemblySip::complete(tcp_stream *stream, tcp_stream_id /*id*/, PreProcessPacket *processPacket, packet_s_process *packetS_orig) {
 	if(!stream->packets) {
 		return;
 	}
@@ -10420,6 +10584,7 @@ void TcpReassemblySip::complete(tcp_stream *stream, tcp_stream_id /*id*/, PrePro
 	} else {
 		completePacketS = stream->packets->packetS->clone(stream->complete_data->data(), stream->complete_data->size(), true);
 	}
+	completePacketS->next_action = _ppna_na;
 	completePacketS->pflags.set_tcp(2);
 	if(sverb.reassembly_sip || sverb.reassembly_sip_output) {
 		if(sverb.reassembly_sip) {
@@ -10435,7 +10600,7 @@ void TcpReassemblySip::complete(tcp_stream *stream, tcp_stream_id /*id*/, PrePro
 		     << string((char*)completePacketS->data_(), MIN(string((char*)completePacketS->data_(), completePacketS->datalen_()).find(CR_STR), MIN(completePacketS->datalen_(), 100))) << endl;
 	}
 	if(processPacket) {
-		processPacket->process_parseSipData(&completePacketS, NULL);
+		processPacket->process_parseSipDataExt(&completePacketS, packetS_orig);
 	} else {
 		preProcessPacket[PreProcessPacket::ppt_extend]->push_packet(completePacketS);
 	}
@@ -10720,7 +10885,7 @@ void link_packets_queue::_cleanup(u_int64_t time_ms) {
 			   link->queue.size() > expiration_link_count) {
 				bool destroy_packet = false;
 				while(link->queue.size() > 0 &&
-				      (time_ms >= ((packet_s_process_0*)link->queue.front())->getTime_us() / 1000 + expiration_link_ms ||
+				      (time_ms >= ((packet_s_process_0*)link->queue.front())->getTimeUS() / 1000 + expiration_link_ms ||
 				       link->queue.size() > expiration_link_count)) {
 					packet_s_process_0 *packetS = (packet_s_process_0*)link->queue.front();
 					packetS->blockstore_addflag(126 /*pb lock flag*/);
@@ -10731,7 +10896,7 @@ void link_packets_queue::_cleanup(u_int64_t time_ms) {
 				}
 				if(destroy_packet) {
 					if(link->queue.size() > 0) {
-						link->first_time_ms = ((packet_s_process_0*)link->queue.front())->getTime_us() / 1000;
+						link->first_time_ms = ((packet_s_process_0*)link->queue.front())->getTimeUS() / 1000;
 					} else {
 						link->first_time_ms = 0;
 						link->last_time_ms = 0;
@@ -10745,16 +10910,19 @@ void link_packets_queue::_cleanup(u_int64_t time_ms) {
 }
 
 void link_packets_queue::destroyAll() {
+	lock();
 	for(map<s_link_id, s_link*>::iterator iter_link = links.begin(); iter_link != links.end(); iter_link++) {
 		s_link *link = iter_link->second;
 		for(list<packet_s*>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
 			packet_s_process_0 *packetS = (packet_s_process_0*)*iter;
-			PACKET_S_PROCESS_DESTROY(&packetS);
+			PreProcessPacket::destroy_packet(packetS);
 			__SYNC_DEC(packets_counter);
 		}
 		delete link;
 	}
 	links.clear();
+	last_cleanup_ms = 0;
+	unlock();
 }
 
 
@@ -10911,11 +11079,6 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 			this->qring[i]->used = 0;
 		}
 	}
-	extern int opt_preprocess_packets_qring_sem_sync;
-	if(opt_preprocess_packets_qring_sem_sync) {
-		sem_init(&this->sem_qring_free_count, 0, this->qring_length);
-		sem_init(&this->sem_qring_filled_count, 0, 0);
-	}
 	this->items_flag = new FILE_LINE(0) volatile int8_t[max(this->qring_batch_item_length, opt_batch_length_sip_high_traffic)];
 	this->items_thread_index = new FILE_LINE(0) volatile int8_t[max(this->qring_batch_item_length, opt_batch_length_sip_high_traffic)];
 	this->tm_caplen_buf = NULL;
@@ -10927,6 +11090,7 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 	this->thread_data = NULL;
 	this->_sync_push = 0;
 	this->_sync_count = 0;
+	this->_sync_nothread = 0;
 	this->term_preProcess = false;
 	this->stackSipBasic = NULL;
 	this->stackRtpBasic = NULL;
@@ -10943,7 +11107,8 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 									 opt_preprocess_packets_qring_item_length * opt_preprocess_packets_qring_length :
 									 opt_preprocess_packets_qring_length, 
 									opt_t2_boost_direct_rtp ? 5 : 1,
-									200);
+									200,
+									&cHeapItemsPointerStack::destroy_item_typed<packet_s_process>);
 			this->stackRtpBasic =
 				new FILE_LINE(0) cHeapItemsPointerStack((opt_preprocess_packets_qring_item_length ?
 									  opt_preprocess_packets_qring_item_length * opt_preprocess_packets_qring_length :
@@ -10955,7 +11120,8 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 									 opt_preprocess_packets_qring_item_length * opt_preprocess_packets_qring_length :
 									 opt_preprocess_packets_qring_length, 
 									opt_t2_boost_direct_rtp ? 5 : 1,
-									200);
+									200,
+									&cHeapItemsPointerStack::destroy_item_typed<packet_s_stack>);
 		#if ENABLE_MOODY_CAMEL
 		} else if(opt_preprocess_packet_stack == 2) {
 			this->stackSipMoodyCamel = 
@@ -10982,6 +11148,8 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 	for(int i = 0; i < MAX_PRE_PROCESS_PACKET_NEXT_THREADS; i++) {
 		this->next_threads[i].null();
 	}
+	int max_next_threads = get_opt_pre_process_packets_next_thread_max();
+	max_next_threads = max_next_threads > 0 ? min(max_next_threads, MAX_PRE_PROCESS_PACKET_NEXT_THREADS) : MAX_PRE_PROCESS_PACKET_NEXT_THREADS;
 	this->next_threads_count = opt_t2_boost &&
 				   (typePreProcessThread == ppt_detach_x ||
 				    typePreProcessThread == ppt_detach ||
@@ -10989,7 +11157,7 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 				    typePreProcessThread == ppt_pp_find_call ||
 				    typePreProcessThread == ppt_pp_process_call ||
 				    typePreProcessThread == ppt_pp_register) ?
-				    min(max(get_opt_pre_process_packets_next_thread(), 0), min(get_opt_pre_process_packets_next_thread_max(), MAX_PRE_PROCESS_PACKET_NEXT_THREADS)) :
+				    min(max(get_opt_pre_process_packets_next_thread(), 0), max_next_threads) :
 				    0;
 	this->next_threads_count_mod = 0;
 	this->active_threads_for_batch = 0;
@@ -11033,6 +11201,17 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 
 PreProcessPacket::~PreProcessPacket() {
 	terminate();
+	if(this->qring_push_index && this->qring_push_index_count) {
+		if(this->qring_detach_x && this->qring_detach_x_active_push_item && !this->qring_detach_x_active_push_item->used) {
+			this->qring_detach_x_active_push_item->count = this->qring_push_index_count;
+		} else if(this->qring_detach && this->qring_detach_active_push_item && !this->qring_detach_active_push_item->used) {
+			this->qring_detach_active_push_item->count = this->qring_push_index_count;
+		} else if(this->qring && this->qring_active_push_item && !this->qring_active_push_item->used) {
+			this->qring_active_push_item->count = this->qring_push_index_count;
+		}
+		this->qring_push_index = 0;
+		this->qring_push_index_count = 0;
+	}
 	if(this->qring_detach_x) {
 		for(unsigned int i = 0; i < this->qring_length; i++) {
 			delete this->qring_detach_x[i];
@@ -11051,11 +11230,6 @@ PreProcessPacket::~PreProcessPacket() {
 		}
 		delete [] this->qring;
 	}
-	extern int opt_preprocess_packets_qring_sem_sync;
-	if(opt_preprocess_packets_qring_sem_sync) {
-		sem_destroy(&this->sem_qring_free_count);
-		sem_destroy(&this->sem_qring_filled_count);
-	}
 	extern int opt_preprocess_packets_next_thread_sem_sync;
 	if(opt_preprocess_packets_next_thread_sem_sync == 2) {
 		sem_destroy(&this->sem_items_ready);
@@ -11072,14 +11246,14 @@ PreProcessPacket::~PreProcessPacket() {
 		delete this->stackRtpBasic;
 	}
 	if(this->stackOtherBasic) {
-		this->stackOtherBasic->destroyAll_u_char();
+		this->stackOtherBasic->destroyAll<packet_s_stack>();
 		delete this->stackOtherBasic;
 	}
 	#if ENABLE_MOODY_CAMEL
 	if(this->stackSipMoodyCamel) {
-		u_char *p;
+		packet_s_process *p;
 		while(this->stackSipMoodyCamel->pop((void**)&p)) {
-			delete [] p;
+			delete p;
 		}
 		delete this->stackSipMoodyCamel;
 	}
@@ -11091,13 +11265,21 @@ PreProcessPacket::~PreProcessPacket() {
 		delete this->stackRtpMoodyCamel;
 	}
 	if(this->stackOtherMoodyCamel) {
-		u_char *p;
+		packet_s_stack *p;
 		while(this->stackOtherMoodyCamel->pop((void**)&p)) {
-			delete [] p;
+			delete p;
 		}
 		delete this->stackOtherMoodyCamel;
 	}
 	#endif
+	if(rtp_delay_queue_push_item) {
+		delete rtp_delay_queue_push_item;
+		rtp_delay_queue_push_item = NULL;
+	}
+	if(rtp_delay_queue_pop_item) {
+		delete rtp_delay_queue_pop_item;
+		rtp_delay_queue_pop_item = NULL;
+	}
 	while(rtp_delay_queue.size()) {
 		delete rtp_delay_queue.front();
 		rtp_delay_queue.pop();
@@ -11105,18 +11287,20 @@ PreProcessPacket::~PreProcessPacket() {
 }
 
 void PreProcessPacket::runOutThread() {
-	if(!this->outThreadState) {
-		this->outThreadState = 2;
+	this->lock_nothread();
+	if(!ATOMIC_LOAD(this->outThreadState)) {
+		VM_ATOMIC_STORE_RELEASE(this->outThreadState, 2);
 		getCpuUsagePerc_counter_at_start_out_thread = getCpuUsagePerc_counter;
 		vm_pthread_create_autodestroy(("t2 sip preprocess " + getNameTypeThread()).c_str(),
 					      &this->out_thread_handle, NULL, _PreProcessPacket_outThreadFunction, this, __FILE__, __LINE__);
 	}
+	this->unlock_nothread();
 }
 
 void PreProcessPacket::endOutThread(bool force) {
 	if(isActiveOutThread() &&
 	   (force || getCpuUsagePerc_counter > getCpuUsagePerc_counter_at_start_out_thread + 10)) {
-		outThreadState = 1;
+		VM_ATOMIC_STORE_RELEASE(outThreadState, 1);
 		this->wake_filled.notify_all();
 	}
 }
@@ -11557,6 +11741,10 @@ void *PreProcessPacket::outThreadFunction() {
 				__sync_synchronize();
 				batch_detach_x = this->qring_detach_x[this->readit];
 				if(if_unlikely(!preProcessPacket[ppt_detach]->push_packet_detach__active__prepare())) {
+					unsigned count = batch_detach_x->count;
+					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+						batch_detach_x->batch[batch_index]->hp.destroy_or_unlock_blockstore();
+					}
 					#if RQUEUE_SAFE
 						__SYNC_NULL(batch_detach_x->count);
 						__SYNC_NULL(batch_detach_x->used);
@@ -11699,8 +11887,12 @@ void *PreProcessPacket::outThreadFunction() {
 				if(if_unlikely(sverb.sniffer_threads_ext > 1 && thread_data)) {
 					tm_caplen = this->ensure_tm_caplen_buf(count);
 					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-						tm_caplen[batch_index] = batch_detach->batch[batch_index]->header_pt->caplen;
-						thread_data->inc_packets_in(tm_caplen[batch_index]);
+						if(!batch_detach->batch[batch_index]->skip && batch_detach->batch[batch_index]->header_pt) {
+							tm_caplen[batch_index] = batch_detach->batch[batch_index]->header_pt->caplen;
+							thread_data->inc_packets_in(tm_caplen[batch_index]);
+						} else {
+							tm_caplen[batch_index] = 0;
+						}
 					}
 				}
 				if(this->next_threads[0].thread_handle) {
@@ -12080,7 +12272,9 @@ void *PreProcessPacket::outThreadFunction() {
 				extern int opt_sip_tcp_reassembly_ext_quick_mod;
 				if(opt_sip_tcp_reassembly_ext && (opt_sip_tcp_reassembly_ext_quick_mod & 2)) {
 					extern TcpReassembly *tcpReassemblySipExt;
-					tcpReassemblySipExt->cleanup_simple();
+					if(tcpReassemblySipExt) {
+						tcpReassemblySipExt->cleanup_simple();
+					}
 				}
 			}
 		} else if(this->typePreProcessThread == ppt_pp_find_call) {
@@ -12243,7 +12437,13 @@ void *PreProcessPacket::outThreadFunction() {
 							if(sverb.sniffer_threads_ext > 1 && thread_data) {
 								thread_data->inc_packets_out(tm_caplen[batch_index]);
 							}
-							this->_process_FIND_CALL_push(batch->batch[batch_index]);
+							packet_s_process *packetS = batch->batch[batch_index];
+							if(if_unlikely(packetS->typeContentIsIpFixQos())) {
+								this->process_findIpfixQosCall(&packetS);
+							} else if(if_unlikely(packetS->typeContentIsHepLog())) {
+								this->process_findHepLogCall(&packetS);
+							}
+							this->_process_FIND_CALL_push(packetS);
 						}
 					} else {
 						__SYNC_SET_TO(this->active_threads_for_batch, _next_threads_count);
@@ -12332,6 +12532,10 @@ void *PreProcessPacket::outThreadFunction() {
 									this->process_findSipCall(&packetS);
 								}
 								this->process_createSipCall(&packetS);
+							} else if(if_unlikely(packetS->typeContentIsIpFixQos())) {
+								this->process_findIpfixQosCall(&packetS);
+							} else if(if_unlikely(packetS->typeContentIsHepLog())) {
+								this->process_findHepLogCall(&packetS);
 							}
 							this->_process_FIND_CALL_push(packetS);
 						}
@@ -12647,6 +12851,16 @@ void *PreProcessPacket::outThreadFunction() {
 				switch(this->typePreProcessThread) {
 				case ppt_sip:
 					this->process_batch_direct<ppt_sip>(batch, count);
+					{
+						extern bool opt_sip_tcp_reassembly_ext;
+						extern int opt_sip_tcp_reassembly_ext_quick_mod;
+						if(opt_sip_tcp_reassembly_ext && (opt_sip_tcp_reassembly_ext_quick_mod & 2)) {
+							extern TcpReassembly *tcpReassemblySipExt;
+							if(tcpReassemblySipExt) {
+								tcpReassemblySipExt->cleanup_simple();
+							}
+						}
+					}
 					break;
 				case ppt_extend:
 					this->process_batch_direct<ppt_extend>(batch, count);
@@ -12730,7 +12944,8 @@ void *PreProcessPacket::outThreadFunction() {
 			}
 		}
 	}
-	this->outThreadState = 0;
+	VM_ATOMIC_STORE_RELEASE(this->outThreadState, 0);
+	this->wake_free.notify_all();
 	syslog(LOG_NOTICE, "stop PreProcessPacket out thread %s/%i", this->getNameTypeThread().c_str(), this->outThreadId);
 	return(NULL);
 }
@@ -12796,6 +13011,7 @@ void PreProcessPacket::flushDownstream() {
 		if(rtp_delay_queue__use) {
 			if(rtp_delay_queue_push_item) {
 				if(rtp_delay_queue_push_item->count > 0) {
+					rtp_delay_queue_push_item->batch_time_ms = getTimeMS_rdtsc();
 					rtp_delay_queue.push(rtp_delay_queue_push_item);
 					rtp_delay_queue_last_time = rtp_delay_queue_push_item->batch[rtp_delay_queue_push_item->count - 1]->getTimeUS();
 				} else {
@@ -12867,24 +13083,19 @@ void PreProcessPacket::termNextThread() {
 void PreProcessPacket::processNextAction(packet_s_process *packetS) {
 	switch(packetS->next_action) {
 	case _ppna_push_to_extend:
-		if(!preProcessPacket[ppt_extend]->push_packet(packetS)) {
-			return;
-		}
-		break;
+		preProcessPacket[ppt_extend]->push_packet(packetS);
+		return;
 	case _ppna_push_to_rtp:
 		if(opt_t2_boost_direct_rtp) {
 			packetS->next_action = _ppna_destroy;
 		} else {
-			if(!preProcessPacket[ppt_pp_rtp]->push_packet(packetS)) {
-				return;
-			}
-		}
-		break;
-	case _ppna_push_to_other:
-		if(!preProcessPacket[ppt_pp_other]->push_packet(packetS)) {
+			preProcessPacket[ppt_pp_rtp]->push_packet(packetS);
 			return;
 		}
 		break;
+	case _ppna_push_to_other:
+		preProcessPacket[ppt_pp_other]->push_packet(packetS);
+		return;
 	}
 	if(packetS->__type == _t_packet_s_process && packetS->child_packets) {
 		if(packetS->child_packets_type == packet_s_process::_tchp_packet) {
@@ -13028,11 +13239,6 @@ void PreProcessPacket::terminate() {
 	this->wake_filled.notify_all();
 	this->wake_free.notify_all();
 	g_sip_rtp_sync.wake.notify_all();
-	extern int opt_preprocess_packets_qring_sem_sync;
-	if(opt_preprocess_packets_qring_sem_sync) {
-		sem_post(&this->sem_qring_filled_count);
-		sem_post(&this->sem_qring_free_count);
-	}
 	unsigned int usleepCounter = 0;
 	while(this->outThreadState) {
 		USLEEP_C(10, usleepCounter++);
@@ -13936,9 +14142,13 @@ void PreProcessPacket::process_sip(packet_s_process **packetS_ref) {
 				unsigned long time_l;
 				char *time = gettag_sip(packetS, "\nX-Siptrace-Time:", &time_l);
 				bool time_ok = false;
-				if(time) {
-					u_int32_t tv_sec = atol(time);
-					char *p_sep_us = strnchr(time, ' ', time_l) ;
+				if(time && time_l > 0) {
+					char timeBuf[64];
+					unsigned copyLen = MIN(time_l, sizeof(timeBuf) - 1);
+					memcpy(timeBuf, time, copyLen);
+					timeBuf[copyLen] = '\0';
+					u_int32_t tv_sec = atol(timeBuf);
+					char *p_sep_us = strchr(timeBuf, ' ');
 					if(p_sep_us &&
 					   tv_sec > packetS->getTime_s() - 2 * 24 * 60 * 60 &&
 					   tv_sec < packetS->getTime_s() + 2 * 24 * 60 * 60) {
@@ -14300,9 +14510,10 @@ void PreProcessPacket::autoStopLastLevelPreProcessPacket(bool force) {
 		cout << "suppress stop t2 thread" << endl;
 		return;
 	}
+	int min_i = opt_t2_boost_direct_rtp ? PreProcessPacket::ppt_detach : PreProcessPacket::ppt_detach_x;
 	int i = 0;
-	for(i = PreProcessPacket::ppt_end_base - 1; i > 0 && !preProcessPacket[i]->isActiveOutThread(); i--);
-	if(i > 0 && preProcessPacket[i]->isActiveOutThread()) {
+	for(i = PreProcessPacket::ppt_end_base - 1; i > min_i && !preProcessPacket[i]->isActiveOutThread(); i--);
+	if(i > min_i && preProcessPacket[i]->isActiveOutThread()) {
 		preProcessPacket[i]->stopOutThread(force);
 	}
 }
@@ -14335,11 +14546,6 @@ ProcessRtpPacket::ProcessRtpPacket(eType type, int indexThread) {
 	for(unsigned int i = 0; i < this->qring_length; i++) {
 		this->qring[i] = new FILE_LINE(26029) batch_packet_s_process(this->qring_batch_item_length);
 		this->qring[i]->used = 0;
-	}
-	extern int opt_preprocess_rtp_packets_qring_sem_sync;
-	if(opt_preprocess_rtp_packets_qring_sem_sync) {
-		sem_init(&this->sem_qring_free_count, 0, this->qring_length);
-		sem_init(&this->sem_qring_filled_count, 0, 0);
 	}
 	this->hash_find_flag = new FILE_LINE(26030) volatile int8_t[max(this->qring_batch_item_length, opt_batch_length_rtp_high_traffic)];
 	this->qring_push_index = 0;
@@ -14388,15 +14594,16 @@ ProcessRtpPacket::ProcessRtpPacket(eType type, int indexThread) {
 ProcessRtpPacket::~ProcessRtpPacket() {
 	terminate();
 	this->rtp_wait_buffer.term();
+	if(this->qring_push_index && this->qring_push_index_count &&
+	   this->qring_active_push_item && !this->qring_active_push_item->used) {
+		this->qring_active_push_item->count = this->qring_push_index_count;
+		this->qring_push_index = 0;
+		this->qring_push_index_count = 0;
+	}
 	for(unsigned int i = 0; i < this->qring_length; i++) {
 		delete this->qring[i];
 	}
 	delete [] this->qring;
-	extern int opt_preprocess_rtp_packets_qring_sem_sync;
-	if(opt_preprocess_rtp_packets_qring_sem_sync) {
-		sem_destroy(&this->sem_qring_free_count);
-		sem_destroy(&this->sem_qring_filled_count);
-	}
 	extern int opt_process_rtp_packets_hash_next_thread_sem_sync;
 	if(type == hash && opt_process_rtp_packets_hash_next_thread_sem_sync == 2) {
 		sem_destroy(&this->sem_items_ready);
@@ -15042,6 +15249,9 @@ inline bool ProcessRtpPacket::find_hash_add_call(packet_s_process_0 *packetS, Ca
 		#if not EXPERIMENTAL_SUPPRESS_CALL_CONFIRMATION_FOR_RTP_PROCESSING
 		if(call_confirmation_for_rtp_processing(call, iscaller, is_rtcp, c_branch, &packetS->call_info, packetS)) {
 		#endif
+			if(packetS->call_info.length >= packetS->max_calls()) {
+				return(false);
+			}
 			++counters[1];
 			if(!is_rtcp) {
 				++counter_rtp_only_packets;
@@ -15098,7 +15308,7 @@ inline bool ProcessRtpPacket::find_hash_add_call(packet_s_process_0 *packetS, Ca
 			packetS->call_info.calls[idx].thread_num_rd = call->proc.thread_num_rd;
 			__SYNC_INC(call->queue.rtp_in);
 			__SYNC_INC(packetS->call_info.length);
-			if(packetS->call_info.length >= packet_s_process_calls_info::max_calls()) {
+			if(packetS->call_info.length >= packetS->max_calls()) {
 				return(false);
 			}
 		#if not EXPERIMENTAL_SUPPRESS_CALL_CONFIRMATION_FOR_RTP_PROCESSING
@@ -15498,22 +15708,22 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 		int _find_hash_only_in_next_threads = opt_process_rtp_packets_hash_next_thread_sem_sync >= 1 && _process_rtp_packets_hash_next_threads > 1;
 		unsigned batch_index_distribute = 0;
 		memset((void*)this->hash_find_flag, 0, count * sizeof(this->hash_find_flag[0]));
+		if(ENABLE_DTLS_QUEUE_LOCKLESS) {
+			u_int64_t time_ms = getTimeMS_rdtsc();
+			if(time_ms > dtls_queue.last_cleanup_ms + dtls_queue.cleanup_interval_ms) {
+				dtls_queue._cleanup(time_ms);
+			}
+			for(unsigned i = 0; i < count; i++) {
+				packet_s_process_0 *packetS = batch->batch[i];
+				if(packetS && packetS->isDtlsHandshake()) {
+					packetS->init2_rtp();
+					dtls_queue.push(packetS, true, false);
+				}
+			}
+		}
 		// Reader slots of Calltable::calls_hash_rwlock (cDistributedRWLock) are acquired per-chunk
 		// inside hash_next_threads / main thread (zero shared cache-line writes on the RTP read path).
 		if(this->hash_next_threads[0].thread_handle && !this->term_processRtp) {
-			if(ENABLE_DTLS_QUEUE_LOCKLESS) {
-				u_int64_t time_ms = getTimeMS_rdtsc();
-				if(time_ms > dtls_queue.last_cleanup_ms + dtls_queue.cleanup_interval_ms) {
-					dtls_queue._cleanup(time_ms);
-				}
-				for(unsigned i = 0; i < count; i++) {
-					packet_s_process_0 *packetS = batch->batch[i];
-					if(packetS->isDtlsHandshake()) {
-						packetS->init2_rtp();
-						dtls_queue.push(packetS, true, false);
-					}
-				}
-			}
 			__SYNC_SET_TO(this->active_threads_for_batch, _process_rtp_packets_hash_next_threads);
 			for(int i = 0; i < _process_rtp_packets_hash_next_threads; i++) {
 				this->hash_next_threads[i].hash_data.null();
@@ -15922,11 +16132,6 @@ void ProcessRtpPacket::terminate() {
 	this->wake_filled.notify_all();
 	this->wake_free.notify_all();
 	g_sip_rtp_sync.wake.notify_all();
-	extern int opt_preprocess_rtp_packets_qring_sem_sync;
-	if(opt_preprocess_rtp_packets_qring_sem_sync) {
-		sem_post(&this->sem_qring_filled_count);
-		sem_post(&this->sem_qring_free_count);
-	}
 	if(this->out_thread_handle) {
 		pthread_join(this->out_thread_handle, NULL);
 		this->out_thread_handle = 0;
@@ -16107,11 +16312,6 @@ void rtp_read_thread::alloc_qring() {
 			this->qring[i] = new FILE_LINE(26037) batch_packet_rtp(this->qring_batch_item_length);
 			this->qring[i]->used = 0;
 		}
-		extern int opt_rtp_read_thread_qring_sem_sync;
-		if(opt_rtp_read_thread_qring_sem_sync) {
-			sem_init(&this->sem_qring_free_count, 0, this->qring_length);
-			sem_init(&this->sem_qring_filled_count, 0, 0);
-		}
 	}
 }
 
@@ -16136,20 +16336,11 @@ void rtp_read_thread::term_qring() {
 	if(this->qring) {
 		this->wake_filled.notify_all();
 		this->wake_free.notify_all();
-		extern int opt_rtp_read_thread_qring_sem_sync;
-		if(opt_rtp_read_thread_qring_sem_sync) {
-			sem_post(&this->sem_qring_filled_count);
-			sem_post(&this->sem_qring_free_count);
-		}
 		for(unsigned int i = 0; i < this->qring_length; i++) {
 			delete this->qring[i];
 		}
 		delete [] this->qring;
 		this->qring = NULL;
-		if(opt_rtp_read_thread_qring_sem_sync) {
-			sem_destroy(&this->sem_qring_free_count);
-			sem_destroy(&this->sem_qring_filled_count);
-		}
 	}
 }
 
@@ -16179,7 +16370,7 @@ void trace_call(u_char *packet, unsigned caplen, int pcapLinkHeaderType,
 		if(!header_ip_offset) {
 			u_int16_t protocol;
 			u_int16_t vlan;
-			if(!parseEtherHeader(pcapLinkHeaderType, packet,
+			if(!parseEtherHeader(pcapLinkHeaderType, packet, caplen,
 					     NULL, NULL,
 					     header_ip_offset, protocol, vlan)) {
 				return;

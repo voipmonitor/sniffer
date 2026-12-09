@@ -25,10 +25,11 @@ bool vmIP::setFromString(const char *ip_str) {
 			v6 = true;
 			if(ip_str[0] == '[') {
 				unsigned ip_str_length = strlen(ip_str);
-				if(ip_str[ip_str_length - 1] == ']') {
+				if(ip_str_length >= 2 && ip_str[ip_str_length - 1] == ']') {
 					char ip_str_tmp[100];
-					strncpy(ip_str_tmp, ip_str + 1, min(ip_str_length - 2, (unsigned)sizeof(ip_str_tmp)));
-					ip_str_tmp[min(ip_str_length - 2, (unsigned)sizeof(ip_str_tmp))] = 0;
+					unsigned copy_len = min(ip_str_length - 2, (unsigned)sizeof(ip_str_tmp) - 1);
+					memcpy(ip_str_tmp, ip_str + 1, copy_len);
+					ip_str_tmp[copy_len] = 0;
 					if(inet_pton(AF_INET6, ip_str_tmp, &ip.v6)) {
 						for(unsigned i = 0; i < 4; i++) {
 							ip.v6.__in6_u.__u6_addr32[i] = ntohl(ip.v6.__in6_u.__u6_addr32[i]);
@@ -78,8 +79,9 @@ bool vmIP::setFromString(const char *ip_str, const char **end_ptr) {
 			}
 			if(ip_str_length > 0) {
 				char ip_str_tmp[100];
-				strncpy(ip_str_tmp, ip_str, min(ip_str_length, (unsigned)sizeof(ip_str_tmp)));
-				ip_str_tmp[min(ip_str_length, (unsigned)sizeof(ip_str_tmp))] = 0;
+				unsigned copy_len = min(ip_str_length, (unsigned)sizeof(ip_str_tmp) - 1);
+				memcpy(ip_str_tmp, ip_str, copy_len);
+				ip_str_tmp[copy_len] = 0;
 				if(inet_pton(AF_INET6, ip_str_tmp, &ip.v6)) {
 					for(unsigned i = 0; i < 4; i++) {
 						ip.v6.__in6_u.__u6_addr32[i] = ntohl(ip.v6.__in6_u.__u6_addr32[i]);
@@ -101,8 +103,9 @@ bool vmIP::setFromString(const char *ip_str, const char **end_ptr) {
 	}
 	if(ip_str_length > 0) {
 		char ip_str_tmp[100];
-		strncpy(ip_str_tmp, ip_str, min(ip_str_length, (unsigned)sizeof(ip_str_tmp)));
-		ip_str_tmp[min(ip_str_length, (unsigned)sizeof(ip_str_tmp))] = 0;
+		unsigned copy_len = min(ip_str_length, (unsigned)sizeof(ip_str_tmp) - 1);
+		memcpy(ip_str_tmp, ip_str, copy_len);
+		ip_str_tmp[copy_len] = 0;
 		if(inet_pton(AF_INET, ip_str_tmp, &ip.v4.n)) {
 			ip.v4.n = ntohl(ip.v4.n);
 			if(end_ptr) {

@@ -221,6 +221,7 @@ struct sSipRtpSync {
 	u_int32_t seal_for_rtp_batch() __attribute__((noinline));
 	void on_slot_empty() __attribute__((noinline));
 	void set_rtp_wait_target(ProcessRtpPacket *target) __attribute__((noinline, cold));
+	void reset() __attribute__((noinline, cold));
 	static inline bool is_before(u_int32_t a, u_int32_t b) {
 		return (int32_t)(a - b) < 0;
 	}
@@ -285,6 +286,7 @@ private:
 	u_int32_t seal_for_rtp_batch() __attribute__((noinline));
 	void on_slot_empty() __attribute__((noinline));
 	void set_rtp_wait_target(ProcessRtpPacket *target) __attribute__((noinline, cold));
+	void reset() __attribute__((noinline, cold));
 	inline bool is_done(u_int32_t req) const {
 		return !req || !is_before(ATOMIC_LOAD(completed_seq), req);
 	}
@@ -716,6 +718,7 @@ struct packet_s {
 		return(header_pt->ts.tv_usec);
 	}
 	inline void init() {
+		skip = false;
 		_blockstore_lock = false;
 		_packet_alloc_type = _t_packet_alloc_na;
 		#if not EXPERIMENTAL_SUPPRESS_AUDIOCODES
@@ -917,6 +920,8 @@ struct packet_s_stack : public packet_s {
 struct packet_s_plus_pointer : public packet_s {
 	inline packet_s_plus_pointer() {
 		__type = _t_packet_s_plus_pointer;
+		p_pointer[0] = NULL;
+		p_pointer[1] = NULL;
 	}
 	void *p_pointer[2];
 };
@@ -1008,6 +1013,9 @@ struct packet_s_process_0 : public packet_s_stack {
 	static inline void set_size_of() {
 		__size_of = _size_of();
 	}
+	inline int max_calls() const {
+		return(__type == _t_packet_s_process_0 ? packet_s_process_calls_info::max_calls() : 1);
+	}
 	inline packet_s_process_0() {
 		create_init();
 	}
@@ -1042,6 +1050,7 @@ struct packet_s_process_0 : public packet_s_stack {
 		packet_s_stack::term();
 		if(insert_packets) {
 			delete (list<packet_s_process_0*>*)insert_packets;
+			insert_packets = NULL;
 		}
 	}
 	inline void new_alloc_packet_header() {
@@ -1054,6 +1063,7 @@ struct packet_s_process_0 : public packet_s_stack {
 		memcpy(packet_new, packet, header_pt->caplen);
 		header_pt = header_pt_new;
 		packet = packet_new;
+		_packet_alloc_type = _t_packet_alloc_header_std;
 	}
 	inline void set_reuse_counter(u_int8_t inc = 1) {
 		reuse_counter_lock();
@@ -1207,6 +1217,8 @@ struct packet_s_process : public packet_s_process_0 {
 		if(child_packets && child_packets_type == _tchp_list) {
 			delete (list<packet_s_process*>*)child_packets;
 		}
+		child_packets = NULL;
+		child_packets_type = _tchp_none;
 	}
 	void set_callid(char *callid_input, unsigned callid_length = 0) {
 		if(!callid_length) {
@@ -1746,8 +1758,6 @@ public:
 	cPaddedSpinLock push_lock_sync;
 	cAdaptiveWake wake_free;
 	cAdaptiveWake wake_filled;
-	sem_t sem_qring_free_count;
-	sem_t sem_qring_filled_count;
 	// Prevent false sharing between adjacent elements of rtp_threads[]
 	char _pad_end[VM_CACHELINE_SIZE];
 };

@@ -1896,6 +1896,9 @@ bool Call::read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscal
 		timing.first_rtp_time_us = packetS->getTimeUS();
 	}
 	
+	if(packetS->datalen_() < sizeof(RTPFixedHeader)) {
+		return(false);
+	}
 	RTPFixedHeader* rtp_header = RTP::getHeader(packetS->data_());
 	
 	RTP *rtp_find = NULL;
@@ -2289,7 +2292,7 @@ bool Call::_read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int isca
 	u_int32_t pkt_datalen = packetS->datalen_();
 	unsigned int curSSRC;
 	bool udptl = false;
-	if(if_likely(IS_RTP(pkt_data, pkt_datalen))) {
+	if(if_likely(pkt_datalen >= sizeof(RTPFixedHeader) && IS_RTP(pkt_data, pkt_datalen))) {
 		if(if_likely(RTP::getVersion(pkt_data) == 2)) {
 			curSSRC = RTP::getSSRC(pkt_data);
 			if(if_unlikely(curSSRC == 0)) {
@@ -2755,7 +2758,7 @@ Call::_save_rtp(packet_s_process_0 *packetS, s_sdp_flags_base sdp_flags, char en
 				udptlDumper = iter->second;
 			}
 			bool enableDump;
-			if(packetS->isRtp()) {
+			if(packetS->isRtp() || packetS->datalen_() < sizeof(UDPTLFixedHeader)) {
 				enableDump = false;
 			} else {
 				enableDump = true;
@@ -2773,7 +2776,7 @@ Call::_save_rtp(packet_s_process_0 *packetS, s_sdp_flags_base sdp_flags, char en
 				u_int16_t header_ip_offset = 0;
 				u_int16_t protocol = 0;
 				u_int16_t vlan = VLAN_UNSET;
-				if(parseEtherHeader(packetS->dlt, (u_char*)packetS->packet, 
+				if(parseEtherHeader(packetS->dlt, (u_char*)packetS->packet, packetS->header_pt->caplen,
 						    &header_eth, NULL,
 						    header_ip_offset, protocol, vlan)) {
 					pcap_pkthdr *header = NULL;
@@ -2787,9 +2790,18 @@ Call::_save_rtp(packet_s_process_0 *packetS, s_sdp_flags_base sdp_flags, char en
 						header_eth = &eth_header_tmp;
 					}
 					header_eth->ether_type = htons(0x800);
-					unsigned dataLen = // eliminate padding
-						htons(((udphdr2*)(packetS->packet + packetS->header_ip_offset + packetS->header_ip_()->get_hdr_size()))->len) - 
-						sizeof(udphdr2);
+					unsigned dataLen = packetS->datalen_();
+					u_int32_t caplen = packetS->header_pt->caplen;
+					u_int32_t ip_rem = caplen > packetS->header_ip_offset ? caplen - packetS->header_ip_offset : 0;
+					if(ip_rem >= sizeof(iphdr2)) {
+						u_int16_t ip_hdr_size = packetS->header_ip_()->get_hdr_size(NULL, ip_rem);
+						if(ip_hdr_size != (u_int16_t)-1 && ip_rem >= (u_int32_t)ip_hdr_size + sizeof(udphdr2)) {
+							unsigned udp_len = ntohs(((udphdr2*)(packetS->packet + packetS->header_ip_offset + ip_hdr_size))->len);
+							if(udp_len >= sizeof(udphdr2)) {
+								dataLen = min(dataLen, udp_len - (unsigned)sizeof(udphdr2));
+							}
+						}
+					}
 					createSimpleUdpDataPacket(sizeof(ether_header), &header, &packet,
 								  (u_char*)header_eth, (u_char*)packetS->data_(), dataLen, 0,
 								  packetS->saddr_(), packetS->daddr_(), packetS->source_(), packetS->dest_(),

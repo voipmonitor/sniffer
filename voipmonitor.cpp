@@ -5882,6 +5882,8 @@ void terminate_processpacket() {
 		delete [] rtp_threads;
 		rtp_threads = NULL;
 	}
+	extern link_packets_queue dtls_queue;
+	dtls_queue.destroyAll();
 
 	if(preProcessPacketCallX) {
 		for(int i = 0; i < preProcessPacketCallX_count + 1; i++) {
@@ -5909,6 +5911,7 @@ void terminate_processpacket() {
 			preProcessPacket[i] = NULL;
 		}
 	}
+	g_sip_rtp_sync.reset();
 	preProcessPacketCallX_count = 0;
 	preProcessPacketCallX_state = PreProcessPacket::callx_na;
 }

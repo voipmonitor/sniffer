@@ -1746,75 +1746,180 @@ bool changePacketPayload(u_char *packet, pcap_pkthdr *header,
 			 bool sip) {
 	*packet_new = NULL;
 	*header_new = NULL;
+	if(!packet || !header || (payload_new_len > 0 && !payload_new)) {
+		return(false);
+	}
+	unsigned caplen = header->caplen;
 	if(header_ip_encaps_offset == 0 || header_ip_encaps_offset == 0xFFFF) {
-		u_int16_t protocol;
-		u_int16_t vlan;
-		if(!parseEtherHeader(dlt, packet,
+		u_int16_t protocol = 0;
+		u_int16_t vlan = VLAN_UNSET;
+		if(!parseEtherHeader(dlt, packet, caplen,
 				     NULL, NULL,
 				     header_ip_encaps_offset, protocol, vlan)) {
 			return(false);
 		}
+		if(protocol != ETHERTYPE_IP
+		   #if VM_IPV6
+		   && protocol != ETHERTYPE_IPV6
+		   #endif
+		   ) {
+			return(false);
+		}
+	}
+	if(header_ip_encaps_offset == 0xFFFF ||
+	   caplen <= header_ip_encaps_offset ||
+	   caplen - header_ip_encaps_offset < sizeof(iphdr2)) {
+		return(false);
+	}
+	bool has_target_offset = (header_ip_offset != 0 && header_ip_offset != 0xFFFF);
+	if(has_target_offset && header_ip_encaps_offset > header_ip_offset) {
+		return(false);
 	}
 	unsigned h_ip_counter = 0;
 	unsigned h_ip_offsets[20];
 	unsigned h_ip_offset = header_ip_encaps_offset;
-	while(h_ip_counter < sizeof(h_ip_offsets) / sizeof(h_ip_offsets[0]) - 1) {
+	iphdr2 *first_ip = (iphdr2*)(packet + h_ip_offset);
+	if(!first_ip->version_is_ok() ||
+	   (first_ip->version == 6 && caplen - h_ip_offset < sizeof(ip6hdr2))) {
+		return(false);
+	}
+	while(h_ip_counter < sizeof(h_ip_offsets) / sizeof(h_ip_offsets[0])) {
 		h_ip_offsets[h_ip_counter] = h_ip_offset;
 		++h_ip_counter;
+		if((has_target_offset && h_ip_offset >= header_ip_offset) ||
+		   h_ip_counter >= sizeof(h_ip_offsets) / sizeof(h_ip_offsets[0])) {
+			break;
+		}
 		int next_h_ip_offset = findNextHeaderIp((iphdr2*)(packet + h_ip_offset), h_ip_offset,
-							packet, header->caplen, NULL);
-		if(next_h_ip_offset > 0) {
-			h_ip_offset += next_h_ip_offset;
+							packet, caplen, NULL);
+		if(next_h_ip_offset > 0 &&
+		   (unsigned)next_h_ip_offset <= caplen - h_ip_offset &&
+		   caplen - h_ip_offset - (unsigned)next_h_ip_offset >= sizeof(iphdr2) &&
+		   (!has_target_offset || h_ip_offset + (unsigned)next_h_ip_offset <= header_ip_offset)) {
+			unsigned next_off = h_ip_offset + (unsigned)next_h_ip_offset;
+			iphdr2 *next_ip = (iphdr2*)(packet + next_off);
+			if(!next_ip->version_is_ok() ||
+			   (next_ip->version == 6 && caplen - next_off < sizeof(ip6hdr2))) {
+				break;
+			}
+			h_ip_offset = next_off;
 		} else {
 			break;
 		}
 	}
-	if(header_ip_offset == 0 || header_ip_offset == 0xFFFF) {
-		header_ip_offset = h_ip_offset;
-	} else if(header_ip_offset != h_ip_offset) {
+	unsigned target_ip_offset = has_target_offset ? header_ip_offset : h_ip_offset;
+	if(!h_ip_counter || h_ip_offsets[h_ip_counter - 1] != target_ip_offset) {
 		return(false);
 	}
-	iphdr2 *h_ip = (iphdr2*)(packet + header_ip_offset);
+	iphdr2 *h_ip = (iphdr2*)(packet + target_ip_offset);
+	unsigned ip_rem = caplen - target_ip_offset;
+	u_int8_t ip_proto = 0;
+	u_int16_t ip_hdr_size = h_ip->get_hdr_size(&ip_proto, ip_rem);
+	if(ip_hdr_size == (u_int16_t)-1 || ip_rem < ip_hdr_size) {
+		return(false);
+	}
+	u_int8_t proto = (ip_proto != IPPROTO_ESP) ? ip_proto : h_ip->get_protocol(ip_rem);
 	udphdr2 *h_udp = NULL;
 	tcphdr2 *h_tcp = NULL;
 	u_char *data = NULL;
 	unsigned datalen = 0;
-	if(h_ip->get_protocol() == IPPROTO_UDP) {
-		h_udp = (udphdr2*)((u_char*)h_ip + h_ip->get_hdr_size());
-		datalen = get_udp_data_len(h_ip, h_udp, (char**)&data, packet, header->caplen);
-	} else if(h_ip->get_protocol() == IPPROTO_TCP) {
-		h_tcp = (tcphdr2*)((u_char*)h_ip + h_ip->get_hdr_size());
-		datalen = get_tcp_data_len(h_ip, h_tcp, (char**)&data, packet, header->caplen);
+	if(proto == IPPROTO_UDP) {
+		if(ip_rem < (unsigned)ip_hdr_size + sizeof(udphdr2)) {
+			return(false);
+		}
+		h_udp = (udphdr2*)((u_char*)h_ip + ip_hdr_size);
+		datalen = get_udp_data_len(h_ip, h_udp, (char**)&data, packet, caplen);
+	} else if(proto == IPPROTO_TCP) {
+		if(ip_rem < (unsigned)ip_hdr_size + sizeof(tcphdr2)) {
+			return(false);
+		}
+		h_tcp = (tcphdr2*)((u_char*)h_ip + ip_hdr_size);
+		unsigned tcp_hdr_len = get_tcp_header_len(h_tcp);
+		if(tcp_hdr_len < sizeof(tcphdr2) || ip_rem < (unsigned)ip_hdr_size + tcp_hdr_len) {
+			return(false);
+		}
+		datalen = get_tcp_data_len(h_ip, h_tcp, (char**)&data, packet, caplen);
 	} else {
 		return(false);
 	}
+	if(!data || data < packet || (unsigned)(data - packet) > caplen) {
+		return(false);
+	}
+	unsigned data_offset = (unsigned)(data - packet);
+	if(datalen > caplen - data_offset) {
+		return(false);
+	}
 	if(payload_new_len != datalen) {
-		int diffLen = payload_new_len - datalen;
+		int64_t diffLen = (int64_t)payload_new_len - (int64_t)datalen;
+		int64_t packet_new_len_64 = (int64_t)caplen + diffLen;
+		if(packet_new_len_64 < (int64_t)data_offset || packet_new_len_64 > 0xFFFFFFFFLL) {
+			return(false);
+		}
+		unsigned packet_new_len = (unsigned)packet_new_len_64;
+		unsigned packet_new_data_len = packet_new_len - data_offset;
 		*header_new = new FILE_LINE(0) pcap_pkthdr;
 		memcpy(*header_new, header, sizeof(pcap_pkthdr));
-		unsigned packet_new_len = header->caplen + diffLen;
-		unsigned packet_new_data_len = packet_new_len - (data - packet);
 		*packet_new = new FILE_LINE(0) u_char[packet_new_len];
 		memset(*packet_new, 0, packet_new_len);
-		memcpy(*packet_new, packet, (data - packet));
-		memcpy(*packet_new + (data - packet), payload_new, min(payload_new_len, packet_new_data_len));
+		if(data_offset > 0) {
+			memcpy(*packet_new, packet, data_offset);
+		}
+		if(payload_new_len > 0) {
+			memcpy(*packet_new + data_offset, payload_new, min(payload_new_len, packet_new_data_len));
+		}
 		for(unsigned i = 0; i < h_ip_counter; i++) {
-			iphdr2 *h_ip = (iphdr2*)(*packet_new + h_ip_offsets[i]);
-			h_ip->set_tot_len(h_ip->get_tot_len() + diffLen);
-			h_ip->set_check(0);
-			if(h_ip->get_protocol() == IPPROTO_UDP) {
-				udphdr2* h_udp = (udphdr2*)((u_char*)h_ip + h_ip->get_hdr_size());
-				h_udp->len = htons(ntohs(h_udp->len) + diffLen);
-				h_udp->check = 0;
-			} else if(h_ip->get_protocol() == IPPROTO_TCP) {
-				tcphdr2* h_tcp = (tcphdr2*)((u_char*)h_ip + h_ip->get_hdr_size());
-				h_tcp->check = 0;
+			if(h_ip_offsets[i] >= packet_new_len || packet_new_len - h_ip_offsets[i] < sizeof(iphdr2)) {
+				continue;
+			}
+			iphdr2 *h_ip_orig = (iphdr2*)(packet + h_ip_offsets[i]);
+			unsigned orig_ip_rem = caplen - h_ip_offsets[i];
+			iphdr2 *h_ip_new = (iphdr2*)(*packet_new + h_ip_offsets[i]);
+			unsigned new_ip_rem = packet_new_len - h_ip_offsets[i];
+			if(!h_ip_new->version_is_ok() ||
+			   (h_ip_new->version == 6 && new_ip_rem < sizeof(ip6hdr2))) {
+				continue;
+			}
+			u_int8_t cur_proto = 0;
+			u_int16_t cur_hdr_size = h_ip_orig->get_hdr_size(&cur_proto, orig_ip_rem);
+			u_int8_t cur_l4_proto = (cur_proto != IPPROTO_ESP) ? cur_proto : h_ip_orig->get_protocol(orig_ip_rem);
+			u_int32_t old_tot_len = h_ip_new->get_tot_len();
+			bool unspec_tot_len = (h_ip_new->version == 4 && old_tot_len == 0) ||
+					      (h_ip_new->version == 6 && old_tot_len == sizeof(ip6hdr2) && cur_proto != IPPROTO_ESP);
+			if(!unspec_tot_len) {
+				u_int32_t min_tot_len = (h_ip_new->version == 6) ? sizeof(ip6hdr2) : sizeof(iphdr2);
+				u_int32_t max_tot_len = (h_ip_new->version == 6) ? (0xFFFFu + sizeof(ip6hdr2)) : 0xFFFFu;
+				int64_t new_tot_len = (int64_t)old_tot_len + diffLen;
+				if(new_tot_len >= (int64_t)min_tot_len && new_tot_len <= (int64_t)max_tot_len) {
+					h_ip_new->set_tot_len((u_int32_t)new_tot_len);
+				}
+			}
+			h_ip_new->set_check(0);
+			if(cur_hdr_size != (u_int16_t)-1) {
+				if(cur_l4_proto == IPPROTO_UDP && new_ip_rem >= (unsigned)cur_hdr_size + sizeof(udphdr2)) {
+					udphdr2* h_udp_new = (udphdr2*)((u_char*)h_ip_new + cur_hdr_size);
+					u_int16_t old_udp_len = ntohs(h_udp_new->len);
+					if(old_udp_len != 0) {
+						int64_t new_udp_len = (int64_t)old_udp_len + diffLen;
+						if(new_udp_len >= (int64_t)sizeof(udphdr2) && new_udp_len <= 0xFFFF) {
+							h_udp_new->len = htons((u_int16_t)new_udp_len);
+						}
+					}
+					h_udp_new->check = 0;
+				} else if(cur_l4_proto == IPPROTO_TCP && new_ip_rem >= (unsigned)cur_hdr_size + sizeof(tcphdr2)) {
+					tcphdr2* h_tcp_new = (tcphdr2*)((u_char*)h_ip_new + cur_hdr_size);
+					h_tcp_new->check = 0;
+				}
 			}
 		}
-		(*header_new)->caplen += diffLen;
-		(*header_new)->len += diffLen;
+		(*header_new)->caplen = packet_new_len;
+		int64_t new_hdr_len = (int64_t)(*header_new)->len + diffLen;
+		(*header_new)->len = (new_hdr_len >= (int64_t)packet_new_len && new_hdr_len <= 0xFFFFFFFFLL) ?
+				     (u_int32_t)new_hdr_len :
+				     packet_new_len;
 	} else {
-		memcpy(data, payload_new, min((unsigned)(header->caplen - (data - packet)), payload_new_len));
+		if(payload_new_len > 0) {
+			memcpy(data, payload_new, min(caplen - data_offset, payload_new_len));
+		}
 	}
 	return(true);
 }
@@ -1978,7 +2083,7 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 					u_int16_t header_ip_offset = 0;
 					u_int16_t protocol = 0;
 					u_int16_t vlan = VLAN_UNSET;
-					if(parseEtherHeader(dlt, (u_char*)packet, 
+					if(parseEtherHeader(dlt, (u_char*)packet, header->caplen,
 							    NULL, NULL,
 							    header_ip_offset, protocol, vlan)) {
 						unsigned iphdrSize = ((iphdr2*)(packet + header_ip_offset))->get_hdr_size();
@@ -2071,7 +2176,7 @@ bool PcapDumper::fixSyntheticTcpSeqAck(int dlt, const u_char *packet, pcap_pkthd
 	u_int16_t header_ip_offset = 0;
 	u_int16_t protocol = 0;
 	u_int16_t vlan = VLAN_UNSET;
-	if(!parseEtherHeader(dlt, (u_char*)packet, NULL, NULL, header_ip_offset, protocol, vlan)) {
+	if(!parseEtherHeader(dlt, (u_char*)packet, header->caplen, NULL, NULL, header_ip_offset, protocol, vlan)) {
 		return(false);
 	}
 	iphdr2 *header_ip = (iphdr2*)(packet + header_ip_offset);
@@ -6920,7 +7025,7 @@ void createSimpleTcpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		u_int16_t header_ip_offset = 0;
 		u_int16_t protocol = 0;
 		u_int16_t vlan = VLAN_UNSET;
-		if(parseEtherHeader(dlt, (u_char*)*packet, 
+		if(parseEtherHeader(dlt, (u_char*)*packet, packet_length,
 				    NULL, &header_ppp_o_e,
 				    header_ip_offset, protocol, vlan) &&
 		   header_ppp_o_e) {
@@ -6937,35 +7042,84 @@ void convertAnonymousInPacket(sHeaderPacket *header_packet, pcapProcessData *ppd
 	}
 	cConfigItem_net_map::t_net_map *net_map = (cConfigItem_net_map::t_net_map*)_net_map;
 	cConfigItem_domain_map::t_domain_map *domain_map = (cConfigItem_domain_map::t_domain_map*)_domain_map;
+	unsigned caplen = HPH(header_packet)->caplen;
+	unsigned header_ip_encaps_offset = (header_packet->header_ip_encaps_offset != 0xFFFF &&
+					    header_packet->header_ip_encaps_offset <= ppd->header_ip_offset) ?
+					   header_packet->header_ip_encaps_offset :
+					   ppd->header_ip_offset;
+	if(caplen < header_ip_encaps_offset + sizeof(iphdr2)) {
+		*header_new = NULL;
+		*packet_new = NULL;
+		return;
+	}
 	unsigned headers_ip_counter = 0;
 	unsigned headers_ip_offset[20];
-	unsigned header_ip_offset = header_packet->header_ip_encaps_offset;
+	unsigned header_ip_offset = header_ip_encaps_offset;
 	while(headers_ip_counter < sizeof(headers_ip_offset) / sizeof(headers_ip_offset[0]) - 1) {
 		headers_ip_offset[headers_ip_counter] = header_ip_offset;
 		++headers_ip_counter;
+		if(header_ip_offset >= ppd->header_ip_offset) {
+			break;
+		}
 		int next_header_ip_offset = findNextHeaderIp((iphdr2*)(HPP(header_packet) + header_ip_offset), header_ip_offset,
-							     HPP(header_packet), HPH(header_packet)->caplen, NULL);
-		if(next_header_ip_offset > 0) {
+							     HPP(header_packet), caplen, NULL);
+		if(next_header_ip_offset > 0 &&
+		   header_ip_offset + (unsigned)next_header_ip_offset <= ppd->header_ip_offset &&
+		   header_ip_offset + (unsigned)next_header_ip_offset + sizeof(iphdr2) <= caplen) {
 			header_ip_offset += next_header_ip_offset;
 		} else {
 			break;
 		}
 	}
-	unsigned caplen = HPH(header_packet)->caplen;
+	if(!headers_ip_counter || headers_ip_offset[headers_ip_counter - 1] != ppd->header_ip_offset) {
+		*header_new = NULL;
+		*packet_new = NULL;
+		return;
+	}
 	iphdr2 *header_ip = ppd->header_ip;
 	header_ip_offset = ppd->header_ip_offset;
-	tcphdr2 *header_tcp = ppd->flags.get_tcp() ? ppd->header_tcp : NULL;
-	udphdr2 *header_udp = !ppd->flags.get_tcp() ? ppd->header_udp : NULL;
 	u_char *payload_tcp_udp = NULL;
 	u_char *payload_ip = NULL;
-	unsigned payload_ip_length = MIN(header_ip->get_tot_len() - header_ip->get_hdr_size(),
-					 caplen - header_ip_offset - header_ip->get_hdr_size());
+	u_int8_t proto = 0;
+	unsigned ip_rem = caplen > header_ip_offset ? caplen - header_ip_offset : 0;
+	if(ip_rem < sizeof(iphdr2)) {
+		*header_new = NULL;
+		*packet_new = NULL;
+		return;
+	}
+	u_int16_t header_ip_size = header_ip->get_hdr_size(&proto, ip_rem);
+	if(header_ip_size == (u_int16_t)-1 || ip_rem < header_ip_size) {
+		*header_new = NULL;
+		*packet_new = NULL;
+		return;
+	}
+	u_int8_t l4_proto = (proto != IPPROTO_ESP) ? proto : header_ip->get_protocol(ip_rem);
+	tcphdr2 *header_tcp = (l4_proto == IPPROTO_TCP && ppd->flags.get_tcp()) ? ppd->header_tcp : NULL;
+	udphdr2 *header_udp = (l4_proto == IPPROTO_UDP && !ppd->flags.get_tcp() && ppd->header_udp != &ppd->header_udp_tmp) ? ppd->header_udp : NULL;
+	unsigned cap_ip_payload_length = ip_rem - header_ip_size;
+	u_int32_t ip_tot_len = header_ip->get_tot_len();
+	bool unspec_tot_len = (header_ip->version == 4 && ip_tot_len == 0) ||
+			      (header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2) && proto != IPPROTO_ESP);
+	unsigned tot_ip_payload_length = unspec_tot_len ? cap_ip_payload_length :
+					 (ip_tot_len > header_ip_size ? ip_tot_len - header_ip_size : 0);
+	unsigned payload_ip_length = MIN(tot_ip_payload_length, cap_ip_payload_length);
 	bool mod = false;
-	if(header_tcp || header_udp) {
-		unsigned header_tcp_udp_length = (ppd->flags.get_tcp() ? get_tcp_header_len(header_tcp) : get_udp_header_len(header_udp));
+	unsigned header_tcp_udp_length = 0;
+	if(header_tcp && payload_ip_length >= sizeof(tcphdr2)) {
+		header_tcp_udp_length = get_tcp_header_len(header_tcp);
+		if(header_tcp_udp_length < sizeof(tcphdr2) || header_tcp_udp_length > payload_ip_length) {
+			header_tcp_udp_length = 0;
+		}
+	} else if(header_udp && payload_ip_length >= sizeof(udphdr2)) {
+		header_tcp_udp_length = get_udp_header_len(header_udp);
+		if(header_tcp_udp_length < sizeof(udphdr2) || header_tcp_udp_length > payload_ip_length) {
+			header_tcp_udp_length = 0;
+		}
+	}
+	if(header_tcp_udp_length) {
 		unsigned payload_tcp_udp_length = payload_ip_length - header_tcp_udp_length;
 		payload_tcp_udp = new FILE_LINE(0) u_char[payload_tcp_udp_length + 1];
-		memcpy(payload_tcp_udp, (u_char*)header_ip + header_ip->get_hdr_size() + header_tcp_udp_length, payload_tcp_udp_length);
+		memcpy(payload_tcp_udp, (u_char*)header_ip + header_ip_size + header_tcp_udp_length, payload_tcp_udp_length);
 		payload_tcp_udp[payload_tcp_udp_length] = 0;
 		bool do_convert_sip = false;
 		if(check_sip((char*)payload_tcp_udp, payload_tcp_udp_length, NULL, ppd->flags.get_tcp())) {
@@ -6975,17 +7129,17 @@ void convertAnonymousInPacket(sHeaderPacket *header_packet, pcapProcessData *ppd
 					bool allocData;
 					u_char *ws_data = ws.decodeData(&allocData, payload_tcp_udp_length);
 					if(ws_data) {
-						delete [] payload_tcp_udp;
-						payload_tcp_udp_length =  ppd->flags.get_tcp() ?
-									   min((u_int64_t)(header_tcp_udp_length - ws.getHeaderLength()),
-									       ws.getDataLength()) :
-									   ws.getDataLength();
-						payload_tcp_udp = new FILE_LINE(0)u_char[payload_tcp_udp_length + 1];
-						memcpy(payload_tcp_udp, ws_data, payload_tcp_udp_length);
-						payload_tcp_udp[payload_tcp_udp_length] = 0;
+						u_int64_t ws_data_len = min((u_int64_t)(payload_tcp_udp_length - ws.getHeaderLength()),
+									    ws.getDataLength());
+						u_char *new_payload = new FILE_LINE(0) u_char[ws_data_len + 1];
+						memcpy(new_payload, ws_data, ws_data_len);
+						new_payload[ws_data_len] = 0;
 						if(allocData) {
 							delete [] ws_data;
 						}
+						delete [] payload_tcp_udp;
+						payload_tcp_udp = new_payload;
+						payload_tcp_udp_length = ws_data_len;
 					} else {
 						delete [] payload_tcp_udp;
 						payload_tcp_udp = NULL;
@@ -7009,7 +7163,7 @@ void convertAnonymousInPacket(sHeaderPacket *header_packet, pcapProcessData *ppd
 			u_char *payload_tcp_udp_mod;
 			unsigned payload_tcp_udp_mod_length;
 			if(convertAnonymous_sip(payload_tcp_udp, &payload_tcp_udp_mod, &payload_tcp_udp_mod_length, net_map, domain_map)) {
-				delete payload_tcp_udp;
+				delete [] payload_tcp_udp;
 				payload_tcp_udp = payload_tcp_udp_mod;
 				payload_tcp_udp_length = payload_tcp_udp_mod_length;
 				mod = true;
@@ -7026,20 +7180,32 @@ void convertAnonymousInPacket(sHeaderPacket *header_packet, pcapProcessData *ppd
 	} 
 	if(!payload_ip) {
 		payload_ip = new FILE_LINE(0) u_char[payload_ip_length];
-		memcpy(payload_ip, (u_char*)header_ip + header_ip->get_hdr_size(), payload_ip_length);
+		memcpy(payload_ip, (u_char*)header_ip + header_ip_size, payload_ip_length);
 	}
 	iphdr2 *header_ip_dst = NULL;
+	u_int16_t header_ip_dst_size = 0;
 	int header_ip_dst_mod = false;
 	iphdr2 *header_ip_src = NULL;
 	for(int header_ip_i = headers_ip_counter - 1; header_ip_i >= 0; header_ip_i--) {
 		if(header_ip_dst) {
 			iphdr2 *header_ip_src_next = (iphdr2*)(HPP(header_packet) + headers_ip_offset[header_ip_i]);
-			unsigned between_ip_payload_length = (u_char*)header_ip_src - (u_char*)header_ip_src_next - header_ip_src_next->get_hdr_size();
-			unsigned payload_ip_next_length = payload_ip_length + header_ip_dst->get_hdr_size() + between_ip_payload_length;
+			unsigned src_next_rem = caplen > headers_ip_offset[header_ip_i] ? caplen - headers_ip_offset[header_ip_i] : 0;
+			if(src_next_rem < sizeof(iphdr2)) {
+				mod = false;
+				break;
+			}
+			u_int16_t src_next_hdr_size = header_ip_src_next->get_hdr_size(NULL, src_next_rem);
+			if(src_next_hdr_size == (u_int16_t)-1 ||
+			   (u_char*)header_ip_src < (u_char*)header_ip_src_next + src_next_hdr_size) {
+				mod = false;
+				break;
+			}
+			unsigned between_ip_payload_length = (u_char*)header_ip_src - (u_char*)header_ip_src_next - src_next_hdr_size;
+			unsigned payload_ip_next_length = payload_ip_length + header_ip_dst_size + between_ip_payload_length;
 			u_char *payload_ip_next = new u_char[payload_ip_next_length];
 			unsigned payload_ip_next_pos = 0;
 			if(between_ip_payload_length > 0) {
-				memcpy(payload_ip_next, (u_char*)header_ip_src_next + header_ip_src_next->get_hdr_size(), between_ip_payload_length);
+				memcpy(payload_ip_next, (u_char*)header_ip_src_next + src_next_hdr_size, between_ip_payload_length);
 				payload_ip_next_pos += between_ip_payload_length;
 				if(header_ip_dst_mod == 2 && payload_ip_next_pos >= 2) {
 					if(*(u_int16_t*)(payload_ip_next + payload_ip_next_pos - 2) == htons((header_ip_dst->version == 4 ? ETHERTYPE_IPV6 : ETHERTYPE_IP))) {
@@ -7047,36 +7213,48 @@ void convertAnonymousInPacket(sHeaderPacket *header_packet, pcapProcessData *ppd
 					}
 				}
 			}
-			memcpy(payload_ip_next + payload_ip_next_pos, header_ip_dst, header_ip_dst->get_hdr_size());
-			payload_ip_next_pos += header_ip_dst->get_hdr_size();
+			memcpy(payload_ip_next + payload_ip_next_pos, header_ip_dst, header_ip_dst_size);
+			payload_ip_next_pos += header_ip_dst_size;
 			memcpy(payload_ip_next + payload_ip_next_pos, payload_ip, payload_ip_length);
 			delete [] payload_ip;
 			payload_ip = payload_ip_next;
 			payload_ip_length = payload_ip_next_length;
-			delete header_ip_dst;
-			if(header_ip_src_next->get_protocol() == IPPROTO_UDP) {
+			iphdr2::destroy(header_ip_dst);
+			header_ip_dst = NULL;
+			header_ip_dst_size = 0;
+			if(header_ip_src_next->get_protocol(src_next_rem) == IPPROTO_UDP && payload_ip_length >= sizeof(udphdr2)) {
 				((udphdr2*)payload_ip)->len = htons(payload_ip_length);
 			}
 		}
 		header_ip_src = (iphdr2*)(HPP(header_packet) + headers_ip_offset[header_ip_i]);
-		if((header_ip_dst_mod = convertIPs_header_ip(header_ip_src, &header_ip_dst, net_map, true))) {
+		unsigned src_rem = caplen > headers_ip_offset[header_ip_i] ? caplen - headers_ip_offset[header_ip_i] : 0;
+		if(src_rem < sizeof(iphdr2)) {
+			mod = false;
+			break;
+		}
+		int conv_rslt = convertIPs_header_ip(header_ip_src, &header_ip_dst, net_map, true, src_rem, &header_ip_dst_size);
+		if(!header_ip_dst || !header_ip_dst_size) {
+			mod = false;
+			break;
+		}
+		if((header_ip_dst_mod = conv_rslt)) {
 			mod = true;
 		}
-		header_ip_dst->set_tot_len(payload_ip_length + header_ip_dst->get_hdr_size());
+		header_ip_dst->set_tot_len(payload_ip_length + header_ip_dst_size);
 	}
-	if(mod && payload_ip) {
-		unsigned packet_new_length = header_packet->header_ip_encaps_offset + header_ip_dst->get_hdr_size() + payload_ip_length;
+	if(mod && payload_ip && header_ip_dst) {
+		unsigned packet_new_length = header_ip_encaps_offset + header_ip_dst_size + payload_ip_length;
 		*packet_new = new FILE_LINE(0) u_char[packet_new_length];
 		unsigned packet_new_pos = 0;
-		memcpy(*packet_new, HPP(header_packet), header_packet->header_ip_encaps_offset);
-		packet_new_pos += header_packet->header_ip_encaps_offset;
+		memcpy(*packet_new, HPP(header_packet), header_ip_encaps_offset);
+		packet_new_pos += header_ip_encaps_offset;
 		if(header_ip_dst_mod == 2 && packet_new_pos >= 2) {
 			if(*(u_int16_t*)((*packet_new) + packet_new_pos - 2) == htons((header_ip_dst->version == 4 ? ETHERTYPE_IPV6 : ETHERTYPE_IP))) {
 				*(u_int16_t*)((*packet_new) + packet_new_pos - 2) = htons(header_ip_dst->version == 4 ? ETHERTYPE_IP : ETHERTYPE_IPV6);
 			}
 		}
-		memcpy(*packet_new + packet_new_pos, header_ip_dst, header_ip_dst->get_hdr_size());
-		packet_new_pos += header_ip_dst->get_hdr_size();
+		memcpy(*packet_new + packet_new_pos, header_ip_dst, header_ip_dst_size);
+		packet_new_pos += header_ip_dst_size;
 		memcpy(*packet_new + packet_new_pos, payload_ip, payload_ip_length);
 		*header_new = new FILE_LINE(0) pcap_pkthdr;
 		memcpy(*header_new, HPH(header_packet), sizeof(pcap_pkthdr));
@@ -7090,7 +7268,7 @@ void convertAnonymousInPacket(sHeaderPacket *header_packet, pcapProcessData *ppd
 		delete [] payload_ip;
 	}
 	if(header_ip_dst) {
-		delete header_ip_dst;
+		iphdr2::destroy(header_ip_dst);
 	}
 }
 
@@ -7220,10 +7398,22 @@ bool convertDomains_string(string &src, string &dst, void *_domain_map) {
 	return(mod);
 }
 
-int convertIPs_header_ip(iphdr2 *src, iphdr2 **dst, void *_net_map, bool force_create) {
+int convertIPs_header_ip(iphdr2 *src, iphdr2 **dst, void *_net_map, bool force_create, unsigned src_max_len, u_int16_t *dst_hdr_size) {
 	cConfigItem_net_map::t_net_map *net_map = (cConfigItem_net_map::t_net_map*)_net_map;
 	int mod = false;
+	if(dst_hdr_size) {
+		*dst_hdr_size = 0;
+	}
+	if(src_max_len && src_max_len < sizeof(iphdr2)) {
+		*dst = NULL;
+		return(0);
+	}
 	unsigned src_version = src->version;
+	u_int16_t src_hdr_size = src->get_hdr_size(NULL, src_max_len);
+	if(src_hdr_size == (u_int16_t)-1 || (src_max_len && src_hdr_size > src_max_len)) {
+		*dst = NULL;
+		return(0);
+	}
 	vmIP ip_src_src = src->get_saddr();
 	vmIP ip_src_dst = src->get_daddr();
 	vmIP ip_dst_src = cConfigItem_net_map::convIP(ip_src_src, net_map);
@@ -7231,18 +7421,37 @@ int convertIPs_header_ip(iphdr2 *src, iphdr2 **dst, void *_net_map, bool force_c
 	unsigned dst_version = ip_dst_src.is_v6() || ip_dst_dst.is_v6() ? 6 : 4;
 	if(ip_dst_src == ip_src_src && ip_dst_dst == ip_src_dst) {
 		if(force_create) {
-			*dst = iphdr2::create(dst_version);
-			memcpy(*dst, src, src->get_hdr_size());
+			*dst = iphdr2::create(dst_version, src_hdr_size);
+			memcpy(*dst, src, src_hdr_size);
+			if(dst_hdr_size) {
+				*dst_hdr_size = src_hdr_size;
+			}
 		}
 	} else {
 		mod = true;
-		*dst = iphdr2::create(dst_version);
 		if(dst_version == src_version) {
 			mod = true;
-			memcpy(*dst, src, src->get_hdr_size());
+			*dst = iphdr2::create(dst_version, src_hdr_size);
+			memcpy(*dst, src, src_hdr_size);
+			if(dst_hdr_size) {
+				*dst_hdr_size = src_hdr_size;
+			}
 		} else {
+			u_int8_t dst_proto = src->get_protocol(src_max_len);
+			#if VM_IPV6
+			if(dst_version == 6 && ip6hdr2::is_ext_header(dst_proto)) {
+				*dst = NULL;
+				return(0);
+			}
+			#endif
 			mod = 2;
-			(*dst)->set_protocol(src->get_protocol());
+			u_int16_t dst_alloc_size = (dst_version == 4 ? sizeof(iphdr2) : sizeof(ip6hdr2)) +
+						   (dst_proto == IPPROTO_ESP ? IPPROTO_ESP_HEADER_SIZE : 0);
+			*dst = iphdr2::create(dst_version, dst_alloc_size);
+			(*dst)->set_protocol(dst_proto);
+			if(dst_hdr_size) {
+				*dst_hdr_size = dst_alloc_size;
+			}
 		}
 		(*dst)->set_saddr(ip_dst_src);
 		(*dst)->set_daddr(ip_dst_dst);
@@ -7834,13 +8043,13 @@ TrafficDumper::~TrafficDumper() {
 }
 
 void TrafficDumper::dump(pcap_pkthdr* header, u_char* packet, int dlt, const char *interfaceName, u_int16_t header_ip_offset) {
-	if(!is_enabled) {
+	if(!is_enabled || !header || !packet) {
 		return;
 	}
 	if(header_ip_offset == 0 || header_ip_offset == 0xFFFF || header_ip_offset >= header->caplen) {
-		u_int16_t protocol;
-		u_int16_t vlan;
-		if(!parseEtherHeader(dlt, packet, NULL, NULL, header_ip_offset, protocol, vlan)) {
+		u_int16_t protocol = 0;
+		u_int16_t vlan = VLAN_UNSET;
+		if(!parseEtherHeader(dlt, packet, header->caplen, NULL, NULL, header_ip_offset, protocol, vlan)) {
 			return;
 		}
 		if(protocol != ETHERTYPE_IP
@@ -7850,16 +8059,25 @@ void TrafficDumper::dump(pcap_pkthdr* header, u_char* packet, int dlt, const cha
 		   ) {
 			return;
 		}
-		if(header_ip_offset >= header->caplen) {
+		if(header_ip_offset == 0xFFFF || header_ip_offset >= header->caplen) {
 			return;
 		}
 	}
-	iphdr2 *header_ip_encaps = (iphdr2*)(packet + header_ip_offset);
+	unsigned cur_ip_offset = header_ip_offset;
+	unsigned ip_rem = header->caplen - cur_ip_offset;
+	if(ip_rem < sizeof(iphdr2)) {
+		return;
+	}
+	iphdr2 *header_ip_encaps = (iphdr2*)(packet + cur_ip_offset);
+	if(!header_ip_encaps->version_is_ok() ||
+	   (header_ip_encaps->version == 6 && ip_rem < sizeof(ip6hdr2))) {
+		return;
+	}
 	iphdr2 *header_ip = header_ip_encaps;
 	bool is_frag = false;
 	bool frag_offset = false;
 	while(true) {
-		u_int16_t frag_data = header_ip->get_frag_data();
+		u_int16_t frag_data = header_ip->get_frag_data(ip_rem);
 		if(header_ip->is_more_frag(frag_data)) {
 			is_frag = true;
 		}
@@ -7867,16 +8085,23 @@ void TrafficDumper::dump(pcap_pkthdr* header, u_char* packet, int dlt, const cha
 			is_frag = true;
 			frag_offset = true;
 		}
-		int next_header_ip_offset = findNextHeaderIp(header_ip, header_ip_offset,
+		int next_header_ip_offset = findNextHeaderIp(header_ip, cur_ip_offset,
 							     packet, header->caplen);
-		if(next_header_ip_offset == 0) {
+		if(next_header_ip_offset <= 0 ||
+		   (unsigned)next_header_ip_offset > ip_rem ||
+		   ip_rem - (unsigned)next_header_ip_offset < sizeof(iphdr2)) {
 			break;
-		} else if(next_header_ip_offset < 0) {
-			break;
-		} else {
-			header_ip = (iphdr2*)((u_char*)header_ip + next_header_ip_offset);
-			header_ip_offset += next_header_ip_offset;
 		}
+		unsigned next_ip_offset = cur_ip_offset + (unsigned)next_header_ip_offset;
+		unsigned next_ip_rem = header->caplen - next_ip_offset;
+		iphdr2 *next_header_ip = (iphdr2*)(packet + next_ip_offset);
+		if(!next_header_ip->version_is_ok() ||
+		   (next_header_ip->version == 6 && next_ip_rem < sizeof(ip6hdr2))) {
+			break;
+		}
+		header_ip = next_header_ip;
+		cur_ip_offset = next_ip_offset;
+		ip_rem = next_ip_rem;
 	}
 	vmIP saddr = header_ip->get_saddr();
 	vmIP daddr = header_ip->get_daddr();
@@ -7888,21 +8113,23 @@ void TrafficDumper::dump(pcap_pkthdr* header, u_char* packet, int dlt, const cha
 	}
 	vmPort sport, dport;
 	bool has_ports = false;
-	u_int8_t ip_protocol = header_ip->get_protocol();
+	u_int8_t ip_protocol = header_ip->get_protocol(ip_rem);
 	if((ip_protocol == IPPROTO_TCP || ip_protocol == IPPROTO_UDP) &&
-	   (!is_frag || !frag_offset) &&
-	   header_ip_offset + header_ip->get_hdr_size() + 4u <= header->caplen) {
-		unsigned ip_hdr_size = header_ip->get_hdr_size();
-		if(ip_protocol == IPPROTO_UDP) {
-			udphdr2 *header_udp = (udphdr2*)((char*)header_ip + ip_hdr_size);
-			sport = header_udp->get_source();
-			dport = header_udp->get_dest();
-		} else {
-			tcphdr2 *header_tcp = (tcphdr2*)((char*)header_ip + ip_hdr_size);
-			sport = header_tcp->get_source();
-			dport = header_tcp->get_dest();
+	   (!is_frag || !frag_offset)) {
+		u_int16_t ip_hdr_size = header_ip->get_hdr_size(NULL, ip_rem);
+		if(ip_hdr_size != (u_int16_t)-1 &&
+		   ip_rem >= (u_int32_t)ip_hdr_size + 4u) {
+			if(ip_protocol == IPPROTO_UDP) {
+				udphdr2 *header_udp = (udphdr2*)((char*)header_ip + ip_hdr_size);
+				sport = header_udp->get_source();
+				dport = header_udp->get_dest();
+			} else {
+				tcphdr2 *header_tcp = (tcphdr2*)((char*)header_ip + ip_hdr_size);
+				sport = header_tcp->get_source();
+				dport = header_tcp->get_dest();
+			}
+			has_ports = true;
 		}
-		has_ports = true;
 	}
 	this->lock();
 	if(default_dumper_is_defined &&

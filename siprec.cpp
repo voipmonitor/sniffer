@@ -1700,6 +1700,13 @@ void cSipRec::setRtpPortsLimit(unsigned rtp_port_min, unsigned rtp_port_max) {
 
 void cSipRec::setBindParams(vmIP ip, vmPort port) {
 	bind_ip = ip;
+	bind_host = ip.getString();
+	bind_port = port;
+}
+
+void cSipRec::setBindParams(const string &host, vmPort port) {
+	bind_host = host;
+	bind_ip = str_2_vmIP(host.c_str());
 	bind_port = port;
 }
 
@@ -1741,7 +1748,7 @@ void cSipRec::startServer() {
 	streams = new FILE_LINE(0) cSipRecStreams(rtp_streams_max_threads, rtp_streams_max_per_thread);
 	server = new FILE_LINE(0) cSipRecServer();
 	server->setStartVerbString("START SIPREC LISTEN");
-	server->listen_start("siprec_server", bind_ip, bind_port);
+	server->listen_start("siprec_server", !bind_host.empty() ? bind_host : bind_ip.getString(), bind_port);
 }
 
 vmPort cSipRec::getRtpPort() {
@@ -2066,7 +2073,7 @@ void sipRecStart() {
 	extern int opt_siprec_rtp_streams_max_per_thread;
 	sip_rec = new cSipRec();
 	sip_rec->setRtpPortsLimit(opt_siprec_rtp_min, opt_siprec_rtp_max);
-	sip_rec->setBindParams(str_2_vmIP(opt_siprec_bind_ip.c_str()), opt_siprec_bind_port);
+	sip_rec->setBindParams(opt_siprec_bind_ip, opt_siprec_bind_port);
 	if(!opt_siprec_external_ip.empty()) {
 		sip_rec->setExternalIP(str_2_vmIP(opt_siprec_external_ip.c_str()));
 	}

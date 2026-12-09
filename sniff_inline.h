@@ -37,9 +37,10 @@ iphdr2 *convertHeaderIP_GRE(iphdr2 *header_ip, unsigned max_len);
 #if SNIFFER_INLINE_FUNCTIONS
 inline
 #endif
-bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet,
+bool parseEtherHeader(int pcapLinklayerHeaderType, u_char* packet, u_int32_t caplen,
 		      ether_header **header_eth, u_char **header_ppp_o_e,
-		      u_int16_t &header_ip_offset, u_int16_t &protocol, u_int16_t &vlan);
+		      u_int16_t &header_ip_offset, u_int16_t &protocol, u_int16_t &vlan,
+		      bool *bad_dlt = NULL);
 
 #if SNIFFER_INLINE_FUNCTIONS
 inline
