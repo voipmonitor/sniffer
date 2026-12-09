@@ -5,17 +5,9 @@
 #include "config.h"
 #endif
 
-#ifndef VM_IPV6
-#define VM_IPV6 true
-#endif
-
-#if VM_IPV6
-    extern bool useIPv6;
-    #define VM_IPV6_B useIPv6
-#else
-    #define VM_IPV6_B false
-#endif
-#define VM_IPV6_TYPE_MYSQL_COLUMN (VM_IPV6_B ? "varbinary(16)" : "int unsigned")
+extern bool useIPv6;
+#define VM_IPV6 useIPv6
+#define VM_IPV6_TYPE_MYSQL_COLUMN (VM_IPV6 ? "varbinary(16)" : "int unsigned")
 
 
 #include <sys/types.h>
@@ -50,19 +42,14 @@
 struct vmIP {
 	inline vmIP(u_int32_t ip = 0) {
 		this->ip.v4.n = ip;
-		#if VM_IPV6
 			v6 = false;
-		#endif
 	}
-	#if VM_IPV6
 	inline vmIP(in6_addr ip) {
 		this->ip.v6 = ip;
 		v6 = true;
 	}
-	#endif
 	void setIP(u_char *data_ip, unsigned data_ip_length, bool varbinary) {
 		clear();
-		#if VM_IPV6
 		if(varbinary) {
 			switch(data_ip_length) {
 			case 4:
@@ -90,15 +77,12 @@ struct vmIP {
 				break;
 			}
 		} else {
-		#endif
 			#if SIZEOF_LONG_IS_8
 			ip.v4.n = atol((char*)data_ip);
 			#else
 			ip.v4.n = atoll((char*)data_ip);
 			#endif
-		#if VM_IPV6
 		}
-		#endif
 	}
 	void setIP(void *db_row, const char *field);
 	inline void setIPv4(u_int32_t ip, bool ntoh = false) {
@@ -106,11 +90,8 @@ struct vmIP {
 		if(ntoh) {
 			this->ip.v4.n = ntohl(this->ip.v4.n);
 		}
-		#if VM_IPV6
 			v6 = false;
-		#endif
 	}
-	#if VM_IPV6
 	inline void setIPv6(in6_addr ip, bool ntoh = false) {
 		this->ip.v6 = ip;
 		if(ntoh) {
@@ -120,13 +101,11 @@ struct vmIP {
 		}
 		v6 = true;
 	}
-	#endif
 	inline u_int32_t getIPv4(bool hton = false) const {
 		return(hton ?
 			htonl(this->ip.v4.n) :
 			this->ip.v4.n);
 	}
-	#if VM_IPV6
 	inline in6_addr getIPv6(bool hton = false) const {
 		if(hton) {
 			in6_addr _ip = this->ip.v6;
@@ -138,7 +117,6 @@ struct vmIP {
 			return(this->ip.v6);
 		}
 	}
-	#endif
 	bool setFromString(const char *ip);
 	bool setFromString(const char *ip, const char **end_ptr);
 	std::string getString(bool ipv6_in_brackets = false) const;
@@ -148,11 +126,8 @@ struct vmIP {
 	std::string getStringForMysqlIpColumn(const char *table, const char *column) const;
 	std::string _getStringForMysqlIpColumn(int IPv) const;
 	inline bool isLocalhost() {
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			return((ip.v4.n >> 8) == 0x7F0000);
-		#if VM_IPV6
 		} else {
 			return((ip.v6.__in6_u.__u6_addr32[0] == 0 &&
 				ip.v6.__in6_u.__u6_addr32[1] == 0 &&
@@ -163,18 +138,13 @@ struct vmIP {
 				ip.v6.__in6_u.__u6_addr32[2] == 0xFFFF &&
 				(ip.v6.__in6_u.__u6_addr32[3] >> 8) == 0x7F0000));
 		}
-		#endif
 	}
 	bool isLocalIP();
 	inline bool operator == (const vmIP& other) const {
-		#if VM_IPV6
 		return(this->v6 == other.v6 &&
 		       (this->v6 ?
 			 !memcmp(&this->ip.v6, &other.ip.v6, sizeof(this->ip.v6)) :
 			 this->ip.v4.n == other.ip.v4.n)); 
-		#else
-		return(this->ip.v4.n == other.ip.v4.n);
-		#endif
 	}
 	inline bool operator != (const vmIP& other) const {
 		return(!(*this == other));
@@ -192,48 +162,35 @@ struct vmIP {
 		return(this->compare(other) >= 0);
 	}
 	inline int compare(const vmIP& other) const {
-		#if VM_IPV6
 		if(this->v6 != other.v6) {
 			return(this->v6 ? 1 : -1);
 		}
 		if(this->v6) {
 			return(memcmp(&this->ip.v6, &other.ip.v6, sizeof(this->ip.v6)));
 		}
-		#endif
 		return(this->ip.v4.n < other.ip.v4.n ? -1 :
 		       this->ip.v4.n > other.ip.v4.n ? 1 : 0);
 	}
 	inline bool isSet() const {
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			return(ip.v4.n != 0);
-		#if VM_IPV6
 		} else {
 			return(ip.v6.__in6_u.__u6_addr32[0] != 0 ||
 			       ip.v6.__in6_u.__u6_addr32[1] != 0 ||
 			       ip.v6.__in6_u.__u6_addr32[2] != 0 ||
 			       ip.v6.__in6_u.__u6_addr32[3] != 0);
 		}
-		#endif
 	}
 	inline void clear(u_int32_t set = 0) {
-		#if VM_IPV6
 		v6 = false;
 		ip.v6.__in6_u.__u6_addr32[0] = set;
 		ip.v6.__in6_u.__u6_addr32[1] = set;
 		ip.v6.__in6_u.__u6_addr32[2] = set;
 		ip.v6.__in6_u.__u6_addr32[3] = set;
-		#else
-		ip.v4.n = set;
-		#endif
 	}
 	inline void _inc() {
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			++this->ip.v4.n;
-		#if VM_IPV6
 		} else {
 			for(int i = 3; i >= 0; i--) {
 				++this->ip.v6.__in6_u.__u6_addr32[i];
@@ -242,14 +199,10 @@ struct vmIP {
 				}
 			}
 		}
-		#endif
 	}
 	inline void _dec() {
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			--this->ip.v4.n;
-		#if VM_IPV6
 		} else {
 			for(int i = 3; i >= 0; i--) {
 				if(this->ip.v6.__in6_u.__u6_addr32[i] != 0) {
@@ -259,51 +212,38 @@ struct vmIP {
 				this->ip.v6.__in6_u.__u6_addr32[i] = 0xFFFFFFFF;
 			}
 		}
-		#endif
 	}
 	inline vmIP _not() {
 		vmIP ip = *this;
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			ip.ip.v4.n = ~ip.ip.v4.n;
-		#if VM_IPV6
 		} else {
 			for(unsigned i = 0; i < 4; i++) {
 				ip.ip.v6.__in6_u.__u6_addr32[i] = ~ip.ip.v6.__in6_u.__u6_addr32[i];
 			}
 		}
-		#endif
 		return(ip);
 	}
 	inline vmIP _and(vmIP mask) {
 		vmIP ip = *this;
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			ip.ip.v4.n &= mask.ip.v4.n;
-		#if VM_IPV6
 		} else {
 			for(unsigned i = 0; i < 4; i++) {
 				ip.ip.v6.__in6_u.__u6_addr32[i] &= mask.ip.v6.__in6_u.__u6_addr32[i];
 			}
 		}
-		#endif
 		return(ip);
 	}
 	inline vmIP _or(vmIP mask) {
 		vmIP ip = *this;
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			ip.ip.v4.n |= mask.ip.v4.n;
-		#if VM_IPV6
 		} else {
 			for(unsigned i = 0; i < 4; i++) {
 				ip.ip.v6.__in6_u.__u6_addr32[i] |= mask.ip.v6.__in6_u.__u6_addr32[i];
 			}
 		}
-		#endif
 		return(ip);
 	}
 	inline vmIP mask(vmIP mask) {
@@ -311,15 +251,12 @@ struct vmIP {
 	}
 	inline vmIP network_mask(unsigned mask, bool enable_zero = false) {
 		vmIP ip;
-		#if VM_IPV6
 		if(!v6) {
 			ip.v6 = false;
-		#endif
 			if(!mask && !enable_zero) {
 				mask = 32;
 			}
 			ip.ip.v4.n = mask == 0 ? 0 : ((u_int32_t)-1 << (32 - mask)) & (u_int32_t)-1;
-		#if VM_IPV6
 		} else {
 			if(!mask) {
 				mask = 128;
@@ -336,20 +273,16 @@ struct vmIP {
 				}
 			}
 		}
-		#endif
 		return(ip);
 	}
 	inline vmIP wildcard_mask(unsigned mask, bool enable_zero = false) {
 		vmIP ip;
-		#if VM_IPV6
 		if(!v6) {
 			ip.v6 = false;
-		#endif
 			if(!mask && !enable_zero) {
 				mask = 32;
 			}
 			ip.ip.v4.n = mask == 0 ? (u_int32_t)-1 : (u_int32_t)(pow(2, 32 - mask) - 1);
-		#if VM_IPV6
 		} else {
 			if(!mask) {
 				mask = 128;
@@ -366,7 +299,6 @@ struct vmIP {
 				}
 			}
 		}
-		#endif
 		return(ip);
 	}
 	inline vmIP network(unsigned mask, bool enable_zero = false) {
@@ -376,18 +308,13 @@ struct vmIP {
 		return(this->_or(this->wildcard_mask(mask, enable_zero)));
 	}
 	inline u_int32_t getHashNumber() {
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			return(ip.v4.n);
-		#if VM_IPV6
 		} else {
 			return(ip.v6.__in6_u.__u6_addr32[3]);
 		}
-		#endif
 	}
 	inline size_t hash() const {
-		#if VM_IPV6
 		if(v6) {
 			const u_int32_t *p = ip.v6.__in6_u.__u6_addr32;
 			#if SIZEOF_POINTER_IS_8
@@ -397,58 +324,33 @@ struct vmIP {
 			return((size_t)(h ^ (h >> 32)));
 			#endif
 		}
-		#endif
 		return((size_t)ip.v4.n);
 	}
 	inline void *getPointerToIP() {
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			return(&ip.v4.n);
-		#if VM_IPV6
 		} else {
 			return(&ip.v6);
 		}
-		#endif
 	}
 	inline u_char *getPointerToIP_u_char() {
-		#if VM_IPV6
 		if(!v6) {
-		#endif
 			return((u_char*)&ip.v4.n);
-		#if VM_IPV6
 		} else {
 			return((u_char*)&ip.v6.__in6_u.__u6_addr8);
 		}
-		#endif
 	}
 	inline bool is_v6() {
-		#if VM_IPV6
 			return(v6);
-		#else
-			return(false);
-		#endif
 	}
 	inline u_int8_t bits() const {
-		#if VM_IPV6
 			return(v6 ? 128 : 32);
-		#else
-			return(32);
-		#endif
 	}
 	inline u_int8_t bytes() const {
-		#if VM_IPV6
 			return(v6 ? 16 : 4);
-		#else
-			return(4);
-		#endif
 	}
 	inline u_int8_t v() const {
-		#if VM_IPV6
 			return(v6 ? 6 : 4);
-		#else
-			return(4);
-		#endif
 	}
 	inline int vi() const {
 		return(v());
@@ -457,31 +359,21 @@ struct vmIP {
 		return(bits > 0 && bits < this->bits());
 	}
 	inline void set_to_v6() {
-		#if VM_IPV6
 		v6 = true;
 		for(unsigned i = 0; i < sizeof(ip.v4.filler) / sizeof(ip.v4.filler[0]); i++) {
 			ip.v4.filler[i] = 0;
 		}
-		#endif
 	}
 	inline void set_to_v4() {
-		#if VM_IPV6
 		v6 = false;
-		#endif
 	}
-	#if VM_IPV6
 		u_int8_t v6;
-	#endif
 	union {
 		struct {
-			#if VM_IPV6
 			u_int32_t filler[3];
-			#endif
 			u_int32_t n;
 		} v4;
-		#if VM_IPV6
 		in6_addr v6;
-		#endif
 	} ip;
 };
 
@@ -489,7 +381,6 @@ struct vmIP {
 #define IP6_EXT_HEADERS_MAX 10
 
 
-#if VM_IPV6
 struct ip6hdr2 {
 	inline vmIP get_saddr() {
 		in6_addr __saddr = _saddr;
@@ -653,224 +544,141 @@ struct ip6hdr2 {
 	in6_addr _saddr;
 	in6_addr _daddr; 
 };
-#else
-struct ip6hdr2 {
-	u_int8_t _hdr[40];
-};
-#endif
 
 
 struct iphdr2 {
 	inline vmIP get_saddr() {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			return(ntohl(_saddr));
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->get_saddr());
 		}
-		#endif
 	}
 	inline vmIP get_daddr() {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			return(ntohl(_daddr));
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->get_daddr());
 		}
-		#endif
 	}
 	inline void set_saddr(vmIP &ip) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_saddr = htonl(ip.getIPv4());
-		#if VM_IPV6
 		} else {
 			((ip6hdr2*)this)->set_saddr(ip);
 		}
-		#endif
 	}
 	inline void set_daddr(vmIP &ip) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_daddr = htonl(ip.getIPv4());
-		#if VM_IPV6
 		} else {
 			((ip6hdr2*)this)->set_daddr(ip);
 		}
-		#endif
 	}
 	inline void _set_saddr(u_int32_t ip) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_saddr = ip;
-		#if VM_IPV6
 		} else {
 		}
-		#endif
 	}
 	inline void _set_daddr(u_int32_t ip) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_daddr = ip;
-		#if VM_IPV6
 		} else {
 		}
-		#endif
 	}
 	inline u_int32_t get_tot_len() {
-		#if VM_IPV6
 		if(if_likely(version == 4)) {
-		#endif
 			return(ntohs(_tot_len));
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->get_tot_len());
 		}
-		#endif
 	}
 	inline void set_tot_len(u_int32_t tot_len) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_tot_len = htons(tot_len);
-		#if VM_IPV6
 		} else {
 			((ip6hdr2*)this)->set_tot_len(tot_len);
 		}
-		#endif
 	}
 	inline u_int8_t get_tos() {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			return(_tos);
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->get_tos());
 		}
-		#endif
 	}
 	inline u_int32_t get_frag_id(unsigned max_len = 0) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			return(ntohs(_id));
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->get_frag_id(max_len));
 		}
-		#endif
 	}
 	inline u_int16_t get_frag_data(unsigned max_len = 0) {
-		#if VM_IPV6
 		if(if_likely(version == 4)) {
-		#endif
 			return(ntohs(_frag_off));
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->get_frag_data(max_len));
 		}
-		#endif
 	}
 	inline bool is_more_frag(u_int16_t frag_data) {
-		#if VM_IPV6
 		if(if_likely(version == 4)) {
-		#endif
 			return(frag_data & IP_MF);
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->is_more_frag(frag_data));
 		}
-		#endif
 	}
 	inline u_int16_t get_frag_offset(u_int16_t frag_data) {
-		#if VM_IPV6
 		if(if_likely(version == 4)) {
-		#endif
 			return((frag_data & IP_OFFMASK) << 3);
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->get_frag_offset(frag_data));
 		}
-		#endif
 	}
 	inline void clear_frag_data(unsigned max_len = 0) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_frag_off = 0;
-		#if VM_IPV6
 		} else {
 			((ip6hdr2*)this)->clear_frag_data(max_len);
 		}
-		#endif
 	}
 	inline u_int8_t get_ttl() {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			return(_ttl);
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->hlim);
 		}
-		#endif
 	}
 	inline void set_ttl(u_int8_t ttl) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_ttl = ttl;
-		#if VM_IPV6
 		} else {
 		}
-		#endif
 	}
 	inline u_int8_t _get_protocol(unsigned max_len = 0) {
-		#if VM_IPV6
 		if(if_likely(version == 4)) {
-		#endif
 			return(_protocol);
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->_get_protocol(max_len));
 		}
-		#endif
 	}
 	u_int8_t get_protocol_slow(unsigned max_len = 0);
 	inline u_int8_t get_protocol(unsigned max_len = 0) {
-		#if VM_IPV6
 		if(if_likely(version == 4 && _protocol != IPPROTO_ESP)) {
-		#else
-		if(if_likely(_protocol != IPPROTO_ESP)) {
-		#endif
 			return(_protocol);
 		}
 		return(get_protocol_slow(max_len));
 	}
 	inline void set_protocol(u_int8_t protocol) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_protocol = protocol;
-		#if VM_IPV6
 		} else {
 			((ip6hdr2*)this)->set_protocol(protocol);
 		}
-		#endif
 	}
 	inline u_int16_t get_hdr_size(u_int8_t *proto_rslt = NULL, unsigned max_len = 0) {
-		#if VM_IPV6
 		if(if_likely(version == 4)) {
-		#endif
 			u_int16_t hdr_size = sizeof(iphdr2);
 			if(if_unlikely(_protocol == IPPROTO_ESP)) {
 				hdr_size += IPPROTO_ESP_HEADER_SIZE;
@@ -879,11 +687,9 @@ struct iphdr2 {
 				*proto_rslt = _protocol;
 			}
 			return(hdr_size);
-		#if VM_IPV6
 		} else {
 			return(((ip6hdr2*)this)->get_hdr_size(proto_rslt, max_len));
 		}
-		#endif
 	}
 	inline u_int16_t get_footer_size(u_int8_t proto = (u_int8_t)-1, unsigned max_len = 0) {
 		if(proto == (u_int8_t)-1) {
@@ -899,48 +705,32 @@ struct iphdr2 {
 		return(0);
 	}
 	inline u_int16_t get_check() {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			return(ntohs(_check));
-		#if VM_IPV6
 		} else {
 			return(0);
 		}
-		#endif
 	}
 	inline void set_check(u_int16_t check) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			_check = htons(check);
-		#if VM_IPV6
 		} else {
 		}
-		#endif
 	}
 	inline u_int8_t get_ihl() {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			return(_ihl);
-		#if VM_IPV6
 		} else {
 			return(0);
 		}
-		#endif
 	}
 	inline bool version_is_ok() {
 		return(version == 4
-		#if VM_IPV6
 		|| version == 6
-		#endif
 		);
 	}
 	static inline iphdr2* create(unsigned version, u_int16_t alloc_size = 0) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			u_int16_t size = alloc_size > sizeof(iphdr2) ? alloc_size : sizeof(iphdr2);
 			iphdr2 *iphdr = (iphdr2*)new u_char[size];
 			memset(iphdr, 0, size);
@@ -948,7 +738,6 @@ struct iphdr2 {
 			iphdr->_ihl = 5;
 			iphdr->_ttl = 50;
 			return(iphdr);
-		#if VM_IPV6
 		} else {
 			u_int16_t size = alloc_size > sizeof(ip6hdr2) ? alloc_size : sizeof(ip6hdr2);
 			ip6hdr2 *iphdr = (ip6hdr2*)new u_char[size];
@@ -956,34 +745,25 @@ struct iphdr2 {
 			iphdr->version = 6;
 			return((iphdr2*)iphdr);
 		}
-		#endif
 	}
 	static inline void destroy(iphdr2 *iphdr) {
 		delete [] (u_char*)iphdr;
 	}
 	inline void md5_update_ip(MD5_CTX *ctx) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			MD5_Update(ctx, &_saddr , sizeof(_saddr));
 			MD5_Update(ctx, &_daddr , sizeof(_daddr));
-		#if VM_IPV6
 		} else {
 			((ip6hdr2*)this)->md5_update_ip(ctx);
 		}
-		#endif
 	}
 	inline void md5_update_ip(sPacketDuplCheckProc *dcp) {
-		#if VM_IPV6
 		if(version == 4) {
-		#endif
 			dcp->data(&_saddr , sizeof(_saddr));
 			dcp->data(&_daddr , sizeof(_daddr));
-		#if VM_IPV6
 		} else {
 			((ip6hdr2*)this)->md5_update_ip(dcp);
 		}
-		#endif
 	}
 #if __BYTE_ORDER == __LITTLE_ENDIAN
 	unsigned int _ihl:4;
@@ -1395,9 +1175,7 @@ inline int string_is_look_like_ip(const char *str) {
 vmIP mysql_ip_2_vmIP(void *row, const char *column);
 
 void socket_set_saddr(sockaddr_in *addr, vmIP ip, vmPort port);
-#if VM_IPV6
 void socket_set_saddr(sockaddr_in6 *addr, vmIP ip, vmPort port);
-#endif
 int socket_create(vmIP ip, int type, int protocol);
 int socket_connect(int socket, vmIP ip, vmPort port, const char *scope = NULL);
 int socket_bind(int socket, vmIP ip, vmPort port, const char *scope = NULL);

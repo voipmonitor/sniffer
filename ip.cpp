@@ -20,7 +20,6 @@ void vmIP::setIP(void *db_row, const char *field) {
 #endif
 
 bool vmIP::setFromString(const char *ip_str) {
-	#if VM_IPV6
 		if(strchr(ip_str, ':')) {
 			v6 = true;
 			if(ip_str[0] == '[') {
@@ -49,7 +48,6 @@ bool vmIP::setFromString(const char *ip_str) {
 			return(false);
 		}
 		v6 = false;
-	#endif
 	if(inet_pton(AF_INET, ip_str, &ip.v4.n)) {
 		ip.v4.n = ntohl(ip.v4.n);
 		return(true);
@@ -66,7 +64,6 @@ bool vmIP::setFromString(const char *ip_str, const char **end_ptr) {
 	while(ip_str[0] == ' ' || ip_str[0] == '\t') {
 		++ip_str;
 	}
-	#if VM_IPV6
 		const char* ipv6_sep_pos = strchr(ip_str, ':');
 		if(ipv6_sep_pos && (ipv6_sep_pos - ip_str) <= (ip_str[0] == '[' ? 5 : 4)) {
 			v6 = true;
@@ -96,7 +93,6 @@ bool vmIP::setFromString(const char *ip_str, const char **end_ptr) {
 			return(false);
 		}
 		v6 = false;
-	#endif
 	unsigned ip_str_length = 0;
 	while(ip_str[ip_str_length] && strchr("0123456789.", ip_str[ip_str_length])) {
 		++ip_str_length;
@@ -119,7 +115,6 @@ bool vmIP::setFromString(const char *ip_str, const char **end_ptr) {
 }
 
 std::string vmIP::getString(bool ipv6_in_brackets) const {
-	#if VM_IPV6
 		if(v6) {
 			char ip_str[IP_STR_MAX_LENGTH];
 			in6_addr ip_v6;
@@ -131,7 +126,6 @@ std::string vmIP::getString(bool ipv6_in_brackets) const {
 				string("[") + ip_str + "]" :
 				ip_str);
 		}
-	#endif
 	char ip_str[IP_STR_MAX_LENGTH];
 	u_int32_t ip_v4 = htonl(ip.v4.n);
 	inet_ntop(AF_INET, &ip_v4, ip_str, IP_STR_MAX_LENGTH);
@@ -140,7 +134,7 @@ std::string vmIP::getString(bool ipv6_in_brackets) const {
 
 #ifdef CLOUD_ROUTER_CLIENT
 std::string vmIP::getStringForMysqlIpColumn(const char *table, const char *column) const {
-	return(_getStringForMysqlIpColumn(VM_IPV6_B && SqlDb::_isIPv6Column(table, column) ? 6 : 4));
+	return(_getStringForMysqlIpColumn(VM_IPV6 && SqlDb::_isIPv6Column(table, column) ? 6 : 4));
 }
 #endif
 
@@ -176,7 +170,6 @@ bool vmIP::isLocalIP() {
 	return(false);
 }
 
-#if VM_IPV6
 u_int8_t ip6hdr2::get_ext_headers(u_int8_t *ext_headers_type, u_int8_t ext_headers_max, u_int8_t *ext_headers_count, unsigned max_len) {
 	if(ext_headers_count) {
 		*ext_headers_count = 0;
@@ -258,12 +251,9 @@ u_int16_t ip6hdr2::get_ext_header_offset(u_int8_t header_id, unsigned max_len) {
 	}
 	return(-1);
 }
-#endif
 
 u_int8_t iphdr2::get_protocol_slow(unsigned max_len) {
-	#if VM_IPV6
 	if(version == 4) {
-	#endif
 		if(_protocol == IPPROTO_ESP) {
 			u_int32_t tot_len = get_tot_len();
 			if(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len)) {
@@ -271,11 +261,9 @@ u_int8_t iphdr2::get_protocol_slow(unsigned max_len) {
 			}
 		}
 		return(_protocol);
-	#if VM_IPV6
 	} else {
 		return(((ip6hdr2*)this)->get_protocol(max_len));
 	}
-	#endif
 }
 
 std::string vmPort::getString() const {
@@ -347,7 +335,6 @@ void socket_set_saddr(sockaddr_in *addr, vmIP ip, vmPort port) {
 	addr->sin_port = port.getPort(true);
 }
 
-#if VM_IPV6
 void socket_set_saddr(sockaddr_in6 *addr, vmIP ip, vmPort port) {
 	memset(addr, 0, sizeof(sockaddr_in6));
 	addr->sin6_family = AF_INET6;
@@ -367,19 +354,15 @@ static bool socket_set_saddr_scope(sockaddr_in6 *addr, const char *scope) {
 	}
 	return(true);
 }
-#endif
 
 int socket_create(vmIP ip, int type, int protocol) {
 	return(socket(
-		      #if VM_IPV6
 		      ip.is_v6() ? AF_INET6 :
-		      #endif
 		      AF_INET, 
 		      type, protocol));
 }
 
 int socket_connect(int socket, vmIP ip, vmPort port, const char *scope) {
-	#if VM_IPV6
 	if(ip.is_v6()) {
 		sockaddr_in6 addr;
 		socket_set_saddr(&addr, ip, port);
@@ -388,17 +371,13 @@ int socket_connect(int socket, vmIP ip, vmPort port, const char *scope) {
 		}
 		return(connect(socket, (sockaddr*)&addr, sizeof(addr)));
 	} else {
-	#endif
 		sockaddr_in addr;
 		socket_set_saddr(&addr, ip, port);
 		return(connect(socket, (sockaddr*)&addr, sizeof(addr)));
-	#if VM_IPV6
 	}
-	#endif
 }
 
 int socket_bind(int socket, vmIP ip, vmPort port, const char *scope) {
-	#if VM_IPV6
 	if(ip.is_v6()) {
 		sockaddr_in6 addr;
 		socket_set_saddr(&addr, ip, port);
@@ -407,26 +386,18 @@ int socket_bind(int socket, vmIP ip, vmPort port, const char *scope) {
 		}
 		return(::bind(socket, (sockaddr*)&addr, sizeof(addr)));
 	} else {
-	#endif
 		sockaddr_in addr;
 		socket_set_saddr(&addr, ip, port);
 		return(::bind(socket, (sockaddr*)&addr, sizeof(addr)));
-	#if VM_IPV6
 	}
-	#endif
 }
 
 int socket_accept(int socket, vmIP *ip, vmPort *port) {
 	unsigned addrLength =
-	#if VM_IPV6
 	sizeof(sockaddr_in6);
-	#else
-	sizeof(sockaddr_in);
-	#endif
 	u_char *addr = new u_char[addrLength];
 	int rslt = accept(socket, (sockaddr*)addr, &addrLength);
 	if(rslt >= 0) {
-	#if VM_IPV6
 	if(((sockaddr_in*)addr)->sin_family == AF_INET6) {
 		if(ip) {
 			ip->setIPv6(((sockaddr_in6*)addr)->sin6_addr, true);
@@ -435,16 +406,13 @@ int socket_accept(int socket, vmIP *ip, vmPort *port) {
 			port->setPort(((sockaddr_in6*)addr)->sin6_port, true);
 		}
 	} else {
-	#endif
 		if(ip) {
 			ip->setIPv4(((sockaddr_in*)addr)->sin_addr.s_addr, true);
 		}
 		if(port) {
 			port->setPort(((sockaddr_in*)addr)->sin_port, true);
 		}
-	#if VM_IPV6
 	}
-	#endif
 	}
 	delete [] addr;
 	return(rslt);

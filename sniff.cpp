@@ -2864,8 +2864,8 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 			    "\nm=", &l);
 		if(l > 0) {
 			if(!sdp_media_start_i) {
-				int v6_i = VM_IPV6_B && packetS->saddr_().is_v6() ? 0 : 1;
-				for(int i = 0; i < (VM_IPV6_B ? 2 : 1); i++) {
+				int v6_i = VM_IPV6 && packetS->saddr_().is_v6() ? 0 : 1;
+				for(int i = 0; i < (VM_IPV6 ? 2 : 1); i++) {
 					unsigned long l_c_in;
 					char *s_c_in = _gettag(sdp_text, s - sdp_text,
 							       i == v6_i ? "c=IN IP6 " : "c=IN IP4 ",
@@ -3011,8 +3011,8 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 		
 		sdp_media_data_item->sdp_flags.protocol = sdp_protocol;
 		
-		int v6_i = VM_IPV6_B && packetS->saddr_().is_v6() ? 0 : 1;
-		for(int i = 0; i < (VM_IPV6_B ? 2 : 1); i++) {
+		int v6_i = VM_IPV6 && packetS->saddr_().is_v6() ? 0 : 1;
+		for(int i = 0; i < (VM_IPV6 ? 2 : 1); i++) {
 			s = _gettag(sdp_media_text, sdp_media_text_len,
 				    i == v6_i ? "c=IN IP6 " : "c=IN IP4 ",
 				    &l);

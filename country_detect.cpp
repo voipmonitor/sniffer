@@ -883,7 +883,7 @@ bool GeoIP_country::load(SqlDb *sqlDb) {
 	string tableName;
 	string tableNameV6;
 	if(!checkTable(_geoip_country, tableName, sqlDb) ||
-	   (VM_IPV6_B && !checkTable(_geoipv6_country, tableNameV6, sqlDb))) {
+	   (VM_IPV6 && !checkTable(_geoipv6_country, tableNameV6, sqlDb))) {
 		return(false);
 	}
 	bool _createSqlObject = false;
@@ -891,7 +891,7 @@ bool GeoIP_country::load(SqlDb *sqlDb) {
 		sqlDb = createSqlObject();
 		_createSqlObject = true;
 	}
-	for(int pass = 0; pass < (VM_IPV6_B ? 2 : 1); pass++) {
+	for(int pass = 0; pass < (VM_IPV6 ? 2 : 1); pass++) {
 		sqlDb->setCsvInRemoteResult(true);
 		sqlDb->query("select * \
 			      from " + (pass ? tableNameV6 : tableName) + " \

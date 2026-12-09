@@ -166,11 +166,9 @@ cCallsHash::cCallsHash()
 	: ipv4_ctrl(NULL), ipv4_ctrl_is_mmap(false),
 	  ipv4_slots(NULL), ipv4_slots_is_mmap(false),
 	  ipv4_cap(0), ipv4_group_mask(0), ipv4_live(0), ipv4_deleted(0), ipv4_max_load(0)
-	  #if VM_IPV6
 	  , ipv6_ctrl(NULL), ipv6_ctrl_is_mmap(false),
 	  ipv6_slots(NULL), ipv6_slots_is_mmap(false),
 	  ipv6_cap(0), ipv6_group_mask(0), ipv6_live(0), ipv6_deleted(0), ipv6_max_load(0)
-	  #endif
 {
 	initIPv4(INITIAL_IPV4_CAP);
 }
@@ -194,7 +192,6 @@ void cCallsHash::destroy() {
 	ipv4_live = 0;
 	ipv4_deleted = 0;
 	ipv4_max_load = 0;
-	#if VM_IPV6
 	if(ipv6_ctrl) {
 		cCallsHashUtil::freeHugeMmap(ipv6_ctrl, ipv6_cap, ipv6_ctrl_is_mmap);
 		ipv6_ctrl = NULL;
@@ -208,49 +205,38 @@ void cCallsHash::destroy() {
 	ipv6_live = 0;
 	ipv6_deleted = 0;
 	ipv6_max_load = 0;
-	#endif
 }
 
 void cCallsHash::add(const vmIP &addr, vmPort port, long int time_s, CallBranch *c_branch,
 		     int iscaller, int is_rtcp, const s_sdp_flags &sdp_flags, u_int8_t type_addr) {
-	#if VM_IPV6
 	if(if_unlikely(addr.v6)) {
 		addIPv6(addr, port, time_s, c_branch, iscaller, is_rtcp, sdp_flags, type_addr);
 		return;
 	}
-	#endif
 	addIPv4(addr, port, time_s, c_branch, iscaller, is_rtcp, sdp_flags, type_addr);
 }
 
 int cCallsHash::remove(CallBranch *c_branch, const vmIP &addr, vmPort port,
 		       bool rtcp, bool ignore_rtcp_check) {
-	#if VM_IPV6
 	if(if_unlikely(addr.v6)) {
 		return(removeIPv6(c_branch, addr.ip.v6, port.getPort(), rtcp, ignore_rtcp_check));
 	}
-	#endif
 	return(removeIPv4(c_branch, addr.getIPv4(), port.getPort(), rtcp, ignore_rtcp_check));
 }
 
 int cCallsHash::removeAllForBranch(CallBranch *c_branch) {
 	int removed = removeAllForBranchIPv4(c_branch);
-	#if VM_IPV6
 	if(ipv6_live != 0u) {
 		removed += removeAllForBranchIPv6(c_branch);
 	}
-	#endif
 	return(removed);
 }
 
 void cCallsHash::getMemoryStats(u_int64_t *alloc_bytes, u_int64_t *reserved_bytes) const {
 	u_int64_t ipv4_res = (u_int64_t)ipv4_cap + (u_int64_t)ipv4_cap * sizeof(sCallsHashSlotIPv4);
 	u_int64_t ipv4_use = (u_int64_t)ipv4_cap + (u_int64_t)ipv4_live * sizeof(sCallsHashSlotIPv4);
-	#if VM_IPV6
 	u_int64_t ipv6_res = (u_int64_t)ipv6_cap + (u_int64_t)ipv6_cap * sizeof(sCallsHashSlotIPv6);
 	u_int64_t ipv6_use = (u_int64_t)ipv6_cap + (u_int64_t)ipv6_live * sizeof(sCallsHashSlotIPv6);
-	#else
-	u_int64_t ipv6_res = 0, ipv6_use = 0;
-	#endif
 	if(alloc_bytes) {
 		*alloc_bytes = ipv4_use + ipv6_use + sdp_multiplication_pool.getLiveBytes();
 	}
@@ -274,11 +260,9 @@ std::string cCallsHash::getHashStats() const {
 	    << "ipv4_live: " << ipv4_live << "\n"
 	    << "ipv4_deleted: " << ipv4_deleted << "\n"
 	    << "ipv4_load_pct: " << std::fixed << std::setprecision(1) << load_ipv4 << "\n"
-	    #if VM_IPV6
 	    << "ipv6_capacity: " << ipv6_cap << "\n"
 	    << "ipv6_live: " << ipv6_live << "\n"
 	    << "ipv6_deleted: " << ipv6_deleted << "\n"
-	    #endif
 	    << "sdp_multiplication: " << sdp_multiplication_pool.getLiveCount() << "\n"
 	    << "memory_mb: " << std::fixed << std::setprecision(1)
 	    << ((double)alloc_b / (1024.0 * 1024.0)) << " / "
@@ -716,7 +700,6 @@ int cCallsHash::removeAllForBranchIPv4(CallBranch *c_branch) {
 	return(removed);
 }
 
-#if VM_IPV6
 void cCallsHash::logSdpMultiplicationLimitIPv6(CallBranch *c_branch, const vmIP &addr, vmPort port, const sCallsHashSlotIPv6 *slot) const {
 	if(canLogMultiplicationLimit(c_branch)) {
 		std::string call_ids = std::string("[") + slot->first_call.c_branch->call->fbasename + "]";
@@ -1093,4 +1076,3 @@ int cCallsHash::removeAllForBranchIPv6(CallBranch *c_branch) {
 	}
 	return(removed);
 }
-#endif // VM_IPV6

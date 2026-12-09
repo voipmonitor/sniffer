@@ -3996,11 +3996,9 @@ int main(int argc, char *argv[]) {
 	CONFIG.loadConfigMapConfigFileOrDirectory(&configMap, configfile);
 	CONFIG.loadConfigMapConfigFileOrDirectory(&configMap, "/etc/voipmonitor/conf.d/");
 	
-	#if VM_IPV6
 	if(configMap.getFirstItem("ipv6", true) == "yes") {
 		useIPv6 = true;
 	}
-	#endif
 	
 	if(opt_fork &&
 	   configMap.getFirstItem("semaphore-lock", true) == "yes") {

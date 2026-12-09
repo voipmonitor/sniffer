@@ -229,7 +229,7 @@ string cDbStrings::implodeInsertValues(const char *table, cDbStrings *header, Sq
 				rslt += strings[i].str;
 				break;
 			case SqlDb_row::_ift_ip:
-				if(VM_IPV6_B && sqlDb->isIPv6Column(table, header->strings[i].getStr())) {
+				if(VM_IPV6 && sqlDb->isIPv6Column(table, header->strings[i].getStr())) {
 					rslt += string("inet6_aton('") + strings[i].str + "')";
 				} else {
 					rslt += intToString(str_2_vmIP(strings[i].str).getIPv4());

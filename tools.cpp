@@ -1759,9 +1759,7 @@ bool changePacketPayload(u_char *packet, pcap_pkthdr *header,
 			return(false);
 		}
 		if(protocol != ETHERTYPE_IP
-		   #if VM_IPV6
 		   && protocol != ETHERTYPE_IPV6
-		   #endif
 		   ) {
 			return(false);
 		}
@@ -6880,17 +6878,14 @@ void createSimpleUdpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		hdrs_datalen = datalen;
 	}
 	unsigned iphdr_size = 
-		#if VM_IPV6
 		saddr.is_v6() ? 
 		 sizeof(ip6hdr2) : 
-		#endif
 		 sizeof(iphdr2);
 	u_int32_t packet_length = ether_header_length + iphdr_size + sizeof(udphdr2) + datalen;
 	u_int32_t packet_length_hdr = ether_header_length + iphdr_size + sizeof(udphdr2) + hdrs_datalen;
 	*packet = new FILE_LINE(38022) u_char[packet_length];
 	memcpy(*packet, source_packet, ether_header_length);
 	ether_header *header_eth = (ether_header*)*packet;
-	#if VM_IPV6
 	if(saddr.is_v6()) {
 		if(header_eth->ether_type == htons(ETHERTYPE_IP)) {
 			header_eth->ether_type = htons(ETHERTYPE_IPV6);
@@ -6904,7 +6899,6 @@ void createSimpleUdpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		iphdr.set_tot_len(iphdr_size + sizeof(udphdr2) + hdrs_datalen);
 		memcpy(*packet + ether_header_length, &iphdr, iphdr_size);
 	} else  {
-	#endif
 		if(header_eth->ether_type == htons(ETHERTYPE_IPV6)) {
 			header_eth->ether_type = htons(ETHERTYPE_IP);
 		}
@@ -6918,9 +6912,7 @@ void createSimpleUdpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		iphdr.set_tot_len(iphdr_size + sizeof(udphdr2) + hdrs_datalen);
 		iphdr._ttl = 50;
 		memcpy(*packet + ether_header_length, &iphdr, iphdr_size);
-	#if VM_IPV6
 	}
-	#endif
 	udphdr2 udphdr;
 	memset(&udphdr, 0, sizeof(udphdr2));
 	udphdr.set_source(source);
@@ -6947,10 +6939,8 @@ void createSimpleTcpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 	unsigned tcp_options_length = 12;
 	unsigned tcp_doff = (sizeof(tcphdr2) + tcp_options_length) / 4 + ((sizeof(tcphdr2) + tcp_options_length) % 4 ? 1 : 0);
 	unsigned iphdr_size = 
-		#if VM_IPV6
 		saddr.is_v6() ? 
 		 sizeof(ip6hdr2) : 
-		#endif
 		 sizeof(iphdr2);
 	u_int32_t packet_length = ether_header_length + iphdr_size + tcp_doff * 4 + datalen;
 	u_int32_t packet_length_hdr = ether_header_length + iphdr_size + tcp_doff * 4 + hdrs_datalen;
@@ -6963,7 +6953,6 @@ void createSimpleTcpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		}
 	}
 	ether_header *header_eth = ether_header_length >= sizeof(ether_header) ? (ether_header*)*packet : NULL;
-	#if VM_IPV6
 	if(saddr.is_v6()) {
 		if(header_eth && header_eth->ether_type == htons(ETHERTYPE_IP)) {
 			header_eth->ether_type = htons(ETHERTYPE_IPV6);
@@ -6977,7 +6966,6 @@ void createSimpleTcpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		iphdr.set_tot_len(min(iphdr_size + tcp_doff * 4 + hdrs_datalen, iphdr_size + 0xFFFFu));
 		memcpy(*packet + ether_header_length, &iphdr, iphdr_size);
 	} else {
-	#endif
 		if(header_eth && header_eth->ether_type == htons(ETHERTYPE_IPV6)) {
 			header_eth->ether_type = htons(ETHERTYPE_IP);
 		}
@@ -6991,9 +6979,7 @@ void createSimpleTcpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		iphdr.set_tot_len(min(iphdr_size + tcp_doff * 4 + hdrs_datalen, 0xFFFFu));
 		iphdr._ttl = 50;
 		memcpy(*packet + ether_header_length, &iphdr, iphdr_size);
-	#if VM_IPV6
 	}
-	#endif
 	tcphdr2 tcphdr;
 	memset(&tcphdr, 0, sizeof(tcphdr2));
 	tcphdr.set_source(source);
@@ -7099,7 +7085,7 @@ void convertAnonymousInPacket(sHeaderPacket *header_packet, pcapProcessData *ppd
 	unsigned cap_ip_payload_length = ip_rem - header_ip_size;
 	u_int32_t ip_tot_len = header_ip->get_tot_len();
 	bool unspec_tot_len = (header_ip->version == 4 && ip_tot_len == 0) ||
-			      (header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2) && proto != IPPROTO_ESP);
+			      (header_ip->version == 6 && ip_tot_len == sizeof(ip6hdr2) && proto != IPPROTO_ESP);
 	unsigned tot_ip_payload_length = unspec_tot_len ? cap_ip_payload_length :
 					 (ip_tot_len > header_ip_size ? ip_tot_len - header_ip_size : 0);
 	unsigned payload_ip_length = MIN(tot_ip_payload_length, cap_ip_payload_length);
@@ -7438,12 +7424,10 @@ int convertIPs_header_ip(iphdr2 *src, iphdr2 **dst, void *_net_map, bool force_c
 			}
 		} else {
 			u_int8_t dst_proto = src->get_protocol(src_max_len);
-			#if VM_IPV6
 			if(dst_version == 6 && ip6hdr2::is_ext_header(dst_proto)) {
 				*dst = NULL;
 				return(0);
 			}
-			#endif
 			mod = 2;
 			u_int16_t dst_alloc_size = (dst_version == 4 ? sizeof(iphdr2) : sizeof(ip6hdr2)) +
 						   (dst_proto == IPPROTO_ESP ? IPPROTO_ESP_HEADER_SIZE : 0);
@@ -8053,9 +8037,7 @@ void TrafficDumper::dump(pcap_pkthdr* header, u_char* packet, int dlt, const cha
 			return;
 		}
 		if(protocol != ETHERTYPE_IP
-		   #if VM_IPV6
 		   && protocol != ETHERTYPE_IPV6
-		   #endif
 		   ) {
 			return;
 		}

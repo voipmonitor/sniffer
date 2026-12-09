@@ -611,9 +611,7 @@ bool cSocket::listen() {
 	setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
 	if(udp && need_local_ip_port) {
 		if(ip.is_v6()) {
-			#if VM_IPV6
 			setsockopt(handle, IPPROTO_IPV6, IPV6_RECVPKTINFO, &on, sizeof(on));
-			#endif
 		} else {
 			setsockopt(handle, IPPROTO_IP, IP_PKTINFO, &on, sizeof(on));
 		}
@@ -864,11 +862,7 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 			struct iovec iov;
 			iov.iov_base = data;
 			iov.iov_len = *dataLen;
-			#if VM_IPV6
 			char control_buf[CMSG_SPACE(sizeof(struct in6_pktinfo))];
-			#else
-			char control_buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
-			#endif
 			struct msghdr msg;
 			memset(&msg, 0, sizeof(msg));
 			msg.msg_name = &src_addr;
@@ -889,7 +883,6 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 							port->setPort(addr_in->sin_port, true);
 						}
 					}
-					#if VM_IPV6
 					else if(src_addr.ss_family == AF_INET6) {
 						sockaddr_in6 *addr_in6 = (sockaddr_in6*)&src_addr;
 						if(ip) {
@@ -899,7 +892,6 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 							port->setPort(addr_in6->sin6_port, true);
 						}
 					}
-					#endif
 				}
 				for(struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
 					if(cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO) {
@@ -909,7 +901,6 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 						}
 						break;
 					}
-					#if VM_IPV6
 					else if(cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
 						struct in6_pktinfo *pktinfo = (struct in6_pktinfo*)CMSG_DATA(cmsg);
 						if(local_ip) {
@@ -917,7 +908,6 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 						}
 						break;
 					}
-					#endif
 				}
 				if(local_port) {
 					sockaddr_storage local_addr;
@@ -927,12 +917,10 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 							sockaddr_in *addr_in = (sockaddr_in*)&local_addr;
 							local_port->setPort(addr_in->sin_port, true);
 						}
-						#if VM_IPV6
 						else if(local_addr.ss_family == AF_INET6) {
 							sockaddr_in6 *addr_in6 = (sockaddr_in6*)&local_addr;
 							local_port->setPort(addr_in6->sin6_port, true);
 						}
-						#endif
 					}
 				}
 			}
@@ -941,7 +929,7 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 			socklen_t cliaddr_len = sizeof(cliaddr);
 			recvLen = recvfrom(handle, data, *dataLen, 0,
 					   (sockaddr*)&cliaddr, &cliaddr_len);
-			if((cliaddr.sin6_family == AF_INET6 && VM_IPV6_B) ||
+			if((cliaddr.sin6_family == AF_INET6 && VM_IPV6) ||
 			   cliaddr.sin6_family == AF_INET) {
 				if(ip) {
 					if(cliaddr.sin6_family == AF_INET6) {
@@ -1120,12 +1108,10 @@ vmIP cSocket::getLocalIPL() {
 		sockaddr_in *addr_in = (sockaddr_in*)&local_addr;
 		local_ip.setIPv4(addr_in->sin_addr.s_addr, true);
 	}
-	#if VM_IPV6
 	else if(local_addr.ss_family == AF_INET6) {
 		sockaddr_in6 *addr_in6 = (sockaddr_in6*)&local_addr;
 		local_ip.setIPv6(addr_in6->sin6_addr, true);
 	}
-	#endif
 	return(local_ip);
 }
 
@@ -1143,12 +1129,10 @@ vmPort cSocket::getLocalPort() {
 		sockaddr_in *addr_in = (sockaddr_in*)&local_addr;
 		local_port.setPort(addr_in->sin_port, true);
 	}
-	#if VM_IPV6
 	else if(local_addr.ss_family == AF_INET6) {
 		sockaddr_in6 *addr_in6 = (sockaddr_in6*)&local_addr;
 		local_port.setPort(addr_in6->sin6_port, true);
 	}
-	#endif
 	return(local_port);
 }
 

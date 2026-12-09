@@ -30,7 +30,6 @@ public:
 		return(k);
 	}
 
-	#if VM_IPV6
 	static inline u_int64_t hashIPv6(const in6_addr &ip6, u_int16_t port) {
 		const u_int32_t *w = ip6.__in6_u.__u6_addr32;
 		u_int64_t lo = ((u_int64_t)w[0] << 32) | (u_int64_t)w[1];
@@ -43,15 +42,9 @@ public:
 		k ^= k >> 33;
 		return(k);
 	}
-	#endif
 
 	static inline bool isVmIPv6(const vmIP &addr) {
-		#if VM_IPV6
 		return(addr.v6 != 0);
-		#else
-		(void)addr;
-		return(false);
-		#endif
 	}
 
 	static inline bool matchRtcpRemoveRule(bool is_rtcp_entry, bool rtcp_mux_entry, bool rtcp, bool ignore_rtcp_check) {
@@ -154,7 +147,6 @@ static_assert(sizeof(sCallsHashSlotIPv4) <= 32u, "sCallsHashSlotIPv4 must fit wi
 #endif
 #endif
 
-#if VM_IPV6
 struct sCallsHashSlotIPv6 {
 	in6_addr ipv6;         // +0  (16B)
 	u_int16_t port;        // +16 (2B)
@@ -165,7 +157,6 @@ struct sCallsHashSlotIPv6 {
 } __attribute__((aligned(64)));
 #if __cplusplus >= 201103L
 static_assert(sizeof(sCallsHashSlotIPv6) == 64u, "sCallsHashSlotIPv6 must be exactly 64 bytes (1 slot/CL)");
-#endif
 #endif
 
 
@@ -270,7 +261,6 @@ public:
 		return(findIPv4ByHash(cCallsHashUtil::hashIPv4(ip, port), ip, port));
 	}
 
-	#if VM_IPV6
 	inline sCallsHashSlotIPv6 *findIPv6(const in6_addr &ip6, u_int16_t port) const {
 		if(if_unlikely(!ipv6_cap || !ipv6_live)) {
 			return(NULL);
@@ -300,11 +290,9 @@ public:
 		}
 		return(NULL);
 	}
-	#endif
 
 	inline sLookupResult find(const vmIP &addr, vmPort port, int type_addr_filter = -1) const {
 		sLookupResult res;
-		#if VM_IPV6
 		if(if_unlikely(addr.v6)) {
 			sCallsHashSlotIPv6 *slot_ipv6 = findIPv6(addr.ip.v6, port.getPort());
 			if(!slot_ipv6) {
@@ -331,7 +319,6 @@ public:
 			}
 			return(res);
 		}
-		#endif
 		sCallsHashSlotIPv4 *slot_ipv4 = findIPv4(addr.getIPv4(), port.getPort());
 		if(!slot_ipv4) {
 			return(res);
@@ -452,11 +439,7 @@ public:
 	int removeAllForBranch(CallBranch *c_branch);
 
 	inline u_int32_t getLiveKeys() const {
-		#if VM_IPV6
 		return(ipv4_live + ipv6_live);
-		#else
-		return(ipv4_live);
-		#endif
 	}
 
 	void getMemoryStats(u_int64_t *alloc_bytes, u_int64_t *reserved_bytes) const;
@@ -543,7 +526,6 @@ private:
 		       bool rtcp, bool ignore_rtcp_check);
 	int removeAllForBranchIPv4(CallBranch *c_branch);
 
-	#if VM_IPV6
 	void logSdpMultiplicationLimitIPv6(CallBranch *c_branch, const vmIP &addr, vmPort port, const sCallsHashSlotIPv6 *slot) const;
 	static void fillCallEntryIPv6(call_rtp *dst, CallBranch *c_branch, Call *call,
 				      int iscaller, int is_rtcp, const s_sdp_flags &sdp_flags,
@@ -560,7 +542,6 @@ private:
 	int removeIPv6(CallBranch *c_branch, const in6_addr &ip6, u_int16_t port,
 		       bool rtcp, bool ignore_rtcp_check);
 	int removeAllForBranchIPv6(CallBranch *c_branch);
-	#endif
 
 	u_int8_t *ipv4_ctrl;
 	bool ipv4_ctrl_is_mmap;
@@ -572,7 +553,6 @@ private:
 	u_int32_t ipv4_deleted;
 	u_int32_t ipv4_max_load;
 
-	#if VM_IPV6
 	u_int8_t *ipv6_ctrl;
 	bool ipv6_ctrl_is_mmap;
 	sCallsHashSlotIPv6 *ipv6_slots;
@@ -582,7 +562,6 @@ private:
 	u_int32_t ipv6_live;
 	u_int32_t ipv6_deleted;
 	u_int32_t ipv6_max_load;
-	#endif
 
 	cSdpMultiplicationCallPool sdp_multiplication_pool;
 };

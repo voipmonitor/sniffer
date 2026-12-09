@@ -16,7 +16,7 @@ without_tcp: OBJS=sslkeylog.o
 without_tcp: pre_clean sslkeylog.o Makefile
 	$(CC) -shared -o $(DSTLIB) $(OBJS) $(LDLIBS)
 
-with_tcp: CPPFLAGS=-g3 -Wno-deprecated-declarations -msse4.2 $(shell pkg-config --cflags json-c) -idirafter ../../cloud_router -idirafter ../.. -DTOOLS_LOCAL_H -DCLOUD_ROUTER_H -DCLOUD_ROUTER_SSLKEYLOGGER=1 -DVM_IPV6=1 -DSSLKEYLOG_TCP $(CPPFLAGS_SSL)
+with_tcp: CPPFLAGS=-g3 -Wno-deprecated-declarations -msse4.2 $(shell pkg-config --cflags json-c) -idirafter ../../cloud_router -idirafter ../.. -DTOOLS_LOCAL_H -DCLOUD_ROUTER_H -DCLOUD_ROUTER_SSLKEYLOGGER=1 -DSSLKEYLOG_TCP $(CPPFLAGS_SSL)
 with_tcp: LDLIBS=-lstdc++ -ldl $(shell pkg-config --libs json-c)
 with_tcp: OBJS=sslkeylog.o cloud_router_base.o cloud_router_client.o ip.o tools_global.o
 with_tcp: pre_clean sslkeylog.o cloud_router_base.o cloud_router_client.o ip.o tools_global.o Makefile

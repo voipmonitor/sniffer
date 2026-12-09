@@ -119,7 +119,6 @@ bool cEspDecrypt::decrypt(iphdr2 *header_ip, unsigned max_len) {
 		return(false);
 	}
 	unsigned frag_strip_len = 0;
-	#if VM_IPV6
 	if(header_ip->version != 4 && ((ip6hdr2*)header_ip)->is_ext_headers()) {
 		ip6hdr2 *header_ip6 = (ip6hdr2*)header_ip;
 		ip6_frag *frag = header_ip6->nxt == IPPROTO_FRAGMENT ?
@@ -135,7 +134,6 @@ bool cEspDecrypt::decrypt(iphdr2 *header_ip, unsigned max_len) {
 		}
 		frag_strip_len = sizeof(ip6_frag);
 	}
-	#endif
 	u_int32_t tot_len = header_ip->get_tot_len();
 	if(!tot_len || tot_len > max_len) {
 		++count_packet_bad;

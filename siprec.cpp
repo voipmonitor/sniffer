@@ -1072,7 +1072,6 @@ bool cSipRecStream::createSocket() {
 	int flags = fcntl(socket, F_GETFL, 0);
 	fcntl(socket, F_SETFL, flags | O_NONBLOCK);
 	int opt = 1;
-	#if VM_IPV6
 	if(ipv6) {
 		if(setsockopt(socket, IPPROTO_IPV6, IPV6_RECVPKTINFO, &opt, sizeof(opt)) < 0) {
 			close(socket);
@@ -1090,7 +1089,6 @@ bool cSipRecStream::createSocket() {
 			return(false);
 		}
 	} else
-	#endif
 	{
 		if(setsockopt(socket, IPPROTO_IP, IP_PKTINFO, &opt, sizeof(opt)) < 0) {
 			close(socket);
@@ -1170,11 +1168,7 @@ void cSipRecThread::thread_fce() {
 					struct iovec iov;
 					iov.iov_base = buffer;
 					iov.iov_len = sizeof(buffer);
-					#if VM_IPV6
 					char control_buf[CMSG_SPACE(sizeof(struct in6_pktinfo))];
-					#else
-					char control_buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
-					#endif
 					struct msghdr msg;
 					memset(&msg, 0, sizeof(msg));
 					msg.msg_name = &src_addr;
@@ -1216,26 +1210,22 @@ void cSipRecThread::thread_fce() {
 							src_ip.setIPv4(addr_in->sin_addr.s_addr, true);
 							src_port.setPort(addr_in->sin_port, true);
 						}
-						#if VM_IPV6
 						else if(src_addr.ss_family == AF_INET6) {
 							sockaddr_in6 *addr_in6 = (sockaddr_in6*)&src_addr;
 							src_ip.setIPv6(addr_in6->sin6_addr, true);
 							src_port.setPort(addr_in6->sin6_port, true);
 						}
-						#endif
 						for(struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != NULL; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
 							if(cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IP_PKTINFO) {
 								struct in_pktinfo *pktinfo = (struct in_pktinfo*)CMSG_DATA(cmsg);
 								dst_ip.setIPv4(pktinfo->ipi_addr.s_addr, true);
 								break;
 							}
-							#if VM_IPV6
 							else if(cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
 								struct in6_pktinfo *pktinfo = (struct in6_pktinfo*)CMSG_DATA(cmsg);
 								dst_ip.setIPv6(pktinfo->ipi6_addr, true);
 								break;
 							}
-							#endif
 						}
 						ev_call->processPacket(ev_port, ev_rtcp, buffer, len, src_ip, src_port, dst_ip, dst_port);
 						ev_call->destroy();
@@ -2042,14 +2032,12 @@ bool cSipRec::sendResponse(string &response, vmIP ip, vmPort port, cSocket *sock
 			return(sendto(socket->getHandle(), response.c_str(), response.length(), 0,
 				      (struct sockaddr*)&dest_addr, sizeof(dest_addr)) > 0);
 		}
-		#if VM_IPV6
 		else {
 			sockaddr_in6 dest_addr;
 			socket_set_saddr(&dest_addr, ip, port);
 			return(sendto(socket->getHandle(), response.c_str(), response.length(), 0,
 				      (struct sockaddr*)&dest_addr, sizeof(dest_addr)) > 0);
 		}
-		#endif
 	} else {
 		return(socket->write(response.c_str()));
 	}

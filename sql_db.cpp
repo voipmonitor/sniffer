@@ -233,7 +233,7 @@ void SqlDb_row::add(vmIP content, string fieldName, bool null, SqlDb *sqlDb, con
 		this->add((const char*)NULL, fieldName, 0, 0, _ift_ip)
 		    ->ifv.v_ip = content;
 	} else {
-		if(VM_IPV6_B) {
+		if(VM_IPV6) {
 			if(sqlDb->isIPv6Column(table, fieldName)) {
 				this->add(string(MYSQL_VAR_PREFIX) + content._getStringForMysqlIpColumn(6), fieldName, false, _ift_ip)
 				    ->ifv.v_ip = content;
@@ -1595,7 +1595,7 @@ void SqlDb::invalidateCachesByQuery(const char *query) {
 }
 
 bool SqlDb::isIPv6Column(string table, string column, bool useCache) {
-	if(!VM_IPV6_B) {
+	if(!VM_IPV6) {
 		return(false);
 	}
 	string columnType = getTypeColumn(table, column, true, useCache);
@@ -1603,7 +1603,7 @@ bool SqlDb::isIPv6Column(string table, string column, bool useCache) {
 }
 
 bool SqlDb::_isIPv6Column(string table, string column) {
-	if(!VM_IPV6_B) {
+	if(!VM_IPV6) {
 		return(false);
 	}
 	bool isIPv6 = false;
@@ -7160,7 +7160,6 @@ bool SqlDb_mysql::createSchema_tables_other(int connectId) {
 		}
 	}
 	
-	#if VM_IPV6
 	extern bool useIPv6;
 	string cdrIP_type = this->getTypeColumn("cdr", "sipcallerip", true);;
 	bool _useIPv6 = cdrIP_type.find("varbinary") != string::npos;
@@ -7168,7 +7167,6 @@ bool SqlDb_mysql::createSchema_tables_other(int connectId) {
 		syslog(LOG_NOTICE, "IPv6 support need varbinary columns for IP addresses!");
 	}
 	useIPv6 = _useIPv6;
-	#endif
 
 	this->query(string(
 	"CREATE TABLE IF NOT EXISTS `cdr_next` (\
@@ -10506,7 +10504,6 @@ void SqlDb_mysql::checkSchema(int connectId, bool enableAlter) {
 	}
 	
 	stopExistsTableCache();
-	#if VM_IPV6
 	extern bool useIPv6;
 	string cdrIP_type = this->getTypeColumn("cdr", "sipcallerip", true);;
 	bool _useIPv6 = cdrIP_type.find("varbinary") != string::npos;
@@ -10514,9 +10511,8 @@ void SqlDb_mysql::checkSchema(int connectId, bool enableAlter) {
 		syslog(LOG_NOTICE, "IPv6 support need varbinary columns for IP addresses!");
 	}
 	useIPv6 = _useIPv6;
-	#endif
 	
-	if(VM_IPV6_B) {
+	if(VM_IPV6) {
 		list<string> allTables = this->getAllTables();
 		for(list<string>::iterator iter = allTables.begin(); iter != allTables.end(); iter++) {
 			this->getTypeColumn(iter->c_str(), NULL, true, true);

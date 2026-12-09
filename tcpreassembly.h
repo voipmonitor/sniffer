@@ -1304,7 +1304,7 @@ public:
 			ip_footer_size = header_ip->get_footer_size(proto);
 		}
 		bool unspec_tot_len = (header_ip->version == 4 && ip_tot_len == 0 && proto != IPPROTO_ESP) ||
-				      (header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2) && proto != IPPROTO_ESP);
+				      (header_ip->version == 6 && ip_tot_len == sizeof(ip6hdr2) && proto != IPPROTO_ESP);
 		if(!unspec_tot_len) {
 			if(ip_tot_len < (u_int32_t)ip_hdr_size + ip_footer_size + tcp_hdr_size) {
 				return(false);

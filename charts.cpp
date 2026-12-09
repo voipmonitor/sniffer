@@ -2380,10 +2380,8 @@ bool cChartFilter::check_sql(sChartsCallData *call, void *callData, bool ip_comb
 	
 	if(filtersCache) {
 		int rsltCache = 
-				#if VM_IPV6
 				ip_comb_v6 ?
 				 filtersCache->get(this, (sFilterCache_call_ipv6_comb*)ip_comb) :
-				#endif
 				 filtersCache->get(this, (sFilterCache_call_ipv4_comb*)ip_comb);
 		if(chartsExtStat) {
 			++chartsExtStat[threadIndex].sql_cache_lookups;
@@ -2410,11 +2408,9 @@ bool cChartFilter::check_sql(sChartsCallData *call, void *callData, bool ip_comb
 			} else {
 				rslt = f.e(filter_only_sip_ip_s[threadIndex]).getBool();
 			}
-			#if VM_IPV6
 			if(ip_comb_v6) {
 				filtersCache->add(this, (sFilterCache_call_ipv6_comb*)ip_comb, rslt);
 			} else
-			#endif
 			{
 				filtersCache->add(this, (sFilterCache_call_ipv4_comb*)ip_comb, rslt);
 			}
@@ -2929,7 +2925,6 @@ void cCharts::checkFilters(sChartsCallData *call, void *callData, u_int8_t *filt
 	u_int8_t *native_ip_bitmap = nativeFiltersCache && !sverb.charts_cache_filters_cache_disable ?
 				      checkNativeIpFilters(call, threadIndex) :
 				      NULL;
-	#if VM_IPV6
 	if(useIPv6) {
 		sFilterCache_call_ipv6_comb ipv6_comb;
 		cFiltersCache *_filtersCache = ipv6_comb.set(call) ? filtersCache : NULL;
@@ -2937,7 +2932,6 @@ void cCharts::checkFilters(sChartsCallData *call, void *callData, u_int8_t *filt
 			filters_rslt[iter->second->filter_index] = iter->second->check(call, callData, true, &ipv6_comb, _filtersCache, threadIndex, native_ip_bitmap);
 		}
 	} else
-	#endif
 	{
 		sFilterCache_call_ipv4_comb ipv4_comb;
 		cFiltersCache *_filtersCache = ipv4_comb.set(call) ? filtersCache : NULL;
@@ -4272,7 +4266,6 @@ bool sFilterCache_call_ipv4_comb::set(sChartsCallData *call) {
 	return(complete);
 }
 
-#if VM_IPV6
 bool sFilterCache_call_ipv6_comb::set(sChartsCallData *call) {
 	unsigned proxies_max = sizeof(proxy) / sizeof(proxy[0]);
 	unsigned proxies_counter = 0;
@@ -4309,7 +4302,6 @@ bool sFilterCache_call_ipv6_comb::set(sChartsCallData *call) {
 	}
 	return(complete);
 }
-#endif
 
 void sNativeFiltersCache_ip_comb::set(sChartsCallData *call) {
 	proxy.clear();
@@ -4399,9 +4391,7 @@ cFilterCacheItem::cFilterCacheItem(unsigned limit) {
 	this->limit = limit;
 	#if CHARTS_FLAT_CACHE
 	ipv4_comb_map.setLimit(limit);
-	#if VM_IPV6
 	ipv6_comb_map.setLimit(limit);
-	#endif
 	#endif
 }
 
@@ -4416,7 +4406,6 @@ void cFilterCacheItem::add(sFilterCache_call_ipv4_comb *ip_comb, bool set) {
 	ipv4_comb_map.add(ip_comb, set);
 }
 
-#if VM_IPV6
 int cFilterCacheItem::get(sFilterCache_call_ipv6_comb *ip_comb) {
 	return(ipv6_comb_map.get(ip_comb));
 }
@@ -4424,7 +4413,6 @@ int cFilterCacheItem::get(sFilterCache_call_ipv6_comb *ip_comb) {
 void cFilterCacheItem::add(sFilterCache_call_ipv6_comb *ip_comb, bool set) {
 	ipv6_comb_map.add(ip_comb, set);
 }
-#endif
 
 #else
 
@@ -4453,7 +4441,6 @@ void cFilterCacheItem::add(sFilterCache_call_ipv4_comb *ip_comb, bool set) {
 	}
 }
 
-#if VM_IPV6
 int cFilterCacheItem::get(sFilterCache_call_ipv6_comb *ip_comb) {
 	ipv6_map_t::iterator iter = ipv6_comb_map.find(*ip_comb);
 	if(iter != ipv6_comb_map.end()) {
@@ -4478,7 +4465,6 @@ void cFilterCacheItem::add(sFilterCache_call_ipv6_comb *ip_comb, bool set) {
 		ipv6_lru_list.pop_front();
 	}
 }
-#endif
 
 #endif
 
@@ -4502,7 +4488,6 @@ void cFilterCacheItem::add(sFilterCache_call_ipv4_comb *ip_comb, bool set) {
 	ipv4_comb_map[*ip_comb] = set;
 }
 
-#if VM_IPV6
 int cFilterCacheItem::get(sFilterCache_call_ipv6_comb *ip_comb) {
 	map<sFilterCache_call_ipv6_comb, bool>::iterator iter = ipv6_comb_map.find(*ip_comb);
 	if(iter != ipv6_comb_map.end()) {
@@ -4520,7 +4505,6 @@ void cFilterCacheItem::add(sFilterCache_call_ipv6_comb *ip_comb, bool set) {
 	ipv6_comb_queue.push(*ip_comb);
 	ipv6_comb_map[*ip_comb] = set;
 }
-#endif
 
 #endif
 
@@ -4578,7 +4562,6 @@ void cFiltersCache::add(cChartFilter *filter, sFilterCache_call_ipv4_comb *ip_co
 	cache_item->add(ip_comb, set);
 }
 
-#if VM_IPV6
 int cFiltersCache::get(cChartFilter *filter, sFilterCache_call_ipv6_comb *ip_comb) {
 	cFilterCacheItem *cache_item;
 	#if CHARTS_FAST_CACHE
@@ -4610,7 +4593,6 @@ void cFiltersCache::add(cChartFilter *filter, sFilterCache_call_ipv6_comb *ip_co
 	}
 	cache_item->add(ip_comb, set);
 }
-#endif
 
 sChartType *getChartTypes() {
 	static sChartType types[] = {

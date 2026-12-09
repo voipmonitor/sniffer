@@ -288,7 +288,7 @@ public:
 		for(unsigned pass = 0; pass < 2; pass++) {
 			vector<GeoIP_country_rec> *data = pass == 0 ? 
 							   &this->customer_data : 
-							   (VM_IPV6_B && ip.is_v6() ? &this->data_v6 : &this->data);
+							   (VM_IPV6 && ip.is_v6() ? &this->data_v6 : &this->data);
 			if(data->size()) {
 				vector<GeoIP_country_rec>::iterator findRecIt;
 				findRecIt = std::lower_bound(data->begin(), data->end(), ip);

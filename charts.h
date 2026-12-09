@@ -1106,7 +1106,6 @@ struct sFilterCache_call_ipv4_comb_hasher {
 	}
 };
 
-#if VM_IPV6
 struct sFilterCache_call_ipv6_comb {
 	vmIP src;
 	vmIP dst;
@@ -1146,7 +1145,6 @@ struct sFilterCache_call_ipv6_comb_hasher {
 		return(c.hash());
 	}
 };
-#endif
 
 struct sNativeFiltersCache_ip_comb {
 	vmIP src;
@@ -1164,12 +1162,10 @@ struct sNativeFiltersCache_ip_comb {
 		return((size_t)h);
 	}
 	static inline u_int64_t _hash_ip(const vmIP &ip) {
-		#if VM_IPV6
 		if(ip.v6) {
 			const u_int32_t *p = (const u_int32_t*)&ip.ip.v6;
 			return(((u_int64_t)p[0] << 32 | p[1]) ^ ((u_int64_t)p[2] << 32 | p[3]));
 		}
-		#endif
 		return((u_int64_t)ip.ip.v4.n);
 	}
 	friend inline const bool operator == (const sNativeFiltersCache_ip_comb &d1, const sNativeFiltersCache_ip_comb &d2) {
@@ -1396,39 +1392,29 @@ public:
 	inline cFilterCacheItem(unsigned limit);
 	inline int get(sFilterCache_call_ipv4_comb *ip_comb);
 	inline void add(sFilterCache_call_ipv4_comb *ip_comb, bool set);
-	#if VM_IPV6
 	inline int get(sFilterCache_call_ipv6_comb *ip_comb);
 	inline void add(sFilterCache_call_ipv6_comb *ip_comb, bool set);
-	#endif
 private:
 	#if CHARTS_FAST_CACHE && !CHARTS_FLAT_CACHE
 	typedef list<sFilterCache_call_ipv4_comb> ipv4_lru_list_t;
 	typedef unordered_map<sFilterCache_call_ipv4_comb, pair<ipv4_lru_list_t::iterator, bool>, sFilterCache_call_ipv4_comb_hasher> ipv4_map_t;
-	#if VM_IPV6
 	typedef list<sFilterCache_call_ipv6_comb> ipv6_lru_list_t;
 	typedef unordered_map<sFilterCache_call_ipv6_comb, pair<ipv6_lru_list_t::iterator, bool>, sFilterCache_call_ipv6_comb_hasher> ipv6_map_t;
-	#endif
 	#endif
 	unsigned limit;
 	#if CHARTS_FLAT_CACHE
 	cFlatFilterCache<sFilterCache_call_ipv4_comb> ipv4_comb_map;
-	#if VM_IPV6
 	cFlatFilterCache<sFilterCache_call_ipv6_comb> ipv6_comb_map;
-	#endif
 	#elif CHARTS_FAST_CACHE
 	ipv4_lru_list_t ipv4_lru_list;
 	ipv4_map_t ipv4_comb_map;
-	#if VM_IPV6
 	ipv6_lru_list_t ipv6_lru_list;
 	ipv6_map_t ipv6_comb_map;
-	#endif
 	#else
 	queue<sFilterCache_call_ipv4_comb> ipv4_comb_queue;
 	map<sFilterCache_call_ipv4_comb, bool> ipv4_comb_map;
-	#if VM_IPV6
 	queue<sFilterCache_call_ipv6_comb> ipv6_comb_queue;
 	map<sFilterCache_call_ipv6_comb, bool> ipv6_comb_map;
-	#endif
 	#endif
 };
 
@@ -1439,10 +1425,8 @@ public:
 	void clear();
 	int get(cChartFilter *filter, sFilterCache_call_ipv4_comb *ip_comb);
 	void add(cChartFilter *filter, sFilterCache_call_ipv4_comb *ip_comb, bool set);
-	#if VM_IPV6
 	int get(cChartFilter *filter, sFilterCache_call_ipv6_comb *ip_comb);
 	void add(cChartFilter *filter, sFilterCache_call_ipv6_comb *ip_comb, bool set);
-	#endif
 private:
 	unsigned limit, limit2;
 	#if CHARTS_FAST_CACHE

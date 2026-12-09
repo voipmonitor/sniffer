@@ -1345,10 +1345,8 @@ u_char *sgCalls::create_udp_packet(const u_char *data, unsigned int data_len,
 				   unsigned *packet_len,
 				   u_char *dst_buf) {
 	unsigned iphdr_size = 
-		#if VM_IPV6
 		src->ip.is_v6() ? 
 		 sizeof(ip6hdr2) : 
-		#endif
 		 sizeof(iphdr2);
 	*packet_len = sizeof(ether_header) + iphdr_size + sizeof(udphdr2) + data_len;
 	u_char *packet = dst_buf ? dst_buf : new FILE_LINE(38022) u_char[*packet_len];
@@ -1359,7 +1357,6 @@ u_char *sgCalls::create_udp_packet(const u_char *data, unsigned int data_len,
 	u_int16_t udp_len_be = htons((u_int16_t)(sizeof(udphdr2) + data_len));
 	u_int32_t pseudo_sum = 0;
 
-	#if VM_IPV6
 	if(src->ip.is_v6()) {
 		header_eth->ether_type = htons(ETHERTYPE_IPV6);
 		ip6hdr2 iphdr;
@@ -1374,7 +1371,6 @@ u_char *sgCalls::create_udp_packet(const u_char *data, unsigned int data_len,
 		pseudo_sum = csum_sum(&iphdr._saddr, 16) + csum_sum(&iphdr._daddr, 16) +
 			     (u_int32_t)udp_len_be + (u_int32_t)htons(IPPROTO_UDP);
 	} else  {
-	#endif
 		header_eth->ether_type = htons(ETHERTYPE_IP);
 		iphdr2 iphdr;
 		memset(&iphdr, 0, sizeof(iphdr));
@@ -1391,9 +1387,7 @@ u_char *sgCalls::create_udp_packet(const u_char *data, unsigned int data_len,
 		iphdr._check = csum_finalize(csum_sum(&iphdr, sizeof(iphdr)));
 		memcpy(packet + sizeof(ether_header), &iphdr, sizeof(iphdr));
 		pseudo_sum = csum_ipv4_pseudo(iphdr._saddr, iphdr._daddr, udp_len_be);
-	#if VM_IPV6
 	}
-	#endif
 	udphdr2 udphdr;
 	memset(&udphdr, 0, sizeof(udphdr));
 	udphdr.set_source(src->port);
@@ -1473,9 +1467,7 @@ bool sgCalls::is_shared_rtp_emitter(int32_t slot_idx, int32_t group_idx) const {
 void sgCalls::sendPacket(const u_char *data, unsigned data_len,
 			 vmIPport *src, vmIPport *dst, u_int16_t ip_id, u_int64_t time) {
 	unsigned iphdr_size =
-		#if VM_IPV6
 		src->ip.is_v6() ? sizeof(ip6hdr2) :
-		#endif
 		sizeof(iphdr2);
 	unsigned est_len = sizeof(ether_header) + iphdr_size + sizeof(udphdr2) + data_len;
 	unsigned packet_len = 0;
@@ -1753,9 +1745,7 @@ void sgCall::create_rtp_packets(u_int64_t time) {
 
 string sgCall::create_sip_invite() {
 	string rtp_addr_type =
-		#if VM_IPV6
 		rtp_src.ip.is_v6() ? "IN IP6 " :
-		#endif
 		"IN IP4 ";
 	string content =
 string("v=0\r\n") +
@@ -1817,9 +1807,7 @@ string("SIP/2.0 183 Session Progress\r\n") +
 
 string sgCall::create_sip_invite_ok() {
 	string rtp_addr_type =
-		#if VM_IPV6
 		rtp_dst.ip.is_v6() ? "IN IP6 " :
-		#endif
 		"IN IP4 ";
 	string content =
 string("v=0\r\n") +
@@ -2108,11 +2096,7 @@ sgStream::sgStream(sgCall *call, u_int8_t direction)
 	ip_csum_base = 0;
 	udp_csum_base = 0;
 	memset(hdr_tpl, 0, sizeof(hdr_tpl));
-	#if VM_IPV6
 	is_ipv4 = !call->rtp_src.ip.is_v6() && !call->rtp_dst.ip.is_v6();
-	#else
-	is_ipv4 = true;
-	#endif
 	if(is_ipv4) {
 		init_ipv4_template();
 	}

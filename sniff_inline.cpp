@@ -94,7 +94,7 @@ unsigned get_udp_data_len(iphdr2 *header_ip, udphdr2 *header_udp, char** data, u
 	u_int32_t tot_len = header_ip->get_tot_len();
 	u_int32_t hdr_total = (u_int32_t)ip_hdr_size + (u_int32_t)ip_footer_size + udp_hdr_len;
 	bool unspec_tot_len = if_unlikely(tot_len == 0) ? (header_ip->version == 4) :
-			      (VM_IPV6 && if_unlikely(tot_len == sizeof(ip6hdr2)) && header_ip->version == 6 && proto != IPPROTO_ESP);
+			      (if_unlikely(tot_len == sizeof(ip6hdr2)) && header_ip->version == 6 && proto != IPPROTO_ESP);
 	unsigned tot_rem = if_unlikely(unspec_tot_len) ? cap_rem : (tot_len > hdr_total ? (unsigned)(tot_len - hdr_total) : 0);
 	u_int16_t udp_len = ntohs(header_udp->len);
 	unsigned udp_rem = if_unlikely(!udp_len) ? cap_rem : (udp_len > sizeof(udphdr2) ? (unsigned)(udp_len - sizeof(udphdr2)) : 0);
@@ -137,7 +137,7 @@ unsigned get_tcp_data_len(iphdr2 *header_ip, tcphdr2 *header_tcp, char** data, u
 	u_int32_t tot_len = header_ip->get_tot_len();
 	u_int32_t hdr_total = (u_int32_t)ip_hdr_size + (u_int32_t)ip_footer_size + tcp_hdr_len;
 	bool unspec_tot_len = if_unlikely(tot_len == 0) ? (header_ip->version == 4) :
-			      (VM_IPV6 && if_unlikely(tot_len == sizeof(ip6hdr2)) && header_ip->version == 6 && proto != IPPROTO_ESP);
+			      (if_unlikely(tot_len == sizeof(ip6hdr2)) && header_ip->version == 6 && proto != IPPROTO_ESP);
 	unsigned tot_rem = if_unlikely(unspec_tot_len) ? cap_rem : (tot_len > hdr_total ? (unsigned)(tot_len - hdr_total) : 0);
 	return(MIN(tot_rem, cap_rem));
 }
@@ -248,7 +248,7 @@ iphdr2 *convertHeaderIP_GRE(iphdr2 *header_ip, unsigned max_len) {
 		}
 		unsigned inner_offset = ip_hdr_size + header_eth_offset + sizeof(ether_header) + vlanoffset;
 		if((htons(protocol) == ETHERTYPE_IP && inner_offset + sizeof(iphdr2) <= max_len) ||
-		   (VM_IPV6_B && htons(protocol) == ETHERTYPE_IPV6 && inner_offset + sizeof(ip6hdr2) <= max_len)) {
+		   (VM_IPV6 && htons(protocol) == ETHERTYPE_IPV6 && inner_offset + sizeof(ip6hdr2) <= max_len)) {
 			header_ip = (iphdr2*)((char*)header_eth + sizeof(ether_header) + vlanoffset);
 		} else {
 			return(NULL);
@@ -548,7 +548,7 @@ int findNextHeaderIp_slow(iphdr2 *header_ip, unsigned header_ip_offset, u_char *
 	}
 	unsigned ip_caplen = caplen - header_ip_offset;
 	if(ip_caplen < sizeof(iphdr2) ||
-	   (header_ip->version == 6 && VM_IPV6 && ip_caplen < sizeof(ip6hdr2))) {
+	   (header_ip->version == 6 && ip_caplen < sizeof(ip6hdr2))) {
 		return(0);
 	}
 	u_int8_t raw_proto = 0;
@@ -631,7 +631,7 @@ int findNextHeaderIp_slow(iphdr2 *header_ip, unsigned header_ip_offset, u_char *
 		unsigned int next_header_ip_offset = 0;
 		if(*((unsigned char*)((char*)header_ip + vxlan_offset)) == 0x08 &&				// check first vxlan byte
 		   (htons(((ether_header*)((char*)header_ip + vxlan_offset + vxlan_length))->ether_type) == ETHERTYPE_IP ||
-		    (VM_IPV6_B && htons(((ether_header*)((char*)header_ip + vxlan_offset + vxlan_length))->ether_type) == ETHERTYPE_IPV6))) {
+		    (VM_IPV6 && htons(((ether_header*)((char*)header_ip + vxlan_offset + vxlan_length))->ether_type) == ETHERTYPE_IPV6))) {
 			unsigned int _next_header_ip_offset = vxlan_offset + vxlan_length + sizeof(ether_header);
 			if(((iphdr2*)((char*)header_ip + _next_header_ip_offset))->version_is_ok()) {
 				next_header_ip_offset = _next_header_ip_offset;
@@ -648,7 +648,7 @@ int findNextHeaderIp_slow(iphdr2 *header_ip, unsigned header_ip_offset, u_char *
 		unsigned int hperm_offset = ip_hdr_size + sizeof(udphdr2);
 		unsigned int next_header_ip_offset = 0;
 		if (htons(((ether_header*)((char*)header_ip + hperm_offset + hperm_length))->ether_type) == ETHERTYPE_IP ||
-		    (VM_IPV6_B && htons(((ether_header*)((char*)header_ip + hperm_offset + hperm_length))->ether_type) == ETHERTYPE_IPV6)) {
+		    (VM_IPV6 && htons(((ether_header*)((char*)header_ip + hperm_offset + hperm_length))->ether_type) == ETHERTYPE_IPV6)) {
 			unsigned int _next_header_ip_offset = hperm_offset + hperm_length + sizeof(ether_header);
 			if(((iphdr2*)((char*)header_ip + _next_header_ip_offset))->version_is_ok()) {
 				next_header_ip_offset = _next_header_ip_offset;
@@ -710,7 +710,7 @@ int findNextHeaderIp_slow(iphdr2 *header_ip, unsigned header_ip_offset, u_char *
 			return(-1);
 		}
 		u_int8_t ipv = ((iphdr2*)((char*)header_ip + rslt_offset))->version;
-		if(!(ipv == 4 || (VM_IPV6_B && ipv == 6 && ip_caplen - (unsigned)rslt_offset >= sizeof(ip6hdr2)))) {
+		if(!(ipv == 4 || (VM_IPV6 && ipv == 6 && ip_caplen - (unsigned)rslt_offset >= sizeof(ip6hdr2)))) {
 			return(-1);
 		}
 	}
@@ -811,7 +811,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				(*header_packet)->eth_protocol = ppd->protocol;
 				(*header_packet)->pid = ppd->pid;
 				if(!(ppd->protocol == ETHERTYPE_IP ||
-				     (VM_IPV6_B && ppd->protocol == ETHERTYPE_IPV6) ||
+				     (VM_IPV6 && ppd->protocol == ETHERTYPE_IPV6) ||
 				     ppd->header_ip_offset == 0xFFFF)) {
 					if(sverb.tcpreplay) {
 						if(ppd->protocol == 0) {
@@ -836,12 +836,12 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					}
 					ppd->header_ip = (iphdr2*)(HPP(*header_packet) + ppd->header_ip_offset);
 					if(!(((iphdr2*)ppd->header_ip)->version == 4 ||
-					     (VM_IPV6_B && ((iphdr2*)ppd->header_ip)->version == 6))) {
+					     (VM_IPV6 && ((iphdr2*)ppd->header_ip)->version == 6))) {
 						pcapProcessEvalError(bad_ip_version, *HPH(*header_packet), HPP(*header_packet),
 								     ppd, pcapLinklayerHeaderType, pcapDumpHandle, interfaceName);
 						return(0);
 					}
-					if(VM_IPV6_B && ((iphdr2*)ppd->header_ip)->version == 6 &&
+					if(VM_IPV6 && ((iphdr2*)ppd->header_ip)->version == 6 &&
 					   HPH(*header_packet)->caplen < ppd->header_ip_offset + sizeof(ip6hdr2)) {
 						pcapProcessEvalError(bad_ip_length, *HPH(*header_packet), HPP(*header_packet),
 								     ppd, pcapLinklayerHeaderType, pcapDumpHandle, interfaceName);
@@ -882,7 +882,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				pcap_header_plus2->eth_protocol = ppd->protocol;
 				pcap_header_plus2->pid = ppd->pid;
 				if(!(ppd->protocol == ETHERTYPE_IP ||
-				     (VM_IPV6_B && ppd->protocol == ETHERTYPE_IPV6) ||
+				     (VM_IPV6 && ppd->protocol == ETHERTYPE_IPV6) ||
 				     ppd->header_ip_offset == 0xFFFF)) {
 					if(sverb.tcpreplay) {
 						if(ppd->protocol == 0) {
@@ -910,13 +910,13 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					}
 					ppd->header_ip = (iphdr2*)(packet + ppd->header_ip_offset);
 					if(!(((iphdr2*)ppd->header_ip)->version == 4 ||
-					     (VM_IPV6_B && ((iphdr2*)ppd->header_ip)->version == 6))) {
+					     (VM_IPV6 && ((iphdr2*)ppd->header_ip)->version == 6))) {
 						pcapProcessEvalError(bad_ip_version, pcap_header_plus2, packet,
 								     ppd, pcapLinklayerHeaderType, pcapDumpHandle, interfaceName);
 						pcap_header_plus2->ignore = true;
 						return(0);
 					}
-					if(VM_IPV6_B && ((iphdr2*)ppd->header_ip)->version == 6 &&
+					if(VM_IPV6 && ((iphdr2*)ppd->header_ip)->version == 6 &&
 					   pcap_header_plus2->get_caplen() < ppd->header_ip_offset + sizeof(ip6hdr2)) {
 						pcapProcessEvalError(bad_ip_length, pcap_header_plus2, packet,
 								     ppd, pcapLinklayerHeaderType, pcapDumpHandle, interfaceName);
@@ -946,7 +946,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 		pkt_caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
 		u_int32_t ip_rem_init = pkt_caplen > ppd->header_ip_offset ? pkt_caplen - ppd->header_ip_offset : 0;
 		if(if_unlikely(ip_rem_init < sizeof(iphdr2) ||
-		   (VM_IPV6 && ppd->header_ip->version == 6 && ip_rem_init < sizeof(ip6hdr2)))) {
+		   (ppd->header_ip->version == 6 && ip_rem_init < sizeof(ip6hdr2)))) {
 			if(pcap_header_plus2) {
 				pcap_header_plus2->ignore = true;
 			}
@@ -1048,7 +1048,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				iphdr2 *next_header_ip = (new_offset < 0xFFFF && new_offset <= pkt_caplen && pkt_caplen - new_offset >= sizeof(iphdr2)) ?
 							 (iphdr2*)((u_char*)ppd->header_ip + next_header_ip_offset) : NULL;
 				if(!next_header_ip ||
-				   !(next_header_ip->version == 4 || (next_header_ip->version == 6 && VM_IPV6_B && pkt_caplen - new_offset >= sizeof(ip6hdr2)))) {
+				   !(next_header_ip->version == 4 || (next_header_ip->version == 6 && VM_IPV6 && pkt_caplen - new_offset >= sizeof(ip6hdr2)))) {
 					if(ppf & ppf_returnZeroInCheckData) {
 						if(pcap_header_plus2) {
 							pcap_header_plus2->ignore = true;
@@ -1151,7 +1151,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 		if(ppd->header_ip) {
 			u_int32_t caplen = pkt_caplen;
 			if(if_unlikely(caplen < ppd->header_ip_offset + sizeof(iphdr2) ||
-			   (VM_IPV6 && ppd->header_ip->version == 6 && caplen < ppd->header_ip_offset + sizeof(ip6hdr2)))) {
+			   (ppd->header_ip->version == 6 && caplen < ppd->header_ip_offset + sizeof(ip6hdr2)))) {
 				if(pcap_header_plus2) {
 					pcap_header_plus2->ignore = true;
 				}
@@ -1169,7 +1169,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					     (if_likely(raw_proto != IPPROTO_ESP) ? raw_proto : ppd->header_ip->get_protocol(ip_rem));
 			u_int32_t ip_tot_len = ppd->header_ip->get_tot_len();
 			bool unspec_tot_len = if_unlikely(ip_tot_len == 0) ? (ppd->header_ip->version == 4) :
-					      (VM_IPV6 && if_unlikely(ip_tot_len == sizeof(ip6hdr2)) && ppd->header_ip->version == 6 && raw_proto != IPPROTO_ESP);
+					      (if_unlikely(ip_tot_len == sizeof(ip6hdr2)) && ppd->header_ip->version == 6 && raw_proto != IPPROTO_ESP);
 			if (if_likely(protocol == IPPROTO_UDP)) {
 				if(if_unlikely(ip_hdr_size == (u_int16_t)-1 || ip_rem < ip_hdr_size + sizeof(udphdr2))) {
 					if(pcap_header_plus2) {
@@ -1376,7 +1376,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					u_int32_t caplen = header_packet ? HPH(*header_packet)->caplen : pcap_header_plus2->get_caplen();
 					u_int32_t ip_tot_len = ppd->header_ip->get_tot_len();
 					bool unspec_tot_len = (ppd->header_ip->version == 4 && ip_tot_len == 0) ||
-							      (ppd->header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2));
+							      (ppd->header_ip->version == 6 && ip_tot_len == sizeof(ip6hdr2));
 					int data_dedup_size = caplen > ppd->header_ip_offset ?
 							      (unspec_tot_len ? (int)(caplen - ppd->header_ip_offset) :
 										(int)MIN(caplen - ppd->header_ip_offset, ip_tot_len)) : 0;
@@ -1395,7 +1395,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 				} else if(opt_dup_check_ipheader == 1) {
 					u_int32_t ip_tot_len = ppd->header_ip->get_tot_len();
 					bool unspec_tot_len = (ppd->header_ip->version == 4 && ip_tot_len == 0) ||
-							      (ppd->header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2));
+							      (ppd->header_ip->version == 6 && ip_tot_len == sizeof(ip6hdr2));
 					int pkt_ip_len = ppd->datalen + (ppd->data - (char*)ppd->header_ip);
 					int data_dedup_size = unspec_tot_len ? pkt_ip_len : MIN(pkt_ip_len, (int)ip_tot_len);
 					if(data_dedup_size < 0 || data_dedup_size > 0xFFFFF) {
@@ -1424,7 +1424,7 @@ int pcapProcess(sHeaderPacket **header_packet, int pushToStack_queue_index,
 					u_char *data_dedup = (u_char*)ppd->header_ip;
 					u_int32_t ip_tot_len = ppd->header_ip->get_tot_len();
 					bool unspec_tot_len = (ppd->header_ip->version == 4 && ip_tot_len == 0) ||
-							      (ppd->header_ip->version == 6 && VM_IPV6 && ip_tot_len == sizeof(ip6hdr2));
+							      (ppd->header_ip->version == 6 && ip_tot_len == sizeof(ip6hdr2));
 					int pkt_ip_len = ppd->datalen + (ppd->data - (char*)ppd->header_ip);
 					int data_dedup_size = unspec_tot_len ? pkt_ip_len : MIN(pkt_ip_len, (int)ip_tot_len);
 					if(data_dedup_size > header_ip_size) {
@@ -1577,7 +1577,7 @@ void pcapProcessEvalError(error_type error, pcap_pkthdr header, u_char *packet,
 			if(actTime - 1000 > lastTimeLogErrBadIpHeader) {
 				u_int32_t ip_tot_len = (ppd->header_ip &&
 							header.caplen >= ppd->header_ip_offset + sizeof(iphdr2) &&
-							(ppd->header_ip->version == 4 || (VM_IPV6_B && ppd->header_ip->version == 6 && header.caplen >= ppd->header_ip_offset + sizeof(ip6hdr2)))) ?
+							(ppd->header_ip->version == 4 || (VM_IPV6 && ppd->header_ip->version == 6 && header.caplen >= ppd->header_ip_offset + sizeof(ip6hdr2)))) ?
 						       ppd->header_ip->get_tot_len() : 0;
 				syslog(LOG_ERR, "BAD HEADER_IP: %s: bogus ip header length %i, len %i", interfaceName, ip_tot_len, header.len);
 				lastTimeLogErrBadIpHeader = actTime;

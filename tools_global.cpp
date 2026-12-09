@@ -3217,11 +3217,9 @@ static void resolve_callback(void *arg, int status, int timeouts, struct hostent
             if (host->h_addrtype == AF_INET) {
                 _ip.setIPv4(*((in_addr_t*) host->h_addr_list[i]), true);
             }
-            #if VM_IPV6
-            else if (VM_IPV6_B && host->h_addrtype == AF_INET6) {
+            else if (VM_IPV6 && host->h_addrtype == AF_INET6) {
                 _ip.setIPv6(*((struct in6_addr*) host->h_addr_list[i]), true);
             }
-            #endif
             if(_ip.isSet()) {
                 syslog(LOG_NOTICE, "c-ares resolved host %s to %s", hostname, _ip.getString().c_str());
                 if (!ip->isSet()) {
@@ -3271,7 +3269,7 @@ vmIP cResolver::resolve_std(const char *host, vector<vmIP> *ips) {
     auto data = std::make_tuple(ips, &ip, host);
     ares_gethostbyname(channel, host, ips ? AF_INET : AF_UNSPEC, resolve_callback, &data);
     int queries = 1;
-    if (ips && VM_IPV6_B) {
+    if (ips && VM_IPV6) {
         ares_gethostbyname(channel, host, AF_INET6, resolve_callback, &data);
         ++queries;
     }
@@ -3341,13 +3339,11 @@ vmIP cResolver::resolve(const char *host, vector<vmIP> *ips, unsigned timeout, e
 		if(ips) {
 			ips->clear();
 			ips->push_back(ip);
-			#if VM_IPV6
 			if(useIPv6) {
 				vmIP ipv6;
 				ipv6.setFromString("::1");
 				ips->push_back(ipv6);
 			}
-			#endif
 		}
 		return(ip);
 	}
@@ -3459,8 +3455,7 @@ vmIP cResolver::resolve_std(const char *host, vector<vmIP> *ips) {
 					}
 				}
 			} 
-			#if VM_IPV6
-			else if(VM_IPV6_B && res->ai_family == AF_INET6) {
+			else if(VM_IPV6 && res->ai_family == AF_INET6) {
 				vmIP _ip;
 				_ip.setIPv6(((sockaddr_in6*)res->ai_addr)->sin6_addr, true);
 				if(_ip.isSet()) {
@@ -3475,7 +3470,6 @@ vmIP cResolver::resolve_std(const char *host, vector<vmIP> *ips) {
 					}
 				}
 			}
-			#endif
 			res = res->ai_next;
 		}
 		freeaddrinfo(res_main);
@@ -3491,7 +3485,7 @@ vmIP cResolver::resolve_std(const char *host, vector<vmIP> *ips) {
 vmIP cResolver::resolve_by_system_host(const char *host, vector<vmIP> *ips) {
 	vmIP ip;
 	const char *types[] = { "A", "AAAA" };
-	for(unsigned type_index = 0; type_index < (VM_IPV6_B ? 2u : 1u) && (ips || !ip.isSet()); type_index++) {
+	for(unsigned type_index = 0; type_index < (VM_IPV6 ? 2u : 1u) && (ips || !ip.isSet()); type_index++) {
 		string cmd = string("host -t ") + types[type_index] + " " + escapeShellArgument(host);
 		int exit_code = -1;
 		bool nxdomain = false;
