@@ -647,10 +647,8 @@ public:
 		volatile unsigned end;
 		volatile unsigned skip;
 		volatile int thread_index;
-		volatile int data_ready;
 		volatile int processing;
 		volatile int mode;
-		volatile bool signal_done;
 		map<string, Call*> map_calls;
 		void null(bool null_map_calls = false) {
 			batch = NULL;
@@ -658,10 +656,8 @@ public:
 			end = 0;
 			skip = 0;
 			thread_index = 0;
-			data_ready = 0;
 			processing = 0;
 			mode = 0;
-			signal_done = false;
 			if(null_map_calls) {
 				map_calls.clear();
 			}
@@ -672,42 +668,14 @@ public:
 		pthread_t thread_handle;
 		pstat_data thread_pstat_data[2][2];
 		s_next_thread_data next_data;
-		sem_t sem_sync;
-		bool sem_sync_inited;
-		sem_t sem_done;
-		bool sem_done_inited;
 		volatile int terminate;
+		char _pad_end[VM_CACHELINE_SIZE];
 		void null() {
 			thread_id = 0;
 			thread_handle = 0;
 			memset(thread_pstat_data, 0, sizeof(thread_pstat_data));
 			next_data.null();
-			memset(&sem_sync, 0, sizeof(sem_sync));
-			sem_sync_inited = false;
-			memset(&sem_done, 0, sizeof(sem_done));
-			sem_done_inited = false;
 			terminate = 0;
-		}
-		void sem_init() {
-			extern int opt_preprocess_packets_next_thread_sem_sync;
-			if(opt_preprocess_packets_next_thread_sem_sync >= 1) {
-				::sem_init(&sem_sync, 0, 0);
-				sem_sync_inited = true;
-			}
-			if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-				::sem_init(&sem_done, 0, 0);
-				sem_done_inited = true;
-			}
-		}
-		void sem_term() {
-			if(sem_sync_inited) {
-				sem_destroy(&sem_sync);
-				sem_sync_inited = false;
-			}
-			if(sem_done_inited) {
-				sem_destroy(&sem_done);
-				sem_done_inited = false;
-			}
 		}
 	};
 public:
@@ -2215,13 +2183,46 @@ private:
 	volatile int next_threads_count;
 	volatile int next_threads_count_mod;
 	s_next_thread next_threads[MAX_PRE_PROCESS_PACKET_NEXT_THREADS];
-	sem_t sem_items_ready;
+	cAdaptiveWake wake_next_start;
+	cAdaptiveWake wake_next_done;
 	char _pad_active_threads[64];
 	volatile int active_threads_for_batch;
 	volatile int next_threads_completed;
 	char _pad_items_flag[64];
 	volatile int8_t *items_flag;
 	volatile int8_t *items_thread_index;
+	inline void wait_next_threads_done() {
+		if(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) <= 0) {
+			return;
+		}
+		for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0; sp++) {
+			__ASM_PAUSE;
+		}
+		while(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0) {
+			uint32_t wake_tok = this->wake_next_done.prepare_sleep();
+			if(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0) {
+				this->wake_next_done.sleep_if_marked(wake_tok, 1000U);
+			} else {
+				this->wake_next_done.cancel_sleep();
+			}
+		}
+	}
+	inline void wait_next_threads_completed(int target_count) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(this->next_threads_completed) >= target_count) {
+			return;
+		}
+		for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->next_threads_completed) < target_count; sp++) {
+			__ASM_PAUSE;
+		}
+		while(VM_ATOMIC_LOAD_ACQUIRE(this->next_threads_completed) < target_count) {
+			uint32_t wake_tok = this->wake_next_done.prepare_sleep();
+			if(VM_ATOMIC_LOAD_ACQUIRE(this->next_threads_completed) < target_count) {
+				this->wake_next_done.sleep_if_marked(wake_tok, 1000U);
+			} else {
+				this->wake_next_done.cancel_sleep();
+			}
+		}
+	}
 	u_int32_t *tm_caplen_buf;
 	unsigned tm_caplen_buf_size;
 	inline u_int32_t *ensure_tm_caplen_buf(unsigned count) {
@@ -2427,18 +2428,14 @@ public:
 		volatile unsigned start;
 		volatile unsigned end;
 		volatile unsigned skip;
-		volatile int data_ready;
 		volatile int processing;
-		volatile bool signal_done;
 		unsigned counters[2];
 		void null() {
 			batch = NULL;
 			start = 0;
 			end = 0;
 			skip = 0;
-			data_ready = 0;
 			processing = 0;
-			signal_done = false;
 			counters[0] = 0;
 			counters[1] = 0;
 		}
@@ -2448,42 +2445,14 @@ public:
 		pthread_t thread_handle;
 		pstat_data thread_pstat_data[2][2];
 		s_hash_thread_data hash_data;
-		sem_t sem_sync;
-		bool sem_sync_inited;
-		sem_t sem_done;
-		bool sem_done_inited;
 		volatile int terminate;
+		char _pad_end[VM_CACHELINE_SIZE];
 		void null() {
 			thread_id = 0;
 			thread_handle = 0;
 			memset(thread_pstat_data, 0, sizeof(thread_pstat_data));
 			hash_data.null();
-			memset(&sem_sync, 0, sizeof(sem_sync));
-			sem_sync_inited = false;
-			memset(&sem_done, 0, sizeof(sem_done));
-			sem_done_inited = false;
 			terminate = 0;
-		}
-		void sem_init() {
-			extern int opt_process_rtp_packets_hash_next_thread_sem_sync;
-			if(opt_process_rtp_packets_hash_next_thread_sem_sync >= 1) {
-				::sem_init(&sem_sync, 0, 0);
-				sem_sync_inited = true;
-			}
-			if(opt_process_rtp_packets_hash_next_thread_sem_sync == 2) {
-				::sem_init(&sem_done, 0, 0);
-				sem_done_inited = true;
-			}
-		}
-		void sem_term() {
-			if(sem_sync_inited) {
-				sem_destroy(&sem_sync);
-				sem_sync_inited = false;
-			}
-			if(sem_done_inited) {
-				sem_destroy(&sem_done);
-				sem_done_inited = false;
-			}
 		}
 	};
 public:
@@ -2673,7 +2642,6 @@ private:
 	};
 	void *outThreadFunction();
 	void *nextThreadFunction(int next_thread_index_plus);
-	template<bool SemConsumeMode>
 	inline void find_hash_range(packet_s_process_0 **batch_packets, unsigned range_begin, unsigned range_end,
 				    unsigned *counters, u_int16_t stack_queue_index,
 				    bool enable_dtls_with_lock, bool enable_dtls_lockless,
@@ -2715,11 +2683,28 @@ private:
 	pstat_data threadPstatData[2][2];
 	volatile bool term_processRtp;
 	s_hash_next_thread hash_next_threads[MAX_PROCESS_RTP_PACKET_HASH_NEXT_THREADS];
-	sem_t sem_items_ready;
+	cAdaptiveWake wake_next_start;
+	cAdaptiveWake wake_next_done;
 	char _pad_active_threads[64];
 	volatile int active_threads_for_batch;
 	char _pad_hash_find_flag[64];
 	volatile int8_t *hash_find_flag;
+	inline void wait_next_threads_done() {
+		if(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) <= 0) {
+			return;
+		}
+		for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0; sp++) {
+			__ASM_PAUSE;
+		}
+		while(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0) {
+			uint32_t wake_tok = this->wake_next_done.prepare_sleep();
+			if(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0) {
+				this->wake_next_done.sleep_if_marked(wake_tok, 1000U);
+			} else {
+				this->wake_next_done.cancel_sleep();
+			}
+		}
+	}
 	u_int32_t last_rtp_threads_push;
 	volatile int _sync_count;
 	#if EXPERIMENTAL_CHECK_TID_IN_PUSH

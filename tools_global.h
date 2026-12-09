@@ -257,36 +257,8 @@ inline void usleep(unsigned int useconds, unsigned int counter) {
 #ifdef CLOUD_ROUTER_CLIENT
 #define USLEEP(us) usleep(us, (unsigned int)-1, __FILE__, __LINE__);
 #define USLEEP_C(us, c) usleep(us, c, __FILE__, __LINE__);
-#define USLEEP_SEM(us, sem) usleep(us, (unsigned int)-1, __FILE__, __LINE__, sem);
-#define USLEEP_C_SEM(us, c, sem) usleep(us, c, __FILE__, __LINE__, sem);
-#define SEM_TIMEDWAIT_US(sem, us) sem_timedwait_us(sem, us)
-#define SEM_TIMEDWAIT_MS(sem, ms) sem_timedwait_us(sem, (unsigned int)((u_int64_t)(ms) * 1000ULL))
-#define BATCH_SYNC_WAIT(us, c) batch_sync_wait(us, c, __FILE__, __LINE__);
 
-inline int sem_timedwait_us(sem_t *sem, unsigned int timeout_us, unsigned int *actual_us_out = NULL) {
-	if(sem_trywait(sem) == 0) {
-		if(actual_us_out) {
-			*actual_us_out = 0;
-		}
-		return(0);
-	}
-	struct timespec ts;
-	clock_gettime(CLOCK_REALTIME, &ts);
-	u_int64_t start_us = actual_us_out ? TIMESPEC_TO_US(ts) : 0;
-	TIMESPEC_ADD_US(ts, timeout_us);
-	int rslt = sem_timedwait(sem, &ts);
-	if(actual_us_out) {
-		if(rslt == -1 && errno == ETIMEDOUT) {
-			*actual_us_out = timeout_us;
-		} else {
-			u_int64_t end_us = getTimeUS();
-			*actual_us_out = (unsigned int)TIME_DIFF_FIX_OVERFLOW(end_us, start_us);
-		}
-	}
-	return(rslt);
-}
-
-inline unsigned int usleep(unsigned int useconds, unsigned int counter, const char *file, int line, sem_t *sem = NULL) {
+inline unsigned int usleep(unsigned int useconds, unsigned int counter, const char *file, int line) {
 	extern unsigned int opt_usleep_force;
 	if(opt_usleep_force) {
 		useconds = opt_usleep_force;
@@ -298,7 +270,7 @@ inline unsigned int usleep(unsigned int useconds, unsigned int counter, const ch
 	extern bool opt_usleep_progressive;
 	extern double opt_usleep_progressive_index;
 	extern bool opt_usleep_mod_enable;
-	if(!sem && opt_usleep_mod_enable && useconds <= 100 && counter != (unsigned int)-1) {
+	if(opt_usleep_mod_enable && useconds <= 100 && counter != (unsigned int)-1) {
 		extern unsigned opt_usleep_mod_pause_spin_limit;
 		extern unsigned opt_usleep_mod_sched_yield_spin_limit;
 		if(counter < opt_usleep_mod_pause_spin_limit) {
@@ -354,31 +326,16 @@ inline unsigned int usleep(unsigned int useconds, unsigned int counter, const ch
 			rslt_useconds = useconds_min;
 		}
 	}
-	unsigned int real_useconds = rslt_useconds;
-	if(sem) {
-		sem_timedwait_us(sem, rslt_useconds, &real_useconds);
-	} else {
-		u_int64_t start_us = getTimeUS();
-		usleep(rslt_useconds);
-		u_int64_t end_us = getTimeUS();
-		real_useconds = (unsigned int)TIME_DIFF_FIX_OVERFLOW(end_us, start_us);
-	}
+	u_int64_t start_us = getTimeUS();
+	usleep(rslt_useconds);
+	u_int64_t end_us = getTimeUS();
+	unsigned int real_useconds = (unsigned int)TIME_DIFF_FIX_OVERFLOW(end_us, start_us);
 	extern sVerbose sverb;
-	if(!sem && sverb.sniffer_threads_ext) {
+	if(sverb.sniffer_threads_ext) {
 		void usleep_stats_add(unsigned int useconds, unsigned int useconds_real, bool fix, const char *file, int line);
 		usleep_stats_add(rslt_useconds, real_useconds, !opt_usleep_progressive || counter == (unsigned int)-1, file, line);
 	}
 	return(real_useconds);
-}
-
-inline void batch_sync_wait(unsigned int timeout_us, unsigned int *counter, const char *file, int line) {
-	extern unsigned opt_batch_sync_wait_pause_spin_limit;
-	if(*counter < opt_batch_sync_wait_pause_spin_limit || timeout_us == 0) {
-		__ASM_PAUSE;
-	} else {
-		usleep(timeout_us, (unsigned int)-1, file, line);
-	}
-	++(*counter);
 }
 
 // Dynamic cache-line chunking (up to 64B) for parallel batch workers:

@@ -161,11 +161,14 @@ public:
 	bool push(pcap_block_store *blockStore, bool deleteBlockStoreIfFail = true);
 	bool pop(pcap_block_store **blockStore);
 	size_t getQueueSize() {
-		return(this->queueStore.size());
+		return(VM_ATOMIC_LOAD_RELAXED(this->queueStoreSize));
 	}
 	void init();
-	void setUseSemSync(bool enable);
-	unsigned int wait_for_data(unsigned int timeout_us, unsigned int counter = (unsigned int)-1);
+	void notify() {
+		this->wake_filled.notify_all();
+	}
+	unsigned int wait_for_data(unsigned int timeout_us, unsigned int counter = (unsigned int)-1,
+				   volatile bool *term_flag = NULL, bool enable_auto_terminate = true);
 private:
 	pcap_file_store *findFileStoreById(u_int id);
 	void cleanupFileStore();
@@ -197,8 +200,8 @@ private:
 	u_int64_t lastTimeLogErrDiskIsFull;
 	u_int64_t lastTimeLogErrMemoryIsFull;
 	u_int64_t firstTimeLogErrMemoryIsFull;
-	bool useSemSync;
-	sem_t sem_filled;
+	volatile u_int32_t queueStoreSize;
+	cAdaptiveWake wake_filled;
 friend class PcapQueue_readFromFifo;
 };
 
@@ -1232,7 +1235,7 @@ protected:
 	volatile bool writeThreadInitOk;
 	bool threadTerminated;
 	bool writeThreadTerminated;
-	bool threadDoTerminate;
+	volatile bool threadDoTerminate;
 	int mainThreadId;
 	int writeThreadId;
 	int nextThreadsId[PCAP_QUEUE_NEXT_THREADS_MAX];
@@ -1758,6 +1761,30 @@ protected:
 		       this->pcapProcessThread ? this->pcapProcessThread->getSize() :
 		       this->getSize());
 	}
+	inline bool hasReadyData() {
+		if(!qringmax) {
+			return(false);
+		}
+		if(qring_blocks_used) {
+			return(VM_ATOMIC_LOAD_ACQUIRE(qring_blocks_used[readit % qringmax]) != 0);
+		}
+		if(readIndex) {
+			return(true);
+		}
+		if(qring) {
+			return(VM_ATOMIC_LOAD_ACQUIRE(qring[readit % qringmax]->used) != 0);
+		}
+		return(false);
+	}
+	inline bool hasBlockReady() {
+		PcapQueue_readFromInterfaceThread *t =
+			this->dedupThread ? this->dedupThread :
+			this->pcapProcessThread ? this->pcapProcessThread :
+			this;
+		return(t->qring_blocks_used && t->qringmax &&
+		       VM_ATOMIC_LOAD_ACQUIRE(t->qring_blocks_used[t->readit % t->qringmax]) != 0);
+	}
+	inline unsigned int waitForData(unsigned int base_us, unsigned int counter, volatile bool *consumer_terminate);
 	bool isTerminated() {
 		return(this->threadTerminated);
 	}
@@ -1953,8 +1980,8 @@ private:
 	unsigned int writeIndexCount;
 	char _pad_qring_end[VM_CACHELINE_SIZE];
 	volatile int qring_sync;
-	sem_t sem_qring_free_count;
-	sem_t sem_qring_filled_count;
+	cAdaptiveWake wake_free;
+	cAdaptiveWake wake_filled;
 	volatile u_char *detachBuffer[2];
 	volatile u_char *activeDetachBuffer;
 	unsigned int detachBufferLength;
@@ -1982,7 +2009,7 @@ private:
 	PcapQueue_readFromInterfaceThread *serviceThread;
 	PcapQueue_readFromInterfaceThread *prevThread;
 	PcapQueue_readFromInterface *parent;
-	bool threadDoTerminate;
+	volatile bool threadDoTerminate;
 	cHeaderPacketStack *headerPacketStackSnaplen;
 	cHeaderPacketStack *headerPacketStackShort;
 	unsigned headerPacketStackShortPacketLen;
@@ -2042,6 +2069,14 @@ protected:
 	string getInterfaceAlias();
 	void prepareLogTraffic();
 private:
+	inline bool hasAnyBlockAvailable() {
+		for(int i = 0; i < this->readThreadsCount; i++) {
+			if(this->readThreads[i] && this->readThreads[i]->hasBlockReady()) {
+				return(true);
+			}
+		}
+		return(false);
+	}
 	inline void check_bypass_buffer();
 	inline void push_blockstore(pcap_block_store **block_store);
 	inline pcap_block_store *new_blockstore(int index_read_thread);
@@ -2053,7 +2088,7 @@ protected:
 	int lastReadThreadsIndex_pcapStatString_interface;
 	u_int64_t lastTimeLogErrThread0BufferIsFull;
 private:
-	sem_t sem_blocks_available;
+	cAdaptiveWake wake_blocks_available;
 	rqueue_quick<pcap_block_store*> *block_qring;
 	volatile int block_qring_term;
 	cHeaderPacketStack *headerPacketStack;
@@ -2323,6 +2358,7 @@ public:
 public:
 	PcapQueue_readFromFifo(const char *nameQueue, const char *fileStoreFolder);
 	virtual ~PcapQueue_readFromFifo();
+	virtual void terminate();
 	void setPacketServer(ip_port ipPort, ePacketServerDirection direction);
 	size_t getQueueSize() {
 		return(this->pcapStoreQueue.getQueueSize());
@@ -2530,18 +2566,14 @@ public:
 		volatile unsigned end;
 		volatile unsigned skip;
 		volatile int thread_index;
-		volatile int data_ready;
 		volatile int processing;
-		volatile bool signal_done;
 		void null() {
 			batch = NULL;
 			start = 0;
 			end = 0;
 			skip = 0;
 			thread_index = 0;
-			data_ready = 0;
 			processing = 0;
-			signal_done = false;
 		}
 	};
 	struct s_next_thread {
@@ -2549,42 +2581,14 @@ public:
 		pthread_t thread_handle;
 		pstat_data thread_pstat_data[2][2];
 		s_next_thread_data next_data;
-		sem_t sem_sync;
-		bool sem_sync_inited;
-		sem_t sem_done;
-		bool sem_done_inited;
 		volatile int terminate;
+		char _pad_end[VM_CACHELINE_SIZE];
 		void null() {
 			thread_id = 0;
 			thread_handle = 0;
 			memset(thread_pstat_data, 0, sizeof(thread_pstat_data));
 			next_data.null();
-			memset(&sem_sync, 0, sizeof(sem_sync));
-			sem_sync_inited = false;
-			memset(&sem_done, 0, sizeof(sem_done));
-			sem_done_inited = false;
 			terminate = 0;
-		}
-		void sem_init() {
-			extern int opt_pcap_queue_output_next_thread_sem_sync;
-			if(opt_pcap_queue_output_next_thread_sem_sync >= 1) {
-				::sem_init(&sem_sync, 0, 0);
-				sem_sync_inited = true;
-			}
-			if(opt_pcap_queue_output_next_thread_sem_sync == 2) {
-				::sem_init(&sem_done, 0, 0);
-				sem_done_inited = true;
-			}
-		}
-		void sem_term() {
-			if(sem_sync_inited) {
-				sem_destroy(&sem_sync);
-				sem_sync_inited = false;
-			}
-			if(sem_done_inited) {
-				sem_destroy(&sem_done);
-				sem_done_inited = false;
-			}
 		}
 	};
 	PcapQueue_outputThread(eTypeOutputThread typeOutputThread, PcapQueue_readFromFifo *pcapQueue);
@@ -2650,6 +2654,22 @@ private:
 			thread_data->inc_packets_out(caplen);
 		}
 	}
+	inline void wait_next_threads_done() {
+		if(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) <= 0) {
+			return;
+		}
+		for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0; sp++) {
+			__ASM_PAUSE;
+		}
+		while(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0) {
+			uint32_t wake_tok = this->wake_next_done.prepare_sleep();
+			if(VM_ATOMIC_LOAD_ACQUIRE(this->active_threads_for_batch) > 0) {
+				this->wake_next_done.sleep_if_marked(wake_tok, 1000U);
+			} else {
+				this->wake_next_done.cancel_sleep();
+			}
+		}
+	}
 private:
 	eTypeOutputThread typeOutputThread;
 	PcapQueue_readFromFifo *pcapQueue;
@@ -2660,8 +2680,8 @@ private:
 	unsigned qring_push_index_count;
 	sBatchHP *qring_active_push_item;
 	u_int64_t qring_active_push_item_limit_us;
-	sem_t sem_qring_free_count;
-	sem_t sem_qring_filled_count;
+	cAdaptiveWake wake_free;
+	cAdaptiveWake wake_filled;
 	char _pad_readit[64];
 	volatile unsigned int readit;
 	char _pad_writeit[64];
@@ -2682,7 +2702,8 @@ private:
 	volatile int next_threads_count;
 	volatile int next_threads_count_mod;
 	s_next_thread next_threads[MAX_PRE_PROCESS_PACKET_NEXT_THREADS];
-	sem_t sem_items_ready;
+	cAdaptiveWake wake_next_start;
+	cAdaptiveWake wake_next_done;
 	char _pad_active_threads[64];
 	volatile int active_threads_for_batch;
 	char _pad_items_flag[64];

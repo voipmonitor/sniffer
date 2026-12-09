@@ -7014,29 +7014,12 @@ void cConfig::addConfigItems() {
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("batch_length_rtp_high_traffic", &opt_batch_length_rtp_high_traffic));
 					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_sem_sync", &opt_use_sem_sync));
 					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_pcap_queue_sem_sync", &opt_use_pcap_queue_sem_sync));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_preprocess_packets_sem_sync", &opt_use_preprocess_packets_sem_sync));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_preprocess_rtp_packets_sem_sync", &opt_use_preprocess_rtp_packets_sem_sync));
 					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_rtp_read_thread_sem_sync", &opt_use_rtp_read_thread_sync));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_sem_items_ready", &opt_use_sem_items_ready));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_output_qring_sem_sync", &opt_pcap_queue_output_qring_sem_sync));
-					addConfigItem((new FILE_LINE(0) cConfigItem_yesno("pcap_queue_output_next_thread_sem_sync", &opt_pcap_queue_output_next_thread_sem_sync))
-						->addValues("2:2"));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_readfrominterface_qring_sem_sync", &opt_pcap_queue_readfrominterface_qring_sem_sync));
 					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_iface_block_qring_sem_sync", &opt_pcap_queue_iface_block_qring_sem_sync));
 					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_bypass_qring_sem_sync", &opt_pcap_queue_bypass_qring_sem_sync));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_iface_blocks_available_sem_sync", &opt_pcap_queue_iface_blocks_available_sem_sync));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_store_queue_sem_sync", &opt_pcap_queue_store_queue_sem_sync));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("pcap_queue_readfrominterface_qring_usleep", &opt_pcap_queue_readfrominterface_qring_usleep));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("pcap_queue_readfrominterface_block_qring_usleep", &opt_pcap_queue_readfrominterface_block_qring_usleep));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("pcap_queue_iface_blocks_available_usleep", &opt_pcap_queue_iface_blocks_available_usleep));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("preprocess_packets_qring_sem_sync", &opt_preprocess_packets_qring_sem_sync));
-					addConfigItem((new FILE_LINE(0) cConfigItem_yesno("preprocess_packets_next_thread_sem_sync", &opt_preprocess_packets_next_thread_sem_sync))
-						->addValues("2:2"));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("preprocess_rtp_packets_qring_sem_sync", &opt_preprocess_rtp_packets_qring_sem_sync));
-					addConfigItem((new FILE_LINE(42157) cConfigItem_yesno("process_rtp_packets_hash_next_thread_sem_sync", &opt_process_rtp_packets_hash_next_thread_sem_sync))
-						->addValues("2:2"));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("rtp_read_thread_qring_sem_sync", &opt_rtp_read_thread_qring_sem_sync));
-					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("ipacc_qring_sem_sync", &opt_ipacc_qring_sem_sync));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleanup_calls_period", &opt_cleanup_calls_period));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("destroy_calls_period", &opt_destroy_calls_period));
 					addConfigItem((new FILE_LINE(0) cConfigItem_yesno("safe_cleanup_calls", &opt_safe_cleanup_calls))
@@ -8204,10 +8187,8 @@ void cConfig::addConfigItems() {
 					addConfigItem(new FILE_LINE(0) cConfigItem_yesno("usleep_mod_enable", &opt_usleep_mod_enable));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("usleep_mod_pause_spin_limit", &opt_usleep_mod_pause_spin_limit));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("usleep_mod_sched_yield_spin_limit", &opt_usleep_mod_sched_yield_spin_limit));
-					addConfigItem(new FILE_LINE(0) cConfigItem_integer("batch_sync_wait_pause_spin_limit", &opt_batch_sync_wait_pause_spin_limit));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("lock_calls_hash_usleep", &opt_lock_calls_hash_usleep));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("sip_batch_usleep", &opt_sip_batch_usleep));
-					addConfigItem(new FILE_LINE(0) cConfigItem_integer("sip_batch_sync_usleep", &opt_sip_batch_sync_usleep));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("rtp_batch_usleep", &opt_rtp_batch_usleep));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("lock_calls_usleep", &opt_lock_calls_usleep));
 					addConfigItem(new FILE_LINE(0) cConfigItem_integer("usleep_minimal", &opt_usleep_minimal));
@@ -8247,6 +8228,27 @@ void cConfig::addConfigItems() {
 			addConfigItem(new FILE_LINE(0) cConfigItem_string("pii_sip_headers", &opt_pii_sip_headers));
 			addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pii_anonymize_callername", &opt_pii_anonymize_callername));
 			addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pii_anonymize_username", &opt_pii_anonymize_username));
+	group("obsolete");
+		obsolete();
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_sem_items_ready", &opt_use_sem_items_ready));
+		addConfigItem((new FILE_LINE(0) cConfigItem_yesno("pcap_queue_output_next_thread_sem_sync", &opt_pcap_queue_output_next_thread_sem_sync))
+			->addValues("2:2"));
+		addConfigItem((new FILE_LINE(0) cConfigItem_yesno("preprocess_packets_next_thread_sem_sync", &opt_preprocess_packets_next_thread_sem_sync))
+			->addValues("2:2"));
+		addConfigItem((new FILE_LINE(42157) cConfigItem_yesno("process_rtp_packets_hash_next_thread_sem_sync", &opt_process_rtp_packets_hash_next_thread_sem_sync))
+			->addValues("2:2"));
+		addConfigItem(new FILE_LINE(0) cConfigItem_integer("batch_sync_wait_pause_spin_limit", &opt_batch_sync_wait_pause_spin_limit));
+		addConfigItem(new FILE_LINE(0) cConfigItem_integer("sip_batch_sync_usleep", &opt_sip_batch_sync_usleep));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_preprocess_packets_sem_sync", &opt_use_preprocess_packets_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("use_preprocess_rtp_packets_sem_sync", &opt_use_preprocess_rtp_packets_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_output_qring_sem_sync", &opt_pcap_queue_output_qring_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_readfrominterface_qring_sem_sync", &opt_pcap_queue_readfrominterface_qring_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_iface_blocks_available_sem_sync", &opt_pcap_queue_iface_blocks_available_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("pcap_queue_store_queue_sem_sync", &opt_pcap_queue_store_queue_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("preprocess_packets_qring_sem_sync", &opt_preprocess_packets_qring_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("preprocess_rtp_packets_qring_sem_sync", &opt_preprocess_rtp_packets_qring_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("rtp_read_thread_qring_sem_sync", &opt_rtp_read_thread_qring_sem_sync));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("ipacc_qring_sem_sync", &opt_ipacc_qring_sem_sync));
 	minorEnd();
 	
 	setDefaultValues();
@@ -10029,12 +10031,6 @@ void set_context_config() {
 			opt_process_rtp_packets_hash_next_thread = 2;
 		}
 		#endif
-		if(!CONFIG.isSet("preprocess_packets_next_thread_sem_sync")) {
-			opt_preprocess_packets_next_thread_sem_sync = 1;
-		}
-		if(!CONFIG.isSet("process_rtp_packets_hash_next_thread_sem_sync")) {
-			opt_process_rtp_packets_hash_next_thread_sem_sync = 1;
-		}
 		unsigned default_preprocess_packets_qring_item_length = 
 									#if DEBUG_DTLS_QUEUE
 									500;
@@ -10105,13 +10101,8 @@ void set_context_config() {
 	}
 
 	if(opt_use_sem_sync || opt_use_pcap_queue_sem_sync) {
-		opt_pcap_queue_output_qring_sem_sync = 1;
-		opt_pcap_queue_output_next_thread_sem_sync = 2;
-		opt_pcap_queue_readfrominterface_qring_sem_sync = 1;
 		opt_pcap_queue_iface_block_qring_sem_sync = 1;
 		opt_pcap_queue_bypass_qring_sem_sync = 1;
-		opt_pcap_queue_iface_blocks_available_sem_sync = 1;
-		opt_pcap_queue_store_queue_sem_sync = 1;
 		if(!CONFIG.isSet("pcap_queue_readfrominterface_qring_usleep")) {
 			opt_pcap_queue_readfrominterface_qring_usleep = 1000;
 		}
@@ -10122,16 +10113,7 @@ void set_context_config() {
 			opt_pcap_queue_iface_blocks_available_usleep = 1000;
 		}
 	}
-	if(opt_use_sem_sync || opt_use_preprocess_packets_sem_sync) {
-		opt_preprocess_packets_qring_sem_sync = 1;
-		opt_preprocess_packets_next_thread_sem_sync = 2;
-	}
-	if(opt_use_sem_sync || opt_use_preprocess_rtp_packets_sem_sync) {
-		opt_preprocess_rtp_packets_qring_sem_sync = 1;
-		opt_process_rtp_packets_hash_next_thread_sem_sync = 2;
-	}
 	if(opt_use_sem_sync || opt_use_rtp_read_thread_sync) {
-		opt_rtp_read_thread_qring_sem_sync = 1;
 		if(!CONFIG.isSet("rtp_qring_usleep")) {
 			rtp_qring_usleep = 1000;
 		}

@@ -186,11 +186,6 @@ Ipacc::Ipacc() {
 	for(unsigned int i = 0; i < qringmax; i++) {
 		qring[i].used = 0;
 	}
-	extern int opt_ipacc_qring_sem_sync;
-	if(opt_ipacc_qring_sem_sync) {
-		sem_init(&sem_qring_free_count, 0, qringmax);
-		sem_init(&sem_qring_filled_count, 0, 0);
-	}
 	memset(this->threadPstatData, 0, sizeof(this->threadPstatData));
 	out_thread_handle = 0;
 	outThreadId = 0;
@@ -210,32 +205,29 @@ Ipacc::~Ipacc() {
 	stopThread();
 	delete [] qring;
 	delete [] save_thread_data;
-	extern int opt_ipacc_qring_sem_sync;
-	if(opt_ipacc_qring_sem_sync) {
-		sem_destroy(&sem_qring_free_count);
-		sem_destroy(&sem_qring_filled_count);
-	}
 	term();
 }
 
 inline void Ipacc::push(time_t timestamp, vmIP saddr, vmIP daddr, vmPort port, int proto, int packetlen, int voippacket) {
-	if(is_terminating() || terminating_save_threads) {
+	if(is_terminating() || VM_ATOMIC_LOAD_ACQUIRE(terminating_save_threads)) {
 		return;
 	}
-	extern int opt_ipacc_qring_sem_sync;
-	if(opt_ipacc_qring_sem_sync) {
-		if(sem_trywait(&this->sem_qring_free_count) == -1) {
-			vm_sem_wait(&this->sem_qring_free_count);
+	if(if_unlikely(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit].used) != 0)) {
+		for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit].used) != 0; sp++) {
+			__ASM_PAUSE;
 		}
-		if(is_terminating() || terminating_save_threads) {
-			return;
-		}
-	} else {
-		while(this->qring[this->writeit].used != 0) {
-			if(is_terminating() || terminating_save_threads) {
-				return;
+		while(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit].used) != 0 &&
+		      !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(terminating_save_threads)) {
+			uint32_t wake_tok = this->wake_free.prepare_sleep();
+			if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit].used) != 0 &&
+			   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(terminating_save_threads)) {
+				this->wake_free.sleep_if_marked(wake_tok, 1000U);
+			} else {
+				this->wake_free.cancel_sleep();
 			}
-			USLEEP(10);
+		}
+		if(is_terminating() || VM_ATOMIC_LOAD_ACQUIRE(terminating_save_threads)) {
+			return;
 		}
 	}
 	packet *_packet = &this->qring[this->writeit];
@@ -246,15 +238,13 @@ inline void Ipacc::push(time_t timestamp, vmIP saddr, vmIP daddr, vmPort port, i
 	_packet->proto = proto;
 	_packet->packetlen = packetlen;
 	_packet->voippacket = voippacket;
-	_packet->used = 1;
+	VM_ATOMIC_STORE_RELEASE(_packet->used, 1);
 	if((this->writeit + 1) == this->qringmax) {
 		this->writeit = 0;
 	} else {
 		__SYNC_INC(this->writeit);
 	}
-	if(opt_ipacc_qring_sem_sync) {
-		sem_post(&this->sem_qring_filled_count);
-	}
+	this->wake_filled.notify();
 }
 
 void Ipacc::save(unsigned int interval_time, t_ipacc_buffer *ipacc_buffer, s_cache *cache) {
@@ -669,12 +659,9 @@ void Ipacc::startThread() {
 }
 
 void Ipacc::stopThread() {
-	terminating_save_threads = 1;
-	extern int opt_ipacc_qring_sem_sync;
-	if(opt_ipacc_qring_sem_sync) {
-		sem_post(&this->sem_qring_filled_count);
-		sem_post(&this->sem_qring_free_count);
-	}
+	VM_ATOMIC_STORE_RELEASE(terminating_save_threads, 1);
+	this->wake_filled.notify_all();
+	this->wake_free.notify_all();
 	if(this->out_thread_handle) {
 		pthread_join(this->out_thread_handle, NULL);
 		this->out_thread_handle = 0;
@@ -698,30 +685,34 @@ void Ipacc::stopThread() {
 void *Ipacc::outThreadFunction() {
 	this->outThreadId = get_unix_tid();
 	syslog(LOG_NOTICE, "start Ipacc out thread %i", this->outThreadId);
-	extern int opt_ipacc_qring_sem_sync;
-	while(!is_terminating() && !terminating_save_threads) {
-		if(opt_ipacc_qring_sem_sync) {
-			SEM_TIMEDWAIT_MS(&this->sem_qring_filled_count, 1);
-		}
-		if(this->qring[this->readit].used == 1) {
+	while(!is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(terminating_save_threads)) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit].used) == 1) {
 			packet *_packet = &this->qring[this->readit];
 			add_octets(_packet->timestamp, _packet->saddr, _packet->daddr, _packet->port, _packet->proto, _packet->packetlen, _packet->voippacket);
-			_packet->used = 0;
+			VM_ATOMIC_STORE_RELEASE(_packet->used, 0);
 			if((this->readit + 1) == this->qringmax) {
 				this->readit = 0;
 			} else {
 				__SYNC_INC(this->readit);
 			}
-			if(opt_ipacc_qring_sem_sync) {
-				sem_post(&this->sem_qring_free_count);
+			this->wake_free.notify();
+		} else {
+			for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit].used) != 1; sp++) {
+				__ASM_PAUSE;
 			}
-		} else if(!opt_ipacc_qring_sem_sync) {
-			USLEEP(1000);
+			if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit].used) != 1 &&
+			   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(terminating_save_threads)) {
+				uint32_t wake_tok = this->wake_filled.prepare_sleep();
+				if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit].used) != 1 &&
+				   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(terminating_save_threads)) {
+					this->wake_filled.sleep_if_marked(wake_tok, 50000U);
+				} else {
+					this->wake_filled.cancel_sleep();
+				}
+			}
 		}
 	}
-	if(opt_ipacc_qring_sem_sync) {
-		sem_post(&this->sem_qring_free_count);
-	}
+	this->wake_free.notify_all();
 	return(NULL);
 }
 

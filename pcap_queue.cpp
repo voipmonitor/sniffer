@@ -105,7 +105,6 @@ extern int opt_id_sensor;
 extern char opt_name_sensor[256];
 extern int opt_t2_boost;
 extern int opt_t2_boost_pb_detach_thread;
-extern int opt_use_sem_items_ready;
 extern bool opt_t2_boost_pcap_dispatch;
 extern pcap_t *global_pcap_handle;
 extern u_int16_t global_pcap_handle_index;
@@ -1386,7 +1385,7 @@ pcap_store_queue::pcap_store_queue(const char *fileStoreFolder) {
 	this->lastTimeLogErrDiskIsFull = 0;
 	this->lastTimeLogErrMemoryIsFull = 0;
 	this->firstTimeLogErrMemoryIsFull = 0;
-	this->useSemSync = false;
+	this->queueStoreSize = 0;
 	if(fileStoreFolder && fileStoreFolder[0] && access(fileStoreFolder, F_OK ) == -1) {
 		mkdir_r(fileStoreFolder, 0700);
 	}
@@ -1405,23 +1404,33 @@ pcap_store_queue::~pcap_store_queue() {
 		delete blockStore;
 		this->queueStore.pop_front();
 	}
-	if(this->useSemSync) {
-		sem_destroy(&this->sem_filled);
-	}
+	this->queueStoreSize = 0;
 }
 
-void pcap_store_queue::setUseSemSync(bool enable) {
-	if(enable && !this->useSemSync) {
-		sem_init(&this->sem_filled, 0, 0);
-		this->useSemSync = true;
-	} else if(!enable && this->useSemSync) {
-		sem_destroy(&this->sem_filled);
-		this->useSemSync = false;
+unsigned int pcap_store_queue::wait_for_data(unsigned int timeout_us, unsigned int counter,
+					     volatile bool *term_flag, bool enable_auto_terminate) {
+	if(VM_ATOMIC_LOAD_ACQUIRE(this->queueStoreSize) > 0) {
+		return(0);
 	}
-}
-
-unsigned int pcap_store_queue::wait_for_data(unsigned int timeout_us, unsigned int counter) {
-	return(usleep(timeout_us, counter, __FILE__, __LINE__, this->useSemSync ? &this->sem_filled : NULL));
+	if(counter == 0 || counter == (unsigned int)-1) {
+		for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->queueStoreSize) == 0; sp++) {
+			__ASM_PAUSE;
+		}
+		if(VM_ATOMIC_LOAD_ACQUIRE(this->queueStoreSize) > 0) {
+			return(0);
+		}
+	}
+	uint32_t wake_tok = this->wake_filled.prepare_sleep();
+	bool terminating = (is_terminating() && enable_auto_terminate) || (term_flag && VM_ATOMIC_LOAD_ACQUIRE(*term_flag));
+	if(VM_ATOMIC_LOAD_ACQUIRE(this->queueStoreSize) == 0 && !terminating) {
+		unsigned int wait_us = rqueue_quick<pcap_block_store*>::computeWaitUs(timeout_us, counter);
+		u_int64_t t0 = getTimeUS();
+		this->wake_filled.sleep_if_marked(wake_tok, wait_us);
+		u_int64_t t1 = getTimeUS();
+		return(t1 > t0 ? (unsigned int)(t1 - t0) : 0);
+	}
+	this->wake_filled.cancel_sleep();
+	return(0);
 }
 
 bool pcap_store_queue::push(pcap_block_store *blockStore, bool deleteBlockStoreIfFail) {
@@ -1510,10 +1519,9 @@ bool pcap_store_queue::push(pcap_block_store *blockStore, bool deleteBlockStoreI
 	}
 	this->lock_queue();
 	this->queueStore.push_back(blockStore);
+	VM_ATOMIC_STORE_RELEASE(this->queueStoreSize, (u_int32_t)this->queueStore.size());
 	this->unlock_queue();
-	if(this->useSemSync) {
-		sem_post(&this->sem_filled);
-	}
+	this->wake_filled.notify();
 	return(true);
 }
 
@@ -1523,11 +1531,9 @@ bool pcap_store_queue::pop(pcap_block_store **blockStore) {
 	if(this->queueStore.size()) {
 		*blockStore = this->queueStore.front();
 		this->queueStore.pop_front();
+		VM_ATOMIC_STORE_RELEASE(this->queueStoreSize, (u_int32_t)this->queueStore.size());
 	}
 	this->unlock_queue();
-	if(*blockStore && this->useSemSync) {
-		sem_trywait(&this->sem_filled);
-	}
 	if(*blockStore && 
 	   opt_pcap_queue_store_queue_max_disk_size &&
 	   this->fileStoreFolder.length()) {
@@ -1737,7 +1743,7 @@ bool PcapQueue::start() {
 }
 
 void PcapQueue::terminate() {
-	this->threadDoTerminate = true;
+	VM_ATOMIC_STORE_RELEASE(this->threadDoTerminate, true);
 }
 
 bool PcapQueue::isInitOk() {
@@ -4477,11 +4483,6 @@ PcapQueue_readFromInterfaceThread::PcapQueue_readFromInterfaceThread(sInterface 
 	this->readit = 0;
 	this->writeit = 0;
 	this->qring_sync = 0;
-	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-	if(opt_pcap_queue_readfrominterface_qring_sem_sync && this->qringmax) {
-		sem_init(&this->sem_qring_free_count, 0, this->qringmax);
-		sem_init(&this->sem_qring_filled_count, 0, 0);
-	}
 	this->readIndex = 0;
 	this->readIndexPos = 0;
 	this->readIndexCount = 0;
@@ -4567,14 +4568,11 @@ void PcapQueue_readFromInterfaceThread::joinAndDeleteChildThread(PcapQueue_readF
 		return;
 	}
 	child->terminate();
-	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-	if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
-		if(this->qringmax) {
-			sem_post(&this->sem_qring_filled_count);
-		}
-		if(child->prevThread && child->prevThread != this && child->prevThread->qringmax) {
-			sem_post(&child->prevThread->sem_qring_filled_count);
-		}
+	if(this->qringmax) {
+		this->wake_filled.notify_all();
+	}
+	if(child->prevThread && child->prevThread != this && child->prevThread->qringmax) {
+		child->prevThread->wake_filled.notify_all();
 	}
 	if(allow_join && child->threadHandle) {
 		pthread_join(child->threadHandle, NULL);
@@ -4631,13 +4629,6 @@ PcapQueue_readFromInterfaceThread::~PcapQueue_readFromInterfaceThread() {
 		if(this->qring_blocks_used) {
 			delete [] this->qring_blocks_used;
 		}
-		extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-		if(opt_pcap_queue_readfrominterface_qring_sem_sync && this->qringmax) {
-			sem_post(&this->sem_qring_free_count);
-			sem_post(&this->sem_qring_filled_count);
-			sem_destroy(&this->sem_qring_free_count);
-			sem_destroy(&this->sem_qring_filled_count);
-		}
 	}
 	if(this->headerPacketStackSnaplen) {
 		delete this->headerPacketStackSnaplen;
@@ -4687,25 +4678,26 @@ inline void PcapQueue_readFromInterfaceThread::push(sHeaderPacket **header_packe
 	}
 	#endif
 	unsigned int _writeIndex;
-	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
 	if(writeIndex) {
 		_writeIndex = writeIndex - 1;
 	} else {
 		_writeIndex = writeit % qringmax;
-		if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
-			if(sem_trywait(&this->sem_qring_free_count) == -1) {
-				vm_sem_wait(&this->sem_qring_free_count);
+		if(if_unlikely(VM_ATOMIC_LOAD_ACQUIRE(qring[_writeIndex]->used) != 0)) {
+			for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(qring[_writeIndex]->used) != 0; sp++) {
+				__ASM_PAUSE;
 			}
-			if(is_terminating() || this->threadDoTerminate) {
-				return;
-			}
-		} else {
-			unsigned int usleepCounter = 0;
-			while(qring[_writeIndex]->used) {
-				if(is_terminating() || this->threadDoTerminate) {
-					return;
+			while(VM_ATOMIC_LOAD_ACQUIRE(qring[_writeIndex]->used) != 0 &&
+			      !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->threadDoTerminate)) {
+				uint32_t wake_tok = this->wake_free.prepare_sleep();
+				if(VM_ATOMIC_LOAD_ACQUIRE(qring[_writeIndex]->used) != 0 &&
+				   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->threadDoTerminate)) {
+					this->wake_free.sleep_if_marked(wake_tok, 1000U);
+				} else {
+					this->wake_free.cancel_sleep();
 				}
-				USLEEP_C(100, usleepCounter++);
+			}
+			if(is_terminating() || VM_ATOMIC_LOAD_ACQUIRE(this->threadDoTerminate)) {
+				return;
 			}
 		}
 		writeIndex = _writeIndex + 1;
@@ -4733,9 +4725,7 @@ inline void PcapQueue_readFromInterfaceThread::push(sHeaderPacket **header_packe
 			writeit++;
 		}
 		#endif
-		if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
-			sem_post(&this->sem_qring_filled_count);
-		}
+		this->wake_filled.notify();
 	}
 	/****
 	uint32_t writeIndex = this->writeit[index] % this->qringmax;
@@ -4790,29 +4780,27 @@ inline void PcapQueue_readFromInterfaceThread::push_block(pcap_block_store *bloc
 			 pcapQueueQ->checkIfDiskBufferIsFull(true));
 	}
 	unsigned int _writeIndex = writeit % qringmax;
-	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-	if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
+	if(if_unlikely(VM_ATOMIC_LOAD_ACQUIRE(qring_blocks_used[_writeIndex]) != 0)) {
 		__SYNC_UNLOCK_ARM_ONLY(qring_sync);
-		if(sem_trywait(&this->sem_qring_free_count) == -1) {
-			vm_sem_wait(&this->sem_qring_free_count);
+		for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(qring_blocks_used[_writeIndex]) != 0; sp++) {
+			__ASM_PAUSE;
+		}
+		while(VM_ATOMIC_LOAD_ACQUIRE(qring_blocks_used[_writeIndex]) != 0 &&
+		      !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->threadDoTerminate)) {
+			uint32_t wake_tok = this->wake_free.prepare_sleep();
+			if(VM_ATOMIC_LOAD_ACQUIRE(qring_blocks_used[_writeIndex]) != 0 &&
+			   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->threadDoTerminate)) {
+				this->wake_free.sleep_if_marked(wake_tok, 1000U);
+			} else {
+				this->wake_free.cancel_sleep();
+			}
 		}
 		__SYNC_LOCK_ARM_ONLY(qring_sync);
-		if(is_terminating() || this->threadDoTerminate) {
+		if(is_terminating() || VM_ATOMIC_LOAD_ACQUIRE(this->threadDoTerminate) ||
+		   VM_ATOMIC_LOAD_ACQUIRE(qring_blocks_used[_writeIndex]) != 0) {
 			__SYNC_UNLOCK_ARM_ONLY(qring_sync);
 			delete block;
 			return;
-		}
-	} else {
-		unsigned int usleepCounter = 0;
-		while(qring_blocks_used[_writeIndex]) {
-			if(is_terminating() || this->threadDoTerminate) {
-				__SYNC_UNLOCK_ARM_ONLY(qring_sync);
-				delete block;
-				return;
-			}
-			__SYNC_UNLOCK_ARM_ONLY(qring_sync);
-			USLEEP_C(100, usleepCounter++);
-			__SYNC_LOCK_ARM_ONLY(qring_sync);
 		}
 	}
 	qring_blocks[_writeIndex] = block;
@@ -4829,16 +4817,13 @@ inline void PcapQueue_readFromInterfaceThread::push_block(pcap_block_store *bloc
 		writeit++;
 	}
 	#endif
-	if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
-		sem_post(&this->sem_qring_filled_count);
-	}
-	extern int opt_pcap_queue_iface_blocks_available_sem_sync;
-	if(opt_pcap_queue_iface_blocks_available_sem_sync && this->parent &&
+	__SYNC_UNLOCK_ARM_ONLY(qring_sync);
+	this->wake_filled.notify();
+	if(this->parent &&
 	   (this->typeThread == dedup || this->typeThread == pcap_process ||
 	    (this->typeThread == read && !this->dedupThread && !this->pcapProcessThread))) {
-		sem_post(&this->parent->sem_blocks_available);
+		this->parent->wake_blocks_available.notify();
 	}
-	__SYNC_UNLOCK_ARM_ONLY(qring_sync);
 }
 
 inline void PcapQueue_readFromInterfaceThread::tryForcePush() {
@@ -4860,10 +4845,7 @@ inline void PcapQueue_readFromInterfaceThread::tryForcePush() {
 			writeit++;
 		}
 		#endif
-		extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-		if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
-			sem_post(&this->sem_qring_filled_count);
-		}
+		this->wake_filled.notify();
 	}
 }
 
@@ -4874,7 +4856,7 @@ inline PcapQueue_readFromInterfaceThread::hpi PcapQueue_readFromInterfaceThread:
 		_readIndex = readIndex - 1;
 	} else {
 		_readIndex = readit % qringmax;
-		if(qring[_readIndex]->used) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(qring[_readIndex]->used)) {
 			readIndex = _readIndex + 1;
 			readIndexPos = 0;
 			readIndexCount = qring[_readIndex]->count;
@@ -4923,11 +4905,7 @@ inline PcapQueue_readFromInterfaceThread::hpi PcapQueue_readFromInterfaceThread:
 			readit++;
 		}
 		#endif
-		extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-		if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
-			sem_trywait(&this->sem_qring_filled_count);
-			sem_post(&this->sem_qring_free_count);
-		}
+		this->wake_free.notify();
 	}
 	return(rslt_hpi);
 	/****
@@ -4969,7 +4947,7 @@ inline PcapQueue_readFromInterfaceThread::hpi PcapQueue_readFromInterfaceThread:
 inline pcap_block_store *PcapQueue_readFromInterfaceThread::pop_block() {
 	__SYNC_LOCK_ARM_ONLY(qring_sync);
 	unsigned int _readIndex = readit % qringmax;
-	if(!qring_blocks_used[_readIndex]) {
+	if(!VM_ATOMIC_LOAD_ACQUIRE(qring_blocks_used[_readIndex])) {
 		__SYNC_UNLOCK_ARM_ONLY(qring_sync);
 		return(NULL);
 	}
@@ -4985,11 +4963,6 @@ inline pcap_block_store *PcapQueue_readFromInterfaceThread::pop_block() {
 		readit++;
 	}
 	#endif
-	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-	if(opt_pcap_queue_readfrominterface_qring_sem_sync) {
-		sem_trywait(&this->sem_qring_filled_count);
-		sem_post(&this->sem_qring_free_count);
-	}
 	#if DEBUG_PB_BLOCKS_SEQUENCE
 	if(block) {
 		if(block->pb_blocks_sequence != pb_blocks_sequence_last + 1) {
@@ -5002,6 +4975,7 @@ inline pcap_block_store *PcapQueue_readFromInterfaceThread::pop_block() {
 	}
 	#endif
 	__SYNC_UNLOCK_ARM_ONLY(qring_sync);
+	this->wake_free.notify();
 	return(block);
 }
 
@@ -5009,6 +4983,31 @@ inline pcap_block_store *PcapQueue_readFromInterfaceThread::POP_BLOCK() {
 	return(this->dedupThread ? this->dedupThread->pop_block() : 
 	       this->pcapProcessThread ? this->pcapProcessThread->pop_block() :
 	       this->pop_block());
+}
+
+inline unsigned int PcapQueue_readFromInterfaceThread::waitForData(unsigned int base_us, unsigned int counter, volatile bool *consumer_terminate) {
+	if(hasReadyData()) {
+		return(0);
+	}
+	if(counter == 0 || counter == (unsigned int)-1) {
+		for(int sp = 0; sp < 16 && !hasReadyData(); sp++) {
+			__ASM_PAUSE;
+		}
+		if(hasReadyData()) {
+			return(0);
+		}
+	}
+	uint32_t wake_tok = this->wake_filled.prepare_sleep();
+	if(!hasReadyData() && !is_terminating() &&
+	   !(consumer_terminate && VM_ATOMIC_LOAD_ACQUIRE(*consumer_terminate))) {
+		unsigned int wait_us = rqueue_quick<pcap_block_store*>::computeWaitUs(base_us, counter);
+		u_int64_t t0 = getTimeUS();
+		this->wake_filled.sleep_if_marked(wake_tok, wait_us);
+		u_int64_t t1 = getTimeUS();
+		return(t1 > t0 ? (unsigned int)(t1 - t0) : 0);
+	}
+	this->wake_filled.cancel_sleep();
+	return(0);
 }
 
 void PcapQueue_readFromInterfaceThread::cancelThread() {
@@ -5022,10 +5021,8 @@ void PcapQueue_readFromInterfaceThread::cancelThread() {
 #define POP_FROM_PREV_THREAD \
 	hpii = this->prevThread->pop(); \
 	if(!hpii.header_packet) { \
-		extern int opt_pcap_queue_readfrominterface_qring_sem_sync; \
 		extern unsigned int opt_pcap_queue_readfrominterface_qring_usleep; \
-		this->pop_usleep_sum += USLEEP_C_SEM(opt_pcap_queue_readfrominterface_qring_usleep, this->counter_pop_usleep++, \
-						     opt_pcap_queue_readfrominterface_qring_sem_sync ? &this->prevThread->sem_qring_filled_count : NULL); \
+		this->pop_usleep_sum += this->prevThread->waitForData(opt_pcap_queue_readfrominterface_qring_usleep, this->counter_pop_usleep++, &this->threadDoTerminate); \
 		if(this->pop_usleep_sum > this->pop_usleep_sum_last_push + 100000) { \
 			this->prevThread->setForcePush(); \
 			this->pop_usleep_sum_last_push = this->pop_usleep_sum; \
@@ -6491,13 +6488,14 @@ bool PcapQueue_readFromInterfaceThread::dpdk_check_block(pcap_dispatch_data *dd,
 }
 
 bool PcapQueue_readFromInterfaceThread::dpdk_terminate_rte_threads() {
-	this->threadDoTerminate = true;
+	VM_ATOMIC_STORE_RELEASE(this->threadDoTerminate, true);
+	this->wake_free.notify_all();
+	this->wake_filled.notify_all();
 	dpdk_terminating(dpdkHandle);
 	if(this->dpdkWorkerThread) {
 		this->dpdkWorkerThread->terminate();
 	}
 	dispatch_data.notifyBlocksThread();
-	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
 	u_int64_t wait_start = getTimeMS_rdtsc();
 	while(dpdk_rte_threads_running(dpdkHandle) ||
 	      (this->dpdkWorkerThread && this->dpdkWorkerThread->threadInitOk && !this->dpdkWorkerThread->isTerminated())) {
@@ -6505,12 +6503,8 @@ bool PcapQueue_readFromInterfaceThread::dpdk_terminate_rte_threads() {
 			syslog(LOG_ERR, "packetbuffer terminating: DPDK rte threads not terminated (%s)", getInterfaceAlias().c_str());
 			return(false);
 		}
-		if(opt_pcap_queue_readfrominterface_qring_sem_sync &&
-		   !opt_dpdk_copy_packetbuffer && !opt_dpdk_defer_send_packetbuffer) {
-			int sval = 0;
-			if(sem_getvalue(&this->sem_qring_free_count, &sval) == 0 && sval <= 0) {
-				sem_post(&this->sem_qring_free_count);
-			}
+		if(!opt_dpdk_copy_packetbuffer && !opt_dpdk_defer_send_packetbuffer) {
+			this->wake_free.notify_all();
 		}
 		if(opt_dpdk_copy_packetbuffer) {
 			for(unsigned int i = 0; i < pcap_dispatch_data::COPY_BLOCKS_COUNT; i++) {
@@ -6969,10 +6963,8 @@ void PcapQueue_readFromInterfaceThread::threadFunction_blocks() {
 		default:
 			block = this->prevThread->pop_block();
 			if(!block) {
-				extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
 				extern unsigned int opt_pcap_queue_readfrominterface_block_qring_usleep;
-				this->pop_usleep_sum += USLEEP_C_SEM(opt_pcap_queue_readfrominterface_block_qring_usleep, this->counter_pop_usleep++,
-								     opt_pcap_queue_readfrominterface_qring_sem_sync ? &this->prevThread->sem_qring_filled_count : NULL);
+				this->pop_usleep_sum += this->prevThread->waitForData(opt_pcap_queue_readfrominterface_block_qring_usleep, this->counter_pop_usleep++, &this->threadDoTerminate);
 				if(this->pop_usleep_sum > this->pop_usleep_sum_last_push + opt_pcap_queue_block_max_time_ms * 1000) {
 					this->prevThread->setForcePush();
 					this->pop_usleep_sum_last_push = this->pop_usleep_sum;
@@ -7206,11 +7198,13 @@ void PcapQueue_readFromInterfaceThread::terminate() {
 	if(this->serviceThread) {
 		this->serviceThread->terminate();
 	}
-	this->threadDoTerminate = true;
-	extern int opt_pcap_queue_readfrominterface_qring_sem_sync;
-	if(opt_pcap_queue_readfrominterface_qring_sem_sync && this->qringmax) {
-		sem_post(&this->sem_qring_free_count);
-		sem_post(&this->sem_qring_filled_count);
+	VM_ATOMIC_STORE_RELEASE(this->threadDoTerminate, true);
+	if(this->qringmax) {
+		this->wake_free.notify_all();
+		this->wake_filled.notify_all();
+	}
+	if(this->prevThread && this->prevThread->qringmax) {
+		this->prevThread->wake_filled.notify_all();
 	}
 	dispatch_data.notifyBlocksThread();
 	this->pcapBreakloopIface();
@@ -7251,10 +7245,6 @@ PcapQueue_readFromInterface::PcapQueue_readFromInterface(const char *nameQueue)
 	this->_sync_readThreads = 0;
 	this->lastReadThreadsIndex_pcapStatString_interface = -1;
 	this->lastTimeLogErrThread0BufferIsFull = 0;
-	extern int opt_pcap_queue_iface_blocks_available_sem_sync;
-	if(opt_pcap_queue_iface_blocks_available_sem_sync) {
-		sem_init(&this->sem_blocks_available, 0, 0);
-	}
 	this->block_qring = NULL;
 	this->block_qring_term = 0;
 	this->headerPacketStack = NULL;
@@ -7293,11 +7283,6 @@ PcapQueue_readFromInterface::~PcapQueue_readFromInterface() {
 		delete this->headerPacketStack;
 		this->headerPacketStack = NULL;
 	}
-	extern int opt_pcap_queue_iface_blocks_available_sem_sync;
-	if(opt_pcap_queue_iface_blocks_available_sem_sync) {
-		sem_post(&this->sem_blocks_available);
-		sem_destroy(&this->sem_blocks_available);
-	}
 	while(!this->pcapHandlesLapsed.empty()) {
 		pcap_close(this->pcapHandlesLapsed.front());
 		this->pcapHandlesLapsed.pop();
@@ -7329,11 +7314,8 @@ void PcapQueue_readFromInterface::terminateReadThreads() {
 void PcapQueue_readFromInterface::terminate() {
 	this->block_qring_term = 1;
 	this->terminateReadThreads();
-	extern int opt_pcap_queue_iface_blocks_available_sem_sync;
-	if(opt_pcap_queue_iface_blocks_available_sem_sync) {
-		sem_post(&this->sem_blocks_available);
-	}
 	PcapQueue::terminate();
+	this->wake_blocks_available.notify_all();
 	this->pcapBreakloopIface();
 }
 
@@ -7887,10 +7869,6 @@ void PcapQueue_readFromInterface::threadFunction_blocks() {
 			blockStore = this->readThreads[readThreadIndex]->POP_BLOCK();
 		}
 		if(blockStore) {
-			extern int opt_pcap_queue_iface_blocks_available_sem_sync;
-			if(opt_pcap_queue_iface_blocks_available_sem_sync) {
-				sem_trywait(&this->sem_blocks_available);
-			}
 			if(!opt_pcap_queue_compress && this->instancePcapFifo && opt_pcap_queue_suppress_t1_thread) {
 				this->instancePcapFifo->addBlockStoreToPcapStoreQueue(blockStore);
 			} else {
@@ -7899,10 +7877,21 @@ void PcapQueue_readFromInterface::threadFunction_blocks() {
 			}
 			usleepCounter = 0;
 		} else {
-			extern int opt_pcap_queue_iface_blocks_available_sem_sync;
-			extern unsigned int opt_pcap_queue_iface_blocks_available_usleep;
-			USLEEP_C_SEM(opt_pcap_queue_iface_blocks_available_usleep, usleepCounter++,
-				     opt_pcap_queue_iface_blocks_available_sem_sync ? &this->sem_blocks_available : NULL);
+			if(usleepCounter == 0) {
+				for(int sp = 0; sp < 16 && !this->hasAnyBlockAvailable() && !TERMINATING; sp++) {
+					__ASM_PAUSE;
+				}
+			}
+			if(!this->hasAnyBlockAvailable() && !TERMINATING) {
+				extern unsigned int opt_pcap_queue_iface_blocks_available_usleep;
+				unsigned int wait_us = rqueue_quick<pcap_block_store*>::computeWaitUs(opt_pcap_queue_iface_blocks_available_usleep, usleepCounter++);
+				uint32_t wake_tok = this->wake_blocks_available.prepare_sleep();
+				if(!this->hasAnyBlockAvailable() && !TERMINATING) {
+					this->wake_blocks_available.sleep_if_marked(wake_tok, wait_us);
+				} else {
+					this->wake_blocks_available.cancel_sleep();
+				}
+			}
 		}
 	}
 
@@ -8482,6 +8471,11 @@ PcapQueue_readFromFifo::~PcapQueue_readFromFifo() {
 	syslog(LOG_NOTICE, "packetbuffer terminating (%s): cleanupBlockStoreTrash", nameQueue.c_str());
 }
 
+void PcapQueue_readFromFifo::terminate() {
+	PcapQueue::terminate();
+	this->pcapStoreQueue.notify();
+}
+
 void PcapQueue_readFromFifo::setPacketServer(ip_port ipPort, ePacketServerDirection direction) {
 	this->packetServerIpPort = ipPort;
 	this->packetServerDirection = direction;
@@ -8730,10 +8724,6 @@ bool PcapQueue_readFromFifo::createSocketServerThread() {
 
 bool PcapQueue_readFromFifo::init() {
 	this->pcapStoreQueue.init();
-	extern int opt_pcap_queue_store_queue_sem_sync;
-	if(opt_pcap_queue_store_queue_sem_sync) {
-		this->pcapStoreQueue.setUseSemSync(true);
-	}
 	return(PcapQueue::init());
 }
 
@@ -9408,7 +9398,7 @@ void *PcapQueue_readFromFifo::writeThreadFunction(void *arg, unsigned int arg2) 
 				this->pushBatchProcessPacket();
 				usleepSumTime_lastPush = usleepSumTime;
 			}
-			usleepSumTime += this->pcapStoreQueue.wait_for_data(100, usleepCounter++);
+			usleepSumTime += this->pcapStoreQueue.wait_for_data(100, usleepCounter++, &this->threadDoTerminate, this->enableAutoTerminate);
 		}
 		if(!(!this->isMirrorSender() &&
 		     opt_ipaccount)) {
@@ -10901,11 +10891,6 @@ PcapQueue_outputThread::PcapQueue_outputThread(eTypeOutputThread typeOutputThrea
 		this->qring[i] = new FILE_LINE(15060) sBatchHP(this->qring_batch_item_length);
 		this->qring[i]->used = 0;
 	}
-	extern int opt_pcap_queue_output_qring_sem_sync;
-	if(opt_pcap_queue_output_qring_sem_sync) {
-		sem_init(&this->sem_qring_free_count, 0, this->qring_length);
-		sem_init(&this->sem_qring_filled_count, 0, 0);
-	}
 	this->items_flag = new FILE_LINE(0) volatile int8_t[this->qring_batch_item_length];
 	if(typeOutputThread == defrag) {
 		this->defrag_items_flag_stride = ((this->qring_batch_item_length + 63u) & ~63u) + 64u;
@@ -10974,19 +10959,13 @@ PcapQueue_outputThread::PcapQueue_outputThread(eTypeOutputThread typeOutputThrea
 	this->next_threads_count_mod = 0;
 	this->active_threads_for_batch = 0;
 	thread_data = NULL;
-	extern int opt_pcap_queue_output_next_thread_sem_sync;
-	if(opt_pcap_queue_output_next_thread_sem_sync == 2) {
-		sem_init(&this->sem_items_ready, 0, 0);
-	}
 	for(int i = 0; i < this->next_threads_count; i++) {
-		this->next_threads[i].sem_init();
 		arg_next_thread *arg = new FILE_LINE(0) arg_next_thread;
 		arg->me = this;
 		arg->next_thread_id = i + 1;
 		if(vm_pthread_create(("t2 out thread next - " + getNameOutputThread()).c_str(),
 				     &this->next_threads[i].thread_handle, NULL, PcapQueue_outputThread::_nextThreadFunction, arg, __FILE__, __LINE__) != 0) {
 			delete arg;
-			this->next_threads[i].sem_term();
 			this->next_threads[i].null();
 			this->next_threads_count = i;
 			break;
@@ -11005,15 +10984,6 @@ PcapQueue_outputThread::~PcapQueue_outputThread() {
 		delete this->qring[i];
 	}
 	delete [] this->qring;
-	extern int opt_pcap_queue_output_qring_sem_sync;
-	if(opt_pcap_queue_output_qring_sem_sync) {
-		sem_destroy(&this->sem_qring_free_count);
-		sem_destroy(&this->sem_qring_filled_count);
-	}
-	extern int opt_pcap_queue_output_next_thread_sem_sync;
-	if(opt_pcap_queue_output_next_thread_sem_sync == 2) {
-		sem_destroy(&this->sem_items_ready);
-	}
 	delete [] this->items_flag;
 	delete [] this->defrag_items_flag;
 	delete [] this->items_index;
@@ -11044,25 +11014,23 @@ void PcapQueue_outputThread::start() {
 }
 
 void PcapQueue_outputThread::stop() {
-	this->terminatingThread = true;
+	VM_ATOMIC_STORE_RELEASE(this->terminatingThread, true);
+	this->wake_filled.notify_all();
+	this->wake_free.notify_all();
 	if(this->out_thread_started) {
-		extern int opt_pcap_queue_output_qring_sem_sync;
-		if(opt_pcap_queue_output_qring_sem_sync) {
-			sem_post(&this->sem_qring_filled_count);
-			sem_post(&this->sem_qring_free_count);
-		}
 		pthread_join(this->out_thread_handle, NULL);
 		this->out_thread_handle = 0;
 		this->out_thread_started = false;
 	}
 	for(int i = 0; i < this->next_threads_count; i++) {
 		if(this->next_threads[i].thread_handle) {
-			this->next_threads[i].terminate = true;
-			if(this->next_threads[i].sem_sync_inited) {
-				sem_post(&this->next_threads[i].sem_sync);
-			}
+			VM_ATOMIC_STORE_RELEASE(this->next_threads[i].terminate, 1);
+		}
+	}
+	this->wake_next_start.notify_all();
+	for(int i = 0; i < this->next_threads_count; i++) {
+		if(this->next_threads[i].thread_handle) {
 			pthread_join(this->next_threads[i].thread_handle, NULL);
-			this->next_threads[i].sem_term();
 			this->next_threads[i].null();
 		}
 	}
@@ -11077,7 +11045,8 @@ void PcapQueue_outputThread::addNextThread() {
 	extern int opt_pre_process_packets_next_thread_max;
 	if(this->next_threads_count < MAX_PRE_PROCESS_PACKET_NEXT_THREADS &&
 	   (opt_pre_process_packets_next_thread_max <= 0 || this->next_threads_count < opt_pre_process_packets_next_thread_max)) {
-		this->next_threads_count_mod = 1;
+		VM_ATOMIC_STORE_RELEASE(this->next_threads_count_mod, 1);
+		this->wake_filled.notify();
 	}
 }
 
@@ -11089,7 +11058,8 @@ void PcapQueue_outputThread::removeNextThread() {
 	   ((typeOutputThread == detach && (opt_pre_process_packets_next_thread_detach <= 0 || this->next_threads_count > opt_pre_process_packets_next_thread_detach)) ||
 	    (typeOutputThread == detach2 && (opt_pre_process_packets_next_thread_detach2 <= 0 || this->next_threads_count > opt_pre_process_packets_next_thread_detach2)) ||
 	    (typeOutputThread == defrag && (opt_pre_process_packets_next_thread_defrag <= 0 || this->next_threads_count > opt_pre_process_packets_next_thread_defrag)))) {
-		this->next_threads_count_mod = -1;
+		VM_ATOMIC_STORE_RELEASE(this->next_threads_count_mod, -1);
+		this->wake_filled.notify();
 	}
 }
 
@@ -11135,32 +11105,27 @@ void PcapQueue_outputThread::push(sHeaderPacketPQout *hp) {
 
 bool PcapQueue_outputThread::_push__new_batch(u_int64_t time_us, sHeaderPacketPQout *hp) {
 	cThreadMonitor::sThread::buffer_push_account_all(thread_data);
-	extern int opt_pcap_queue_output_qring_sem_sync;
-	if(opt_pcap_queue_output_qring_sem_sync) {
-		if(sem_trywait(&this->sem_qring_free_count) == -1) {
+	if(if_unlikely(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit]->used) != 0)) {
+		for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit]->used) != 0; sp++) {
+			__ASM_PAUSE;
+		}
+		if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit]->used) != 0) {
 			u_int64_t us_start = cThreadMonitor::sThread::buffer_push_account_sem_full_begin(thread_data);
-			vm_sem_wait(&this->sem_qring_free_count);
+			while(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit]->used) != 0 &&
+			      !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->terminatingThread)) {
+				uint32_t wake_tok = this->wake_free.prepare_sleep();
+				if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->writeit]->used) != 0 &&
+				   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->terminatingThread)) {
+					this->wake_free.sleep_if_marked(wake_tok, 1000U);
+				} else {
+					this->wake_free.cancel_sleep();
+				}
+			}
 			cThreadMonitor::sThread::buffer_push_account_sem_full_end(thread_data, us_start);
 		}
-		if(is_terminating() || this->terminatingThread) {
+		if(is_terminating() || VM_ATOMIC_LOAD_ACQUIRE(this->terminatingThread)) {
 			hp->destroy_or_unlock_blockstore();
 			return(false);
-		}
-	} else {
-		unsigned int usleepCounter = 0;
-		while(this->qring[this->writeit]->used != 0) {
-			if(is_terminating() || this->terminatingThread) {
-				hp->destroy_or_unlock_blockstore();
-				return(false);
-			}
-			extern unsigned int opt_sip_batch_usleep;
-			unsigned us = 0;
-			if(opt_sip_batch_usleep) {
-				us = USLEEP_C(opt_sip_batch_usleep, usleepCounter++);
-			} else {
-				__ASM_PAUSE;
-			}
-			cThreadMonitor::sThread::buffer_push_account_busy_full(thread_data, us);
 		}
 	}
 	extern bool use_push_batch_limit_ms;
@@ -11186,10 +11151,7 @@ void PcapQueue_outputThread::_push__push_batch() {
 		this->writeit++;
 	}
 	#endif
-	extern int opt_pcap_queue_output_qring_sem_sync;
-	if(opt_pcap_queue_output_qring_sem_sync) {
-		sem_post(&this->sem_qring_filled_count);
-	}
+	this->wake_filled.notify();
 	qring_push_index = 0;
 	qring_push_index_count = 0;
 }
@@ -11223,10 +11185,7 @@ void PcapQueue_outputThread::push_batch() {
 			this->writeit++;
 		}
 		#endif
-		extern int opt_pcap_queue_output_qring_sem_sync;
-		if(opt_pcap_queue_output_qring_sem_sync) {
-			sem_post(&this->sem_qring_filled_count);
-		}
+		this->wake_filled.notify();
 		qring_push_index = 0;
 		qring_push_index_count = 0;
 	}
@@ -11240,39 +11199,25 @@ void *PcapQueue_outputThread::outThreadFunction() {
 	extern string opt_sched_pol_pb;
 	pthread_set_priority(opt_sched_pol_pb);
 	this->initThreadOk = true;
-	extern unsigned int opt_preprocess_packets_qring_usleep;
 	this->outThreadId = get_unix_tid();
 	this->thread_data = cThreadMonitor::getSelfThreadData();
 	syslog(LOG_NOTICE, "start thread t2_%s/%i", this->getNameOutputThread().c_str(), this->outThreadId);
 	sBatchHP *batch;
-	unsigned int usleepCounter = 0;
-	unsigned long usleepSumTime = 0;
-	unsigned long usleepSumTime_lastPush = 0;
-	u_int64_t idleLastFlushMS = 0;
-	while(!is_terminating() && !this->terminatingThread) {
-		if(this->next_threads_count_mod &&
+	bool need_flush_downstream = false;
+	while(!is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->terminatingThread)) {
+		int mod = VM_ATOMIC_LOAD_ACQUIRE(this->next_threads_count_mod);
+		if(mod &&
 		   (typeOutputThread == detach ||
 		    typeOutputThread == detach2 ||
 		    typeOutputThread == defrag)) {
-			if(this->next_threads_count_mod > 0) {
+			if(mod > 0) {
 				createNextThread();
-			} else if(this->next_threads_count_mod < 0) {
+			} else if(mod < 0) {
 				termNextThread();
 			}
-			this->next_threads_count_mod = 0;
+			VM_ATOMIC_STORE_RELEASE(this->next_threads_count_mod, 0);
 		}
-		extern int opt_pcap_queue_output_qring_sem_sync;
-		if(opt_pcap_queue_output_qring_sem_sync) {
-			extern unsigned int opt_push_batch_limit_ms;
-			if(SEM_TIMEDWAIT_MS(&this->sem_qring_filled_count, opt_push_batch_limit_ms) == -1) {
-				this->flushDownstream();
-				continue;
-			}
-			if(this->qring[this->readit]->used == 0 && (is_terminating() || this->terminatingThread)) {
-				break;
-			}
-		}
-		if(this->qring[this->readit]->used == 1) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit]->used) == 1) {
 			batch = this->qring[this->readit];
 			if(sverb.sniffer_threads_ext > 1 && thread_data) {
 				for(unsigned batch_index = 0; batch_index < batch->count; batch_index++) {
@@ -11281,12 +11226,9 @@ void *PcapQueue_outputThread::outThreadFunction() {
 			}
 			uint32_t firstHeaderTimeS = batch->batch[0].header->get_tv_sec();
 			if(typeOutputThread == detach && this->next_threads[0].thread_handle) {
-				extern int opt_pcap_queue_output_next_thread_sem_sync;
 				unsigned count = batch->count;
-				unsigned completed = 0;
 				int _next_threads_count = this->next_threads_count;
 				bool _process_only_in_next_threads = _next_threads_count > 1;
-				memset((void*)this->items_flag, 0, count * sizeof(this->items_flag[0]));
 				__SYNC_SET_TO(this->active_threads_for_batch, _next_threads_count);
 				for(int i = 0; i < _next_threads_count; i++) {
 					this->next_threads[i].next_data.null();
@@ -11300,46 +11242,10 @@ void *PcapQueue_outputThread::outThreadFunction() {
 						this->next_threads[i].next_data.skip = 1;
 					}
 					this->next_threads[i].next_data.batch = batch->batch;
-					this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-					this->next_threads[i].next_data.processing = 1;
-					if(opt_pcap_queue_output_next_thread_sem_sync) {
-						sem_post(&this->next_threads[i].sem_sync);
-					} else {
-						this->next_threads[i].next_data.data_ready = 1;
-					}
+					VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 				}
-				if(_process_only_in_next_threads) {
-					if(opt_pcap_queue_output_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-						while(completed < count) {
-							if(this->items_flag[completed] != 0) {
-								this->processDetach_push(&batch->batch[completed]);
-								++completed;
-								sem_trywait(&this->sem_items_ready);
-							} else {
-								vm_sem_wait(&this->sem_items_ready);
-							}
-						}
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							extern unsigned int opt_sip_batch_sync_usleep;
-							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-						}
-						while(sem_trywait(&this->sem_items_ready) == 0) {}
-					} else {
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							if(completed < count &&
-							   this->items_flag[completed] != 0) {
-								this->processDetach_push(&batch->batch[completed]);
-								++completed;
-								wait_counter = 0;
-							} else {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-						}
-					}
-				} else {
+				this->wake_next_start.notify_all();
+				if(!_process_only_in_next_threads) {
 					unsigned main_end = count / (_next_threads_count + 1);
 					if(opt_t2_boost_pb_detach_thread == 2) {
 						for(unsigned batch_index = 0; batch_index < main_end; batch_index++) {
@@ -11351,26 +11257,12 @@ void *PcapQueue_outputThread::outThreadFunction() {
 						}
 					}
 				}
-				if(!_process_only_in_next_threads) {
-					if(opt_pcap_queue_output_next_thread_sem_sync == 2) {
-						for(int i = 0; i < _next_threads_count; i++) {
-							vm_sem_wait(&this->next_threads[i].sem_done);
-						}
-					} else {
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							extern unsigned int opt_sip_batch_sync_usleep;
-							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-						}
-					}
-				}
-				for(unsigned batch_index = completed; batch_index < batch->count; batch_index++) {
+				this->wait_next_threads_done();
+				for(unsigned batch_index = 0; batch_index < batch->count; batch_index++) {
 					this->processDetach_push(&batch->batch[batch_index]);
 				}
 			} else if(typeOutputThread == detach2 && this->next_threads[0].thread_handle) {
-				extern int opt_pcap_queue_output_next_thread_sem_sync;
 				unsigned count = batch->count;
-				unsigned completed = 0;
 				int _next_threads_count = this->next_threads_count;
 				bool _process_only_in_next_threads = _next_threads_count > 1;
 				memset((void*)this->items_flag, 0, count * sizeof(this->items_flag[0]));
@@ -11394,70 +11286,10 @@ void *PcapQueue_outputThread::outThreadFunction() {
 						this->next_threads[i].next_data.skip = 1;
 					}
 					this->next_threads[i].next_data.batch = batch->batch;
-					this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-					this->next_threads[i].next_data.processing = 1;
-					if(opt_pcap_queue_output_next_thread_sem_sync) {
-						sem_post(&this->next_threads[i].sem_sync);
-					} else {
-						this->next_threads[i].next_data.data_ready = 1;
-					}
+					VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 				}
-				if(_process_only_in_next_threads) {
-					if(opt_pcap_queue_output_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-						while(completed < count) {
-							if(this->items_flag[completed] != 0) {
-								bool destroy = false;
-								if(this->items_flag[completed] < 0) {
-									destroy = true;
-								} else {
-									u_int32_t caplen = (sverb.sniffer_threads_ext > 1 && thread_data) ? batch->batch[completed].header->get_caplen() : 0;
-									destroy = !this->pcapQueue->processPacket_push(&batch->batch[completed]);
-									if(!destroy) {
-										tm_inc_packets_out_caplen(caplen);
-									}
-								}
-								if(destroy) {
-									batch->batch[completed].destroy_or_unlock_blockstore();
-								}
-								++completed;
-								sem_trywait(&this->sem_items_ready);
-							} else {
-								vm_sem_wait(&this->sem_items_ready);
-							}
-						}
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							extern unsigned int opt_sip_batch_sync_usleep;
-							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-						}
-						while(sem_trywait(&this->sem_items_ready) == 0) {}
-					} else {
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							if(completed < count &&
-							   this->items_flag[completed] != 0) {
-								bool destroy = false;
-								if(this->items_flag[completed] < 0) {
-									destroy = true;
-								} else {
-									u_int32_t caplen = (sverb.sniffer_threads_ext > 1 && thread_data) ? batch->batch[completed].header->get_caplen() : 0;
-									destroy = !this->pcapQueue->processPacket_push(&batch->batch[completed]);
-									if(!destroy) {
-										tm_inc_packets_out_caplen(caplen);
-									}
-								}
-								if(destroy) {
-									batch->batch[completed].destroy_or_unlock_blockstore();
-								}
-								++completed;
-								wait_counter = 0;
-							} else {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-						}
-					}
-				} else {
+				this->wake_next_start.notify_all();
+				if(!_process_only_in_next_threads) {
 					unsigned main_end = count / (_next_threads_count + 1);
 					for(unsigned batch_index = 0; batch_index < main_end; batch_index++) {
 						if(if_likely(batch_index + 4 < main_end)) {
@@ -11467,20 +11299,8 @@ void *PcapQueue_outputThread::outThreadFunction() {
 						this->items_flag[batch_index] = this->pcapQueue->processPacket_analysis(&batch->batch[batch_index]) ? 1 : -1;
 					}
 				}
-				if(!_process_only_in_next_threads) {
-					if(opt_pcap_queue_output_next_thread_sem_sync == 2) {
-						for(int i = 0; i < _next_threads_count; i++) {
-							vm_sem_wait(&this->next_threads[i].sem_done);
-						}
-					} else {
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							extern unsigned int opt_sip_batch_sync_usleep;
-							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-						}
-					}
-				}
-				for(unsigned batch_index = completed; batch_index < batch->count; batch_index++) {
+				this->wait_next_threads_done();
+				for(unsigned batch_index = 0; batch_index < batch->count; batch_index++) {
 					bool destroy = false;
 					if(this->items_flag[batch_index] < 0) {
 						destroy = true;
@@ -11497,9 +11317,7 @@ void *PcapQueue_outputThread::outThreadFunction() {
 				}
 			}
 			else if(typeOutputThread == defrag && this->next_threads[0].thread_handle) {
-				extern int opt_pcap_queue_output_next_thread_sem_sync;
 				unsigned count = batch->count;
-				unsigned completed = 0;
 				int _next_threads_count = this->next_threads_count;
 				bool _process_only_in_next_threads = _next_threads_count > 1;
 				int _total_defrag_threads = _next_threads_count + (_process_only_in_next_threads ? 0 : 1);
@@ -11539,73 +11357,18 @@ void *PcapQueue_outputThread::outThreadFunction() {
 						this->next_threads[i].next_data.thread_index = i + 1;
 					}
 					this->next_threads[i].next_data.batch = batch->batch;
-					this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-					this->next_threads[i].next_data.processing = 1;
-					if(opt_pcap_queue_output_next_thread_sem_sync) {
-						sem_post(&this->next_threads[i].sem_sync);
-					} else {
-						this->next_threads[i].next_data.data_ready = 1;
-					}
+					VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 				}
-				if(_process_only_in_next_threads) {
-					if(opt_pcap_queue_output_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-						while(completed < count) {
-							int8_t flag = this->defrag_items_flag[(size_t)this->items_thread_index[completed] * this->defrag_items_flag_stride + completed];
-							if(flag != 0) {
-								if(flag > 0) {
-									this->processDefrag_push(&batch->batch[completed]);
-								}
-								++completed;
-								sem_trywait(&this->sem_items_ready);
-							} else {
-								vm_sem_wait(&this->sem_items_ready);
-							}
-						}
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							extern unsigned int opt_sip_batch_sync_usleep;
-							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-						}
-						while(sem_trywait(&this->sem_items_ready) == 0) {}
-					} else {
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							if(completed < count) {
-								int8_t flag = this->defrag_items_flag[(size_t)this->items_thread_index[completed] * this->defrag_items_flag_stride + completed];
-								if(flag != 0) {
-									if(flag > 0) {
-										this->processDefrag_push(&batch->batch[completed]);
-									}
-									++completed;
-									wait_counter = 0;
-									continue;
-								}
-							}
-							extern unsigned int opt_sip_batch_sync_usleep;
-							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-						}
-					}
-				} else {
+				this->wake_next_start.notify_all();
+				if(!_process_only_in_next_threads) {
 					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 						if(this->items_thread_index[batch_index] == 0) {
 							this->defrag_items_flag[batch_index] = this->processDefrag_defrag(&batch->batch[batch_index], this->items_index[batch_index]) ? 1 : -1;
 						}
 					}
 				}
-				if(!_process_only_in_next_threads) {
-					if(opt_pcap_queue_output_next_thread_sem_sync == 2) {
-						for(int i = 0; i < _next_threads_count; i++) {
-							vm_sem_wait(&this->next_threads[i].sem_done);
-						}
-					} else {
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							extern unsigned int opt_sip_batch_sync_usleep;
-							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-						}
-					}
-				}
-				for(unsigned batch_index = completed; batch_index < batch->count; batch_index++) {
+				this->wait_next_threads_done();
+				for(unsigned batch_index = 0; batch_index < batch->count; batch_index++) {
 					if(this->defrag_items_flag[(size_t)this->items_thread_index[batch_index] * this->defrag_items_flag_stride + batch_index] > 0) {
 						this->processDefrag_push(&batch->batch[batch_index]);
 					}
@@ -11665,40 +11428,37 @@ void *PcapQueue_outputThread::outThreadFunction() {
 				this->readit++;
 			}
 			#endif
-			if(opt_pcap_queue_output_qring_sem_sync) {
-				sem_post(&this->sem_qring_free_count);
-			}
-			usleepCounter = 0;
-			usleepSumTime = 0;
-			usleepSumTime_lastPush = 0;
-			idleLastFlushMS = 0;
+			this->wake_free.notify();
+			need_flush_downstream = true;
 		} else {
-			extern unsigned int opt_push_batch_limit_ms;
-			if(opt_preprocess_packets_qring_usleep) {
-				usleepSumTime += USLEEP_C(opt_preprocess_packets_qring_usleep, usleepCounter++);
-				if(usleepSumTime > usleepSumTime_lastPush + opt_push_batch_limit_ms * 1000) {
-					this->flushDownstream();
-					usleepSumTime_lastPush = usleepSumTime;
-				}
-			} else {
+			for(int sp = 0; sp < 16 && VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit]->used) != 1; sp++) {
 				__ASM_PAUSE;
-				++usleepCounter;
-				if((usleepCounter & 0xFF) == 0) {
-					u_int64_t nowMS = getTimeMS_rdtsc();
-					if(!idleLastFlushMS) {
-						idleLastFlushMS = nowMS;
-					} else if(nowMS < idleLastFlushMS || nowMS >= idleLastFlushMS + opt_push_batch_limit_ms) {
-						this->flushDownstream();
-						idleLastFlushMS = nowMS;
-					}
+			}
+			if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit]->used) != 1 &&
+			   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->terminatingThread) &&
+			   !VM_ATOMIC_LOAD_ACQUIRE(this->next_threads_count_mod)) {
+				extern unsigned int opt_push_batch_limit_ms;
+				unsigned int timeout_us = need_flush_downstream ?
+					(opt_push_batch_limit_ms ? opt_push_batch_limit_ms * 1000U : 10000U) :
+					50000U;
+				uint32_t wake_tok = this->wake_filled.prepare_sleep();
+				if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit]->used) != 1 &&
+				   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->terminatingThread) &&
+				   !VM_ATOMIC_LOAD_ACQUIRE(this->next_threads_count_mod)) {
+					this->wake_filled.sleep_if_marked(wake_tok, timeout_us);
+				} else {
+					this->wake_filled.cancel_sleep();
+				}
+				if(VM_ATOMIC_LOAD_ACQUIRE(this->qring[this->readit]->used) != 1 &&
+				   need_flush_downstream &&
+				   !is_terminating() && !VM_ATOMIC_LOAD_ACQUIRE(this->terminatingThread)) {
+					this->flushDownstream();
+					need_flush_downstream = false;
 				}
 			}
 		}
 	}
-	extern int opt_pcap_queue_output_qring_sem_sync;
-	if(opt_pcap_queue_output_qring_sem_sync) {
-		sem_post(&this->sem_qring_free_count);
-	}
+	this->wake_free.notify_all();
 	syslog(LOG_NOTICE, "stop thread t2_%s/%i", this->getNameOutputThread().c_str(), this->outThreadId);
 	return(NULL);
 }
@@ -11752,120 +11512,97 @@ void *PcapQueue_outputThread::_nextThreadFunction(void *arg) {
 void *PcapQueue_outputThread::nextThreadFunction(int next_thread_index_plus) {
 	unsigned int tid = get_unix_tid();
 	s_next_thread *next_thread = &this->next_threads[next_thread_index_plus - 1];
-	next_thread->thread_id = tid;
+	VM_ATOMIC_STORE_RELEASE(next_thread->thread_id, tid);
 	syslog(LOG_NOTICE, "start next thread t2_%s/%i", this->getNameOutputThread().c_str(), next_thread->thread_id);
-	unsigned int usleepCounter = 0;
-	while(!next_thread->terminate) {
-		s_next_thread_data *next_thread_data = &next_thread->next_data;
-		extern int opt_pcap_queue_output_next_thread_sem_sync;
-		if(opt_pcap_queue_output_next_thread_sem_sync) {
-			vm_sem_wait(&next_thread->sem_sync);
-		} else {
-			while(!next_thread_data->data_ready && !next_thread->terminate) {
-				extern unsigned int opt_sip_batch_usleep;
-				if(opt_sip_batch_usleep) {
-					USLEEP(opt_sip_batch_usleep);
+	s_next_thread_data *next_thread_data = &next_thread->next_data;
+	while(!VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate) || VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing)) {
+		if(!VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing)) {
+			for(int sp = 0; sp < 16 && !VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate); sp++) {
+				__ASM_PAUSE;
+			}
+			while(!VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate)) {
+				uint32_t wake_tok = this->wake_next_start.prepare_sleep();
+				if(!VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate)) {
+					this->wake_next_start.sleep_if_marked(wake_tok, 50000U);
 				} else {
-					__ASM_PAUSE;
+					this->wake_next_start.cancel_sleep();
 				}
 			}
-			next_thread_data->data_ready = 0;
 		}
-		if(next_thread->terminate) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate) && !VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing)) {
 			break;
 		}
-		if(next_thread_data->batch) {
-			unsigned batch_index_start = next_thread_data->start;
-			unsigned batch_index_end = next_thread_data->end;
-			unsigned batch_index_skip = next_thread_data->skip;
-			bool do_signal_done = next_thread_data->signal_done;
-			bool sem_consume_mode = opt_pcap_queue_output_next_thread_sem_sync == 2 && opt_use_sem_items_ready && !do_signal_done;
-			switch(typeOutputThread) {
-			case detach: {
-				sHeaderPacketPQout *batch = (sHeaderPacketPQout*)next_thread_data->batch;
-				bool do_find_header_ip = (opt_t2_boost_pb_detach_thread == 2);
-				unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
-				for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
-				    chunk_base < batch_index_end;
-				    chunk_base += batch_index_skip * chunk_size) {
-					unsigned chunk_end = chunk_base + chunk_size;
-					if(chunk_end > batch_index_end) {
-						chunk_end = batch_index_end;
-					}
-					for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
-						if(do_find_header_ip) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing)) {
+			if(next_thread_data->batch) {
+				unsigned batch_index_start = next_thread_data->start;
+				unsigned batch_index_end = next_thread_data->end;
+				unsigned batch_index_skip = next_thread_data->skip;
+				switch(typeOutputThread) {
+				case detach: {
+					sHeaderPacketPQout *batch = (sHeaderPacketPQout*)next_thread_data->batch;
+					if(opt_t2_boost_pb_detach_thread == 2) {
+						unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
+						for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
+						    chunk_base < batch_index_end;
+						    chunk_base += batch_index_skip * chunk_size) {
+							unsigned chunk_end = chunk_base + chunk_size;
+							if(chunk_end > batch_index_end) {
+								chunk_end = batch_index_end;
+							}
+							for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
+								if(if_likely(batch_index + 4 < chunk_end)) {
+									__builtin_prefetch(batch[batch_index + 4].header, 0, 1);
+									__builtin_prefetch(batch[batch_index + 4].packet, 0, 1);
+								}
+								this->processDetach_findHeaderIp(&batch[batch_index]);
+							}
+						}
+					} }
+					break;
+				case detach2: {
+					sHeaderPacketPQout *batch = (sHeaderPacketPQout*)next_thread_data->batch;
+					unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
+					for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
+					    chunk_base < batch_index_end;
+					    chunk_base += batch_index_skip * chunk_size) {
+						unsigned chunk_end = chunk_base + chunk_size;
+						if(chunk_end > batch_index_end) {
+							chunk_end = batch_index_end;
+						}
+						for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
 							if(if_likely(batch_index + 4 < chunk_end)) {
+								__builtin_prefetch(batch[batch_index + 4].header, 1, 1);
+								__builtin_prefetch(batch[batch_index + 4].packet, 0, 1);
+							}
+							this->items_flag[batch_index] = this->pcapQueue->processPacket_analysis(&batch[batch_index]) ? 1 : -1;
+						}
+					} }
+					break;
+				case defrag: {
+					sHeaderPacketPQout *batch = (sHeaderPacketPQout*)next_thread_data->batch;
+					int my_thread_index = next_thread_data->thread_index;
+					volatile int8_t *my_flags = this->defrag_items_flag + (size_t)my_thread_index * this->defrag_items_flag_stride;
+					for(unsigned batch_index = batch_index_start;
+					    batch_index < batch_index_end;
+					    batch_index += batch_index_skip) {
+						if(this->items_thread_index[batch_index] == my_thread_index) {
+							if(if_likely(batch_index + 4 < batch_index_end) &&
+							   this->items_thread_index[batch_index + 4] == my_thread_index) {
 								__builtin_prefetch(batch[batch_index + 4].header, 0, 1);
 								__builtin_prefetch(batch[batch_index + 4].packet, 0, 1);
 							}
-							this->processDetach_findHeaderIp(&batch[batch_index]);
+							my_flags[batch_index] = this->processDefrag_defrag(&batch[batch_index], this->items_index[batch_index]) ? 1 : -1;
 						}
-						this->items_flag[batch_index] = 1;
-						if(if_unlikely(sem_consume_mode)) {
-							sem_post(&this->sem_items_ready);
-						}
-					}
-				} }
-				break;
-			case detach2: {
-				sHeaderPacketPQout *batch = (sHeaderPacketPQout*)next_thread_data->batch;
-				unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
-				for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
-				    chunk_base < batch_index_end;
-				    chunk_base += batch_index_skip * chunk_size) {
-					unsigned chunk_end = chunk_base + chunk_size;
-					if(chunk_end > batch_index_end) {
-						chunk_end = batch_index_end;
-					}
-					for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
-						if(if_likely(batch_index + 4 < chunk_end)) {
-							__builtin_prefetch(batch[batch_index + 4].header, 1, 1);
-							__builtin_prefetch(batch[batch_index + 4].packet, 0, 1);
-						}
-						this->items_flag[batch_index] = this->pcapQueue->processPacket_analysis(&batch[batch_index]) ? 1 : -1;
-						if(if_unlikely(sem_consume_mode)) {
-							sem_post(&this->sem_items_ready);
-						}
-					}
-				} }
-				break;
-			case defrag: {
-				sHeaderPacketPQout *batch = (sHeaderPacketPQout*)next_thread_data->batch;
-				int my_thread_index = next_thread_data->thread_index;
-				volatile int8_t *my_flags = this->defrag_items_flag + (size_t)my_thread_index * this->defrag_items_flag_stride;
-				for(unsigned batch_index = batch_index_start;
-				    batch_index < batch_index_end;
-				    batch_index += batch_index_skip) {
-					if(this->items_thread_index[batch_index] == my_thread_index) {
-						if(if_likely(batch_index + 4 < batch_index_end) &&
-						   this->items_thread_index[batch_index + 4] == my_thread_index) {
-							__builtin_prefetch(batch[batch_index + 4].header, 0, 1);
-							__builtin_prefetch(batch[batch_index + 4].packet, 0, 1);
-						}
-						my_flags[batch_index] = this->processDefrag_defrag(&batch[batch_index], this->items_index[batch_index]) ? 1 : -1;
-						if(if_unlikely(sem_consume_mode)) {
-							sem_post(&this->sem_items_ready);
-						}
-					}
-				} }
-				break;
-			default:
-				break;
+					} }
+					break;
+				default:
+					break;
+				}
 			}
 			next_thread_data->batch = NULL;
-			next_thread_data->processing = 0;
-			__SYNC_DEC(this->active_threads_for_batch);
-			if(opt_pcap_queue_output_next_thread_sem_sync == 2 && next_thread->sem_done_inited &&
-			   do_signal_done) {
-				sem_post(&next_thread->sem_done);
-			}
-			usleepCounter = 0;
-		} else {
-			extern unsigned int opt_sip_batch_usleep;
-			if(opt_sip_batch_usleep) {
-				USLEEP_C(opt_sip_batch_usleep, usleepCounter++);
-			} else {
-				__ASM_PAUSE;
+			VM_ATOMIC_STORE_RELEASE(next_thread_data->processing, 0);
+			if(__sync_sub_and_fetch(&this->active_threads_for_batch, 1) == 0) {
+				this->wake_next_done.notify();
 			}
 		}
 	}
@@ -11880,18 +11617,16 @@ void PcapQueue_outputThread::createNextThread() {
 		return;
 	}
 	this->next_threads[this->next_threads_count].null();
-	this->next_threads[this->next_threads_count].sem_init();
 	arg_next_thread *arg = new FILE_LINE(0) arg_next_thread;
 	arg->me = this;
 	arg->next_thread_id = this->next_threads_count + 1;
 	if(vm_pthread_create(("t2 out thread next - " + getNameOutputThread()).c_str(),
 			     &this->next_threads[this->next_threads_count].thread_handle, NULL, PcapQueue_outputThread::_nextThreadFunction, arg, __FILE__, __LINE__) != 0) {
 		delete arg;
-		this->next_threads[this->next_threads_count].sem_term();
 		this->next_threads[this->next_threads_count].null();
 		return;
 	}
-	while(!this->next_threads[this->next_threads_count].thread_id) {
+	while(!VM_ATOMIC_LOAD_ACQUIRE(this->next_threads[this->next_threads_count].thread_id)) {
 		extern unsigned int opt_sip_batch_usleep;
 		if(opt_sip_batch_usleep) {
 			USLEEP(opt_sip_batch_usleep);
@@ -11913,12 +11648,9 @@ void PcapQueue_outputThread::termNextThread() {
 		return;
 	}
 	__SYNC_DEC(this->next_threads_count);
-	this->next_threads[this->next_threads_count].terminate = true;
-	if(this->next_threads[this->next_threads_count].sem_sync_inited) {
-		sem_post(&this->next_threads[this->next_threads_count].sem_sync);
-	}
+	VM_ATOMIC_STORE_RELEASE(this->next_threads[this->next_threads_count].terminate, 1);
+	this->wake_next_start.notify_all();
 	pthread_join(this->next_threads[this->next_threads_count].thread_handle, NULL);
-	this->next_threads[this->next_threads_count].sem_term();
 	this->next_threads[this->next_threads_count].null();
 }
 

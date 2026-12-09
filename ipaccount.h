@@ -14,6 +14,7 @@
 #include "sniff.h"
 #include "sql_db.h"
 #include "tools.h"
+#include "sync_modern.h"
 
 void ipaccount(time_t, struct iphdr2 *, int, int);
 
@@ -232,10 +233,12 @@ private:
 	SqlDb *sqlDbSave;
 	packet *qring;
 	unsigned int qringmax;
+	char _pad_readit[VM_CACHELINE_SIZE];
 	volatile unsigned int readit;
+	char _pad_writeit[VM_CACHELINE_SIZE];
 	volatile unsigned int writeit;
-	sem_t sem_qring_free_count;
-	sem_t sem_qring_filled_count;
+	cAdaptiveWake wake_free;
+	cAdaptiveWake wake_filled;
 	pthread_t out_thread_handle;
 	int outThreadId;
 	pstat_data threadPstatData[2][2];

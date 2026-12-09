@@ -194,9 +194,6 @@ extern int opt_pre_process_packets_next_thread_register;
 extern int opt_pre_process_packets_next_thread_max;
 extern int opt_process_rtp_packets_hash_next_thread;
 extern int opt_process_rtp_packets_hash_next_thread_max;
-extern int opt_preprocess_packets_next_thread_sem_sync;
-extern int opt_process_rtp_packets_hash_next_thread_sem_sync;
-extern int opt_use_sem_items_ready;
 extern unsigned int opt_preprocess_packets_qring_length;
 extern unsigned int opt_preprocess_packets_qring_item_length;
 extern unsigned int opt_preprocess_packets_qring_usleep;
@@ -11161,17 +11158,17 @@ PreProcessPacket::PreProcessPacket(eTypePreProcessThread typePreProcessThread, u
 				    0;
 	this->next_threads_count_mod = 0;
 	this->active_threads_for_batch = 0;
-	extern int opt_preprocess_packets_next_thread_sem_sync;
-	if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-		sem_init(&this->sem_items_ready, 0, 0);
-	}
 	for(int i = 0; i < this->next_threads_count; i++) {
-		this->next_threads[i].sem_init();
 		arg_next_thread *arg = new FILE_LINE(0) arg_next_thread;
 		arg->preProcessPacket = this;
 		arg->next_thread_id = i + 1;
-		vm_pthread_create(("pre process next - " + getNameTypeThread()).c_str(),
-				  &this->next_threads[i].thread_handle, NULL, _PreProcessPacket_nextThreadFunction, arg, __FILE__, __LINE__);
+		if(vm_pthread_create(("pre process next - " + getNameTypeThread()).c_str(),
+				     &this->next_threads[i].thread_handle, NULL, _PreProcessPacket_nextThreadFunction, arg, __FILE__, __LINE__) != 0) {
+			delete arg;
+			this->next_threads[i].null();
+			this->next_threads_count = i;
+			break;
+		}
 	}
 	#if EXPERIMENTAL_CHECK_TID_IN_PUSH
 	push_thread = 0;
@@ -11229,10 +11226,6 @@ PreProcessPacket::~PreProcessPacket() {
 			delete this->qring[i];
 		}
 		delete [] this->qring;
-	}
-	extern int opt_preprocess_packets_next_thread_sem_sync;
-	if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-		sem_destroy(&this->sem_items_ready);
 	}
 	delete [] this->items_flag;
 	delete [] this->items_thread_index;
@@ -11307,12 +11300,11 @@ void PreProcessPacket::endOutThread(bool force) {
 
 void *PreProcessPacket::nextThreadFunction(int next_thread_index_plus) {
 	unsigned int tid = get_unix_tid();
-	this->next_threads[next_thread_index_plus - 1].thread_id = tid;
-	syslog(LOG_NOTICE, "start PreProcessPacket next thread %s/%i", this->getNameTypeThread().c_str(), this->next_threads[next_thread_index_plus - 1].thread_id);
-	unsigned int usleepCounter = 0;
 	s_next_thread *next_thread = &this->next_threads[next_thread_index_plus - 1];
+	VM_ATOMIC_STORE_RELEASE(next_thread->thread_id, tid);
+	syslog(LOG_NOTICE, "start PreProcessPacket next thread %s/%i", this->getNameTypeThread().c_str(), next_thread->thread_id);
 	s_next_thread_data *next_thread_data = &next_thread->next_data;
-	while(!next_thread->terminate) {
+	while(!VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate) || VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing)) {
 	 
 		#if EXPERIMENTAL_T2_OUTTHREAD_SIP_MOD == 1
 	 
@@ -11368,154 +11360,32 @@ void *PreProcessPacket::nextThreadFunction(int next_thread_index_plus) {
 		
 		#endif
 	 
-		if(opt_preprocess_packets_next_thread_sem_sync) {
-			vm_sem_wait(&next_thread->sem_sync);
-		} else {
-			while(!next_thread_data->data_ready && !next_thread->terminate) {
-				extern unsigned int opt_sip_batch_usleep;
-				if(opt_sip_batch_usleep) {
-					USLEEP(opt_sip_batch_usleep);
+		if(!VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing)) {
+			for(int sp = 0; sp < 16 && !VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate); sp++) {
+				__ASM_PAUSE;
+			}
+			while(!VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate)) {
+				uint32_t wake_tok = this->wake_next_start.prepare_sleep();
+				if(!VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate)) {
+					this->wake_next_start.sleep_if_marked(wake_tok, 50000U);
 				} else {
-					__ASM_PAUSE;
+					this->wake_next_start.cancel_sleep();
 				}
 			}
-			next_thread_data->data_ready = 0;
 		}
-		if(next_thread->terminate && !next_thread_data->processing) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(next_thread->terminate) && !VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing)) {
 			break;
 		}
-		if(next_thread_data->processing && next_thread_data->batch) {
-			unsigned batch_index_start = next_thread_data->start;
-			unsigned batch_index_end = next_thread_data->end;
-			unsigned batch_index_skip = next_thread_data->skip;
-			bool do_signal_done = next_thread_data->signal_done;
-			bool sem_consume_mode = opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready && !do_signal_done;
-			switch(this->typePreProcessThread) {
-			case ppt_detach_x: {
-				pcap_queue_packet_data **batch = (pcap_queue_packet_data**)next_thread_data->batch;
-				batch_packet_s *qring_detach_active_push_item = preProcessPacket[ppt_detach]->qring_detach_active_push_item;
-				unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
-				for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
-				    chunk_base < batch_index_end;
-				    chunk_base += batch_index_skip * chunk_size) {
-					unsigned chunk_end = chunk_base + chunk_size;
-					if(chunk_end > batch_index_end) {
-						chunk_end = batch_index_end;
-					}
-					for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
-						this->prefetch_DETACH_X(batch, qring_detach_active_push_item->batch, batch_index, chunk_end, 1);
-						this->process_DETACH_X_1(batch[batch_index], qring_detach_active_push_item->batch[batch_index]);
-						this->process_DETACH_X_2(qring_detach_active_push_item->batch[batch_index], next_thread_index_plus);
-						this->items_flag[batch_index] = 1;
-						if(if_unlikely(sem_consume_mode)) {
-							sem_post(&this->sem_items_ready);
-						}
-					}
-				} }
-				break;
-			case ppt_detach: {
-				packet_s_plus_pointer **batch = (packet_s_plus_pointer**)next_thread_data->batch;
-				unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
-				for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
-				    chunk_base < batch_index_end;
-				    chunk_base += batch_index_skip * chunk_size) {
-					unsigned chunk_end = chunk_base + chunk_size;
-					if(chunk_end > batch_index_end) {
-						chunk_end = batch_index_end;
-					}
-					for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
-						this->prefetch_DETACH_plus(batch, batch_index, chunk_end);
-						this->process_DETACH_plus(batch[batch_index], false);
-						this->items_flag[batch_index] = 1;
-						if(if_unlikely(sem_consume_mode)) {
-							sem_post(&this->sem_items_ready);
-						}
-					}
-				} }
-				break;
-			case ppt_sip: {
-				packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
-				int my_thread_index = next_thread_data->thread_index;
-				for(unsigned batch_index = 0;
-				    batch_index < batch_index_end;
-				    batch_index += batch_index_skip) {
-					if(this->items_thread_index[batch_index] == my_thread_index &&
-					   !this->items_flag[batch_index]) {
-						packet_s_process *packetS = batch[batch_index];
-						this->process_SIP(packetS, true);
-						this->items_flag[batch_index] = 1;
-						if(if_unlikely(sem_consume_mode)) {
-							sem_post(&this->sem_items_ready);
-						}
-					}
-				} }
-				break;
-			case ppt_pp_find_call: {
-				if(next_thread_data->mode == 2) {
-					packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
-					int my_thread_index = next_thread_data->thread_index;
-					for(unsigned batch_index = 0;
-					    batch_index < batch_index_end;
-					    batch_index += batch_index_skip) {
-						if(this->items_thread_index[batch_index] == my_thread_index &&
-						   !this->items_flag[batch_index]) {
-							packet_s_process *packetS = batch[batch_index];
-							if(packetS->typeContentIsSip()) {
-								packetS->call = calltable->find_by_call_id_simple(packetS->get_callid(), 0, packetS->getTime_s());
-							}
-						}
-					}
-					__SYNC_INC(this->next_threads_completed);
-					if(if_unlikely(sem_consume_mode)) {
-						sem_post(&this->sem_items_ready);
-					}
-					for(unsigned batch_index = 0;
-					    batch_index < batch_index_end;
-					    batch_index += batch_index_skip) {
-						if(this->items_thread_index[batch_index] == my_thread_index &&
-						   !this->items_flag[batch_index]) {
-							packet_s_process *packetS = batch[batch_index];
-							if(packetS->typeContentIsSip()) {
-								if(!packetS->call) {
-									packetS->call = calltable->find_by_call_id_alter_map(packetS->get_callid(), 0, packetS->getTime_s(), &next_thread_data->map_calls);
-								}
-								int enableCreateCallRslt;
-								if((enableCreateCallRslt = packetS->enableCreateCall()) != 0) {
-									packetS->call_created = enableCreateCallRslt == 1 ?
-												 new_invite_register(packetS, packetS->sip_method, packetS->get_callid(), -1, &next_thread_data->map_calls) :
-												 new_premature_response_call_register(packetS, packetS->sip_method, INVITE_RESPONSE_PREMATURE, packetS->get_callid(), -1, &next_thread_data->map_calls);
-									packetS->_createCall = true;
-								}
-								packetS->_findCall = true;
-							}
-							this->items_flag[batch_index] = 1;
-							if(if_unlikely(sem_consume_mode)) {
-								sem_post(&this->sem_items_ready);
-							}
-						}
-					}
-				} else if(next_thread_data->mode == 1) {
-					packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
-					int my_thread_index = next_thread_data->thread_index;
-					for(unsigned batch_index = 0;
-					    batch_index < batch_index_end;
-					    batch_index += batch_index_skip) {
-						if(this->items_thread_index[batch_index] == my_thread_index &&
-						   !this->items_flag[batch_index]) {
-							packet_s_process *packetS = batch[batch_index];
-							if(packetS->typeContentIsSip()) {
-								this->process_findSipCall(&packetS, &next_thread_data->map_calls);
-								this->process_createSipCall(&packetS, &next_thread_data->map_calls);
-							}
-							this->items_flag[batch_index] = 1;
-							if(if_unlikely(sem_consume_mode)) {
-								sem_post(&this->sem_items_ready);
-							}
-						}
-					}
-				} else {
-					packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
-					unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 1u);
+		if(VM_ATOMIC_LOAD_ACQUIRE(next_thread_data->processing)) {
+			if(next_thread_data->batch) {
+				unsigned batch_index_start = next_thread_data->start;
+				unsigned batch_index_end = next_thread_data->end;
+				unsigned batch_index_skip = next_thread_data->skip;
+				switch(this->typePreProcessThread) {
+				case ppt_detach_x: {
+					pcap_queue_packet_data **batch = (pcap_queue_packet_data**)next_thread_data->batch;
+					batch_packet_s *qring_detach_active_push_item = preProcessPacket[ppt_detach]->qring_detach_active_push_item;
+					unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
 					for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
 					    chunk_base < batch_index_end;
 					    chunk_base += batch_index_skip * chunk_size) {
@@ -11524,70 +11394,155 @@ void *PreProcessPacket::nextThreadFunction(int next_thread_index_plus) {
 							chunk_end = batch_index_end;
 						}
 						for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
-							if(if_likely(batch_index + 4 < chunk_end)) {
-								__builtin_prefetch(batch[batch_index + 4], 1, 1);
-							}
+							this->prefetch_DETACH_X(batch, qring_detach_active_push_item->batch, batch_index, chunk_end, 1);
+							this->process_DETACH_X_1(batch[batch_index], qring_detach_active_push_item->batch[batch_index]);
+							this->process_DETACH_X_2(qring_detach_active_push_item->batch[batch_index], next_thread_index_plus);
+						}
+					} }
+					break;
+				case ppt_detach: {
+					packet_s_plus_pointer **batch = (packet_s_plus_pointer**)next_thread_data->batch;
+					unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
+					for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
+					    chunk_base < batch_index_end;
+					    chunk_base += batch_index_skip * chunk_size) {
+						unsigned chunk_end = chunk_base + chunk_size;
+						if(chunk_end > batch_index_end) {
+							chunk_end = batch_index_end;
+						}
+						for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
+							this->prefetch_DETACH_plus(batch, batch_index, chunk_end);
+							this->process_DETACH_plus(batch[batch_index], false);
+						}
+					} }
+					break;
+				case ppt_sip: {
+					packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
+					int my_thread_index = next_thread_data->thread_index;
+					for(unsigned batch_index = 0;
+					    batch_index < batch_index_end;
+					    batch_index += batch_index_skip) {
+						if(this->items_thread_index[batch_index] == my_thread_index &&
+						   !this->items_flag[batch_index]) {
 							packet_s_process *packetS = batch[batch_index];
-							if(packetS->typeContentIsSip()) {
-								this->process_findSipCall(&packetS);
-							}
+							this->process_SIP(packetS, true);
 							this->items_flag[batch_index] = 1;
-							if(if_unlikely(sem_consume_mode)) {
-								sem_post(&this->sem_items_ready);
+						}
+					} }
+					break;
+				case ppt_pp_find_call: {
+					if(next_thread_data->mode == 2) {
+						packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
+						int my_thread_index = next_thread_data->thread_index;
+						for(unsigned batch_index = 0;
+						    batch_index < batch_index_end;
+						    batch_index += batch_index_skip) {
+							if(this->items_thread_index[batch_index] == my_thread_index &&
+							   !this->items_flag[batch_index]) {
+								packet_s_process *packetS = batch[batch_index];
+								if(packetS->typeContentIsSip()) {
+									packetS->call = calltable->find_by_call_id_simple(packetS->get_callid(), 0, packetS->getTime_s());
+								}
 							}
 						}
-					}
-				} }
-				break;
-			case ppt_pp_process_call: {
-				packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
-				int my_thread_index = next_thread_data->thread_index;
-				for(unsigned batch_index = 0;
-				    batch_index < batch_index_end;
-				    batch_index += batch_index_skip) {
-					if(this->items_thread_index[batch_index] == my_thread_index &&
-					   !this->items_flag[batch_index]) {
-						packet_s_process *packetS = batch[batch_index];
-						this->process_PROCESS_CALL(packetS, my_thread_index, false, true);
-						this->items_flag[batch_index] = 1;
-						if(if_unlikely(sem_consume_mode)) {
-							sem_post(&this->sem_items_ready);
+						__SYNC_INC(this->next_threads_completed);
+						this->wake_next_done.notify();
+						for(unsigned batch_index = 0;
+						    batch_index < batch_index_end;
+						    batch_index += batch_index_skip) {
+							if(this->items_thread_index[batch_index] == my_thread_index &&
+							   !this->items_flag[batch_index]) {
+								packet_s_process *packetS = batch[batch_index];
+								if(packetS->typeContentIsSip()) {
+									if(!packetS->call) {
+										packetS->call = calltable->find_by_call_id_alter_map(packetS->get_callid(), 0, packetS->getTime_s(), &next_thread_data->map_calls);
+									}
+									int enableCreateCallRslt;
+									if((enableCreateCallRslt = packetS->enableCreateCall()) != 0) {
+										packetS->call_created = enableCreateCallRslt == 1 ?
+													 new_invite_register(packetS, packetS->sip_method, packetS->get_callid(), -1, &next_thread_data->map_calls) :
+													 new_premature_response_call_register(packetS, packetS->sip_method, INVITE_RESPONSE_PREMATURE, packetS->get_callid(), -1, &next_thread_data->map_calls);
+										packetS->_createCall = true;
+									}
+									packetS->_findCall = true;
+								}
+								this->items_flag[batch_index] = 1;
+							}
 						}
-					}
-				} }
-				break;
-			case ppt_pp_register: {
-				packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
-				int my_thread_index = next_thread_data->thread_index;
-				for(unsigned batch_index = 0;
-				    batch_index < batch_index_end;
-				    batch_index += batch_index_skip) {
-					if(this->items_thread_index[batch_index] == my_thread_index &&
-					   !this->items_flag[batch_index]) {
-						this->process_REGISTER(batch[batch_index]);
-						this->items_flag[batch_index] = 1;
-						if(if_unlikely(sem_consume_mode)) {
-							sem_post(&this->sem_items_ready);
+					} else if(next_thread_data->mode == 1) {
+						packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
+						int my_thread_index = next_thread_data->thread_index;
+						for(unsigned batch_index = 0;
+						    batch_index < batch_index_end;
+						    batch_index += batch_index_skip) {
+							if(this->items_thread_index[batch_index] == my_thread_index &&
+							   !this->items_flag[batch_index]) {
+								packet_s_process *packetS = batch[batch_index];
+								if(packetS->typeContentIsSip()) {
+									this->process_findSipCall(&packetS, &next_thread_data->map_calls);
+									this->process_createSipCall(&packetS, &next_thread_data->map_calls);
+								}
+								this->items_flag[batch_index] = 1;
+							}
 						}
-					}
-				} }
-				break;
-			default:
-				break;
+					} else {
+						packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
+						unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 1u);
+						for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
+						    chunk_base < batch_index_end;
+						    chunk_base += batch_index_skip * chunk_size) {
+							unsigned chunk_end = chunk_base + chunk_size;
+							if(chunk_end > batch_index_end) {
+								chunk_end = batch_index_end;
+							}
+							for(unsigned batch_index = chunk_base; batch_index < chunk_end; batch_index++) {
+								if(if_likely(batch_index + 4 < chunk_end)) {
+									__builtin_prefetch(batch[batch_index + 4], 1, 1);
+								}
+								packet_s_process *packetS = batch[batch_index];
+								if(packetS->typeContentIsSip()) {
+									this->process_findSipCall(&packetS);
+								}
+								this->items_flag[batch_index] = 1;
+							}
+						}
+					} }
+					break;
+				case ppt_pp_process_call: {
+					packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
+					int my_thread_index = next_thread_data->thread_index;
+					for(unsigned batch_index = 0;
+					    batch_index < batch_index_end;
+					    batch_index += batch_index_skip) {
+						if(this->items_thread_index[batch_index] == my_thread_index &&
+						   !this->items_flag[batch_index]) {
+							packet_s_process *packetS = batch[batch_index];
+							this->process_PROCESS_CALL(packetS, my_thread_index, false, true);
+							this->items_flag[batch_index] = 1;
+						}
+					} }
+					break;
+				case ppt_pp_register: {
+					packet_s_process **batch = (packet_s_process**)next_thread_data->batch;
+					int my_thread_index = next_thread_data->thread_index;
+					for(unsigned batch_index = 0;
+					    batch_index < batch_index_end;
+					    batch_index += batch_index_skip) {
+						if(this->items_thread_index[batch_index] == my_thread_index &&
+						   !this->items_flag[batch_index]) {
+							this->process_REGISTER(batch[batch_index]);
+							this->items_flag[batch_index] = 1;
+						}
+					} }
+					break;
+				default:
+					break;
+				}
 			}
-			next_thread_data->processing = 0;
-			__SYNC_DEC(this->active_threads_for_batch);
-			if(opt_preprocess_packets_next_thread_sem_sync == 2 && next_thread->sem_done_inited &&
-			   do_signal_done) {
-				sem_post(&next_thread->sem_done);
-			}
-			usleepCounter = 0;
-		} else {
-			extern unsigned int opt_sip_batch_usleep;
-			if(opt_sip_batch_usleep) {
-				USLEEP_C(opt_sip_batch_usleep, usleepCounter++);
-			} else {
-				__ASM_PAUSE;
+			next_thread_data->batch = NULL;
+			VM_ATOMIC_STORE_RELEASE(next_thread_data->processing, 0);
+			if(__sync_sub_and_fetch(&this->active_threads_for_batch, 1) == 0) {
+				this->wake_next_done.notify();
 			}
 		}
 	}
@@ -11767,10 +11722,8 @@ void *PreProcessPacket::outThreadFunction() {
 				}
 				batch_packet_s *qring_detach_active_push_item = preProcessPacket[ppt_detach]->qring_detach_active_push_item;
 				if(this->next_threads[0].thread_handle) {
-					unsigned completed = 0;
 					int _next_threads_count = this->next_threads_count;
 					bool _process_only_in_next_threads = _next_threads_count > 1;
-					memset((void*)this->items_flag, 0, count * sizeof(this->items_flag[0]));
 					__SYNC_SET_TO(this->active_threads_for_batch, _next_threads_count);
 					for(int i = 0; i < _next_threads_count; i++) {
 						this->next_threads[i].next_data.null();
@@ -11784,50 +11737,10 @@ void *PreProcessPacket::outThreadFunction() {
 							this->next_threads[i].next_data.skip = 1;
 						}
 						this->next_threads[i].next_data.batch = batch_detach_x->batch;
-						this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-						this->next_threads[i].next_data.processing = 1;
-						if(opt_preprocess_packets_next_thread_sem_sync) {
-							sem_post(&this->next_threads[i].sem_sync);
-						} else {
-							this->next_threads[i].next_data.data_ready = 1;
-						}
+						VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 					}
-					if(_process_only_in_next_threads) {
-						if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-							while(completed < count) {
-								if(this->items_flag[completed] != 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[completed]);
-									}
-									++completed;
-									sem_trywait(&this->sem_items_ready);
-								} else {
-									vm_sem_wait(&this->sem_items_ready);
-								}
-							}
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-							while(sem_trywait(&this->sem_items_ready) == 0);
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								if(completed < count &&
-								   this->items_flag[completed] != 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[completed]);
-									}
-									++completed;
-									wait_counter = 0;
-								} else {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-							}
-						}
-					} else {
+					this->wake_next_start.notify_all();
+					if(!_process_only_in_next_threads) {
 						unsigned batch_index_end = count / (_next_threads_count + 1);
 						for(unsigned batch_index = 0;
 						    batch_index < batch_index_end;
@@ -11837,21 +11750,9 @@ void *PreProcessPacket::outThreadFunction() {
 							this->process_DETACH_X_2(qring_detach_active_push_item->batch[batch_index]);
 						}
 					}
-					if(!_process_only_in_next_threads) {
-						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-							for(int i = 0; i < _next_threads_count; i++) {
-								vm_sem_wait(&this->next_threads[i].sem_done);
-							}
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-						}
-					}
-					for(unsigned batch_index = completed; batch_index < count; batch_index++) {
-						if(sverb.sniffer_threads_ext > 1 && thread_data) {
+					this->wait_next_threads_done();
+					if(if_unlikely(sverb.sniffer_threads_ext > 1 && thread_data)) {
+						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 					}
@@ -11896,10 +11797,8 @@ void *PreProcessPacket::outThreadFunction() {
 					}
 				}
 				if(this->next_threads[0].thread_handle) {
-					unsigned completed = 0;
 					int _next_threads_count = this->next_threads_count;
 					bool _process_only_in_next_threads = _next_threads_count > 1;
-					memset((void*)this->items_flag, 0, count * sizeof(this->items_flag[0]));
 					__SYNC_SET_TO(this->active_threads_for_batch, _next_threads_count);
 					for(int i = 0; i < _next_threads_count; i++) {
 						this->next_threads[i].next_data.null();
@@ -11913,89 +11812,19 @@ void *PreProcessPacket::outThreadFunction() {
 							this->next_threads[i].next_data.skip = 1;
 						}
 						this->next_threads[i].next_data.batch = batch_detach->batch;
-						this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-						this->next_threads[i].next_data.processing = 1;
-						if(opt_preprocess_packets_next_thread_sem_sync) {
-							sem_post(&this->next_threads[i].sem_sync);
-						} else {
-							this->next_threads[i].next_data.data_ready = 1;
-						}
+						VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 					}
-					if(_process_only_in_next_threads) {
-						#if not EXPERIMENTAL_T2_STOP_IN_PROCESS_DETACH
-						if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-							while(completed < count) {
-								if(this->items_flag[completed] != 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[completed]);
-									}
-									packet_s_process* p = (packet_s_process*)(batch_detach->batch[completed]->p_pointer[0]);
-									if(p) {
-										if(opt_t2_boost_direct_rtp) {
-											dispatch_ppt_detach_direct_rtp(p);
-										} else {
-											preProcessPacket[ppt_sip]->push_packet(p);
-										}
-									}
-									++completed;
-									sem_trywait(&this->sem_items_ready);
-								} else {
-									vm_sem_wait(&this->sem_items_ready);
-								}
-							}
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-							while(sem_trywait(&this->sem_items_ready) == 0);
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								if(completed < count &&
-								   this->items_flag[completed] != 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[completed]);
-									}
-									packet_s_process* p = (packet_s_process*)(batch_detach->batch[completed]->p_pointer[0]);
-									if(p) {
-										if(opt_t2_boost_direct_rtp) {
-											dispatch_ppt_detach_direct_rtp(p);
-										} else {
-											preProcessPacket[ppt_sip]->push_packet(p);
-										}
-									}
-									++completed;
-									wait_counter = 0;
-								} else {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-							}
-						}
-						#endif
-					} else {
+					this->wake_next_start.notify_all();
+					if(!_process_only_in_next_threads) {
 						unsigned main_end = count / (_next_threads_count + 1);
 						for(unsigned batch_index = 0; batch_index < main_end; batch_index++) {
 							this->prefetch_DETACH_plus(batch_detach->batch, batch_index, main_end);
 							this->process_DETACH_plus(batch_detach->batch[batch_index], false);
 						}
 					}
-					if(!_process_only_in_next_threads) {
-						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-							for(int i = 0; i < _next_threads_count; i++) {
-								vm_sem_wait(&this->next_threads[i].sem_done);
-							}
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-						}
-					}
+					this->wait_next_threads_done();
 					#if not EXPERIMENTAL_T2_STOP_IN_PROCESS_DETACH
-					for(unsigned batch_index = completed; batch_index < batch_detach->count; batch_index++) {
+					for(unsigned batch_index = 0; batch_index < batch_detach->count; batch_index++) {
 						packet_s_process* p = (packet_s_process*)(batch_detach->batch[batch_index]->p_pointer[0]);
 						if(p) {
 							if(sverb.sniffer_threads_ext > 1 && thread_data) {
@@ -12110,7 +11939,6 @@ void *PreProcessPacket::outThreadFunction() {
 				
 				#else
 				 
-				unsigned completed = 0;
 				int _next_threads_count = this->next_threads_count;
 				bool _process_only_in_next_threads = _next_threads_count > 1;
 				if(_next_threads_count > 0) {
@@ -12160,53 +11988,11 @@ void *PreProcessPacket::outThreadFunction() {
 							this->next_threads[i].next_data.thread_index = i + 1;
 						}
 						this->next_threads[i].next_data.batch = batch->batch;
-						this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-						this->next_threads[i].next_data.processing = 1;
-						if(opt_preprocess_packets_next_thread_sem_sync) {
-							sem_post(&this->next_threads[i].sem_sync);
-						} else {
-							this->next_threads[i].next_data.data_ready = 1;
-						}
+						VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 					}
+					this->wake_next_start.notify_all();
 				}
-				if(_process_only_in_next_threads) {
-					if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-						while(completed < count) {
-							if(this->items_flag[completed] != 0) {
-								if(sverb.sniffer_threads_ext > 1 && thread_data) {
-									thread_data->inc_packets_out(tm_caplen[completed]);
-								}
-								processNextAction(batch->batch[completed]);
-								++completed;
-								sem_trywait(&this->sem_items_ready);
-							} else {
-								vm_sem_wait(&this->sem_items_ready);
-							}
-						}
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							extern unsigned int opt_sip_batch_sync_usleep;
-							BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-						}
-						while(sem_trywait(&this->sem_items_ready) == 0);
-					} else {
-						unsigned int wait_counter = 0;
-						while(this->active_threads_for_batch > 0) {
-							if(completed < count &&
-							   this->items_flag[completed] != 0) {
-								if(sverb.sniffer_threads_ext > 1 && thread_data) {
-									thread_data->inc_packets_out(tm_caplen[completed]);
-								}
-								processNextAction(batch->batch[completed]);
-								++completed;
-								wait_counter = 0;
-							} else {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-						}
-					}
-				} else {
+				if(!_process_only_in_next_threads) {
 					if(_next_threads_count > 0) {
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 							if(this->items_thread_index[batch_index] == 0) {
@@ -12221,21 +12007,9 @@ void *PreProcessPacket::outThreadFunction() {
 					}
 				}
 				if(_next_threads_count > 0) {
-					if(!_process_only_in_next_threads) {
-						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-							for(int i = 0; i < _next_threads_count; i++) {
-								vm_sem_wait(&this->next_threads[i].sem_done);
-							}
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-						}
-					}
+					this->wait_next_threads_done();
 				}
-				for(unsigned batch_index = completed; batch_index < count; batch_index++) {
+				for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 					if(sverb.sniffer_threads_ext > 1 && thread_data) {
 						thread_data->inc_packets_out(tm_caplen[batch_index]);
 					}
@@ -12293,7 +12067,6 @@ void *PreProcessPacket::outThreadFunction() {
 				}
 				if(this->next_threads[0].thread_handle) {
 					bool enable_thread_distribution_by_callid = opt_callidmerge_header[0] == '\0' && opt_call_id_alternative[0] == '\0';
-					unsigned completed = 0;
 					int _next_threads_count = this->next_threads_count;
 					bool _process_only_in_next_threads = _next_threads_count > 1;
 					memset((void*)this->items_flag, 0, count * sizeof(this->items_flag[0]));
@@ -12327,57 +12100,14 @@ void *PreProcessPacket::outThreadFunction() {
 								this->next_threads[i].next_data.mode = 1;
 							}
 							this->next_threads[i].next_data.batch = batch->batch;
-							this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-							this->next_threads[i].next_data.processing = 1;
-							if(opt_preprocess_packets_next_thread_sem_sync) {
-								sem_post(&this->next_threads[i].sem_sync);
-							} else {
-								this->next_threads[i].next_data.data_ready = 1;
-							}
+							VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 						}
+						this->wake_next_start.notify_all();
 						if(_process_only_in_next_threads) {
-							if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-								if(_lock_calls_listMAP) {
-									while(this->next_threads_completed < _next_threads_count) {
-										vm_sem_wait(&this->sem_items_ready);
-									}
-									calltable->unlock_calls_listMAP();
-									_lock_calls_listMAP = false;
-								}
-								while(completed < count) {
-									if(this->items_flag[completed] != 0) {
-										++completed;
-										sem_trywait(&this->sem_items_ready);
-									} else {
-										vm_sem_wait(&this->sem_items_ready);
-									}
-								}
-								unsigned int wait_counter = 0;
-								while(this->active_threads_for_batch > 0) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-								while(sem_trywait(&this->sem_items_ready) == 0);
-							} else {
-								unsigned int wait_counter = 0;
-								while(this->active_threads_for_batch > 0) {
-									if(this->next_threads_completed == _next_threads_count &&
-									   _lock_calls_listMAP) {
-										calltable->unlock_calls_listMAP();
-										_lock_calls_listMAP = false;
-									}
-									if(completed < count &&
-									   this->items_flag[completed] != 0) {
-										packet_s_process *packetS = batch->batch[completed];
-										if(packetS->call || packetS->call_created) {
-											++completed;
-											wait_counter = 0;
-											continue;
-										}
-									}
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
+							if(_lock_calls_listMAP) {
+								this->wait_next_threads_completed(_next_threads_count);
+								calltable->unlock_calls_listMAP();
+								_lock_calls_listMAP = false;
 							}
 						} else {
 							if(_next_threads_count > 0) {
@@ -12400,19 +12130,7 @@ void *PreProcessPacket::outThreadFunction() {
 								}
 							}
 						}
-						if(!_process_only_in_next_threads) {
-							if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-								for(int i = 0; i < _next_threads_count; i++) {
-									vm_sem_wait(&this->next_threads[i].sem_done);
-								}
-							} else {
-								unsigned int wait_counter = 0;
-								while(this->active_threads_for_batch > 0) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-							}
-						}
+						this->wait_next_threads_done();
 						if(!_lock_calls_listMAP) {
 							calltable->lock_calls_listMAP();
 						}
@@ -12459,47 +12177,10 @@ void *PreProcessPacket::outThreadFunction() {
 								this->next_threads[i].next_data.skip = 1;
 							}
 							this->next_threads[i].next_data.batch = batch->batch;
-							this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-							this->next_threads[i].next_data.processing = 1;
-							if(opt_preprocess_packets_next_thread_sem_sync) {
-								sem_post(&this->next_threads[i].sem_sync);
-							} else {
-								this->next_threads[i].next_data.data_ready = 1;
-							}
+							VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 						}
-						if(_process_only_in_next_threads) {
-							if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-								while(completed < count) {
-									if(this->items_flag[completed] != 0) {
-										++completed;
-										sem_trywait(&this->sem_items_ready);
-									} else {
-										vm_sem_wait(&this->sem_items_ready);
-									}
-								}
-								unsigned int wait_counter = 0;
-								while(this->active_threads_for_batch > 0) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-								while(sem_trywait(&this->sem_items_ready) == 0);
-							} else {
-								unsigned int wait_counter = 0;
-								while(this->active_threads_for_batch > 0) {
-									if(completed < count &&
-									   this->items_flag[completed] != 0) {
-										packet_s_process *packetS = batch->batch[completed];
-										if(packetS->call || packetS->call_created) {
-											++completed;
-											wait_counter = 0;
-											continue;
-										}
-									}
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-							}
-						} else {
+						this->wake_next_start.notify_all();
+						if(!_process_only_in_next_threads) {
 							for(unsigned batch_index = 0;
 							    batch_index < count / (_next_threads_count + 1);
 							    batch_index++) {
@@ -12509,19 +12190,7 @@ void *PreProcessPacket::outThreadFunction() {
 								}
 							}
 						}
-						if(!_process_only_in_next_threads) {
-							if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-								for(int i = 0; i < _next_threads_count; i++) {
-									vm_sem_wait(&this->next_threads[i].sem_done);
-								}
-							} else {
-								unsigned int wait_counter = 0;
-								while(this->active_threads_for_batch > 0) {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-							}
-						}
+						this->wait_next_threads_done();
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 							if(sverb.sniffer_threads_ext > 1 && thread_data) {
 								thread_data->inc_packets_out(tm_caplen[batch_index]);
@@ -12580,7 +12249,6 @@ void *PreProcessPacket::outThreadFunction() {
 				u_int32_t last_time_s = count > 0 ? batch->batch[count - 1]->getTime_s() : 0;
 				nat_aliases_default.lock();
 				if(this->next_threads[0].thread_handle) {
-					unsigned completed = 0;
 					int _next_threads_count = this->next_threads_count;
 					bool _process_only_in_next_threads = _next_threads_count > 1;
 					int thread_index_modulo = _process_only_in_next_threads ? _next_threads_count : _next_threads_count + 1;
@@ -12609,50 +12277,10 @@ void *PreProcessPacket::outThreadFunction() {
 							this->next_threads[i].next_data.thread_index = i + 1;
 						}
 						this->next_threads[i].next_data.batch = batch->batch;
-						this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-						this->next_threads[i].next_data.processing = 1;
-						if(opt_preprocess_packets_next_thread_sem_sync) {
-							sem_post(&this->next_threads[i].sem_sync);
-						} else {
-							this->next_threads[i].next_data.data_ready = 1;
-						}
+						VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 					}
-					if(_process_only_in_next_threads) {
-						if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-							while(completed < count) {
-								if(this->items_flag[completed] != 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[completed]);
-									}
-									++completed;
-									sem_trywait(&this->sem_items_ready);
-								} else {
-									vm_sem_wait(&this->sem_items_ready);
-								}
-							}
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-							while(sem_trywait(&this->sem_items_ready) == 0);
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								if(completed < count &&
-								   this->items_flag[completed] != 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[completed]);
-									}
-									++completed;
-									wait_counter = 0;
-								} else {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-							}
-						}
-					} else {
+					this->wake_next_start.notify_all();
+					if(!_process_only_in_next_threads) {
 						if(_next_threads_count > 0) {
 							for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 								if(this->items_thread_index[batch_index] == 0) {
@@ -12671,17 +12299,10 @@ void *PreProcessPacket::outThreadFunction() {
 							}
 						}
 					}
-					if(!_process_only_in_next_threads) {
-						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-							for(int i = 0; i < _next_threads_count; i++) {
-								vm_sem_wait(&this->next_threads[i].sem_done);
-							}
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
+					this->wait_next_threads_done();
+					if(_process_only_in_next_threads && if_unlikely(sverb.sniffer_threads_ext > 1 && thread_data)) {
+						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 					}
 				} else {
@@ -12726,7 +12347,6 @@ void *PreProcessPacket::outThreadFunction() {
 				}
 				u_int32_t last_time_s = count > 0 ? batch->batch[count - 1]->getTime_s() : 0;
 				if(this->next_threads[0].thread_handle) {
-					unsigned completed = 0;
 					int _next_threads_count = this->next_threads_count;
 					bool _process_only_in_next_threads = _next_threads_count > 1;
 					int thread_index_modulo = _process_only_in_next_threads ? _next_threads_count : _next_threads_count + 1;
@@ -12749,50 +12369,10 @@ void *PreProcessPacket::outThreadFunction() {
 							this->next_threads[i].next_data.thread_index = i + 1;
 						}
 						this->next_threads[i].next_data.batch = batch->batch;
-						this->next_threads[i].next_data.signal_done = !_process_only_in_next_threads;
-						this->next_threads[i].next_data.processing = 1;
-						if(opt_preprocess_packets_next_thread_sem_sync) {
-							sem_post(&this->next_threads[i].sem_sync);
-						} else {
-							this->next_threads[i].next_data.data_ready = 1;
-						}
+						VM_ATOMIC_STORE_RELEASE(this->next_threads[i].next_data.processing, 1);
 					}
-					if(_process_only_in_next_threads) {
-						if(opt_preprocess_packets_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-							while(completed < count) {
-								if(this->items_flag[completed] != 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[completed]);
-									}
-									++completed;
-									sem_trywait(&this->sem_items_ready);
-								} else {
-									vm_sem_wait(&this->sem_items_ready);
-								}
-							}
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
-							while(sem_trywait(&this->sem_items_ready) == 0);
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								if(completed < count &&
-								   this->items_flag[completed] != 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[completed]);
-									}
-									++completed;
-									wait_counter = 0;
-								} else {
-									extern unsigned int opt_sip_batch_sync_usleep;
-									BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-								}
-							}
-						}
-					} else {
+					this->wake_next_start.notify_all();
+					if(!_process_only_in_next_threads) {
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 							if(this->items_thread_index[batch_index] == 0) {
 								if(sverb.sniffer_threads_ext > 1 && thread_data) {
@@ -12802,17 +12382,10 @@ void *PreProcessPacket::outThreadFunction() {
 							}
 						}
 					}
-					if(!_process_only_in_next_threads) {
-						if(opt_preprocess_packets_next_thread_sem_sync == 2) {
-							for(int i = 0; i < _next_threads_count; i++) {
-								vm_sem_wait(&this->next_threads[i].sem_done);
-							}
-						} else {
-							unsigned int wait_counter = 0;
-							while(this->active_threads_for_batch > 0) {
-								extern unsigned int opt_sip_batch_sync_usleep;
-								BATCH_SYNC_WAIT(opt_sip_batch_sync_usleep, &wait_counter);
-							}
+					this->wait_next_threads_done();
+					if(_process_only_in_next_threads && if_unlikely(sverb.sniffer_threads_ext > 1 && thread_data)) {
+						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 					}
 				} else {
@@ -13048,13 +12621,16 @@ void PreProcessPacket::createNextThread() {
 		return;
 	}
 	this->next_threads[this->next_threads_count].null();
-	this->next_threads[this->next_threads_count].sem_init();
 	arg_next_thread *arg = new FILE_LINE(0) arg_next_thread;
 	arg->preProcessPacket = this;
 	arg->next_thread_id = this->next_threads_count + 1;
-	vm_pthread_create(("pre process next - " + getNameTypeThread()).c_str(),
-			  &this->next_threads[this->next_threads_count].thread_handle, NULL, _PreProcessPacket_nextThreadFunction, arg, __FILE__, __LINE__);
-	while(!this->next_threads[this->next_threads_count].thread_id) {
+	if(vm_pthread_create(("pre process next - " + getNameTypeThread()).c_str(),
+			     &this->next_threads[this->next_threads_count].thread_handle, NULL, _PreProcessPacket_nextThreadFunction, arg, __FILE__, __LINE__) != 0) {
+		delete arg;
+		this->next_threads[this->next_threads_count].null();
+		return;
+	}
+	while(!VM_ATOMIC_LOAD_ACQUIRE(this->next_threads[this->next_threads_count].thread_id)) {
 		extern unsigned int opt_sip_batch_usleep;
 		if(opt_sip_batch_usleep) {
 			USLEEP(opt_sip_batch_usleep);
@@ -13071,12 +12647,9 @@ void PreProcessPacket::termNextThread() {
 		return;
 	}
 	__SYNC_DEC(this->next_threads_count);
-	this->next_threads[this->next_threads_count].terminate = true;
-	if(this->next_threads[this->next_threads_count].sem_sync_inited) {
-		sem_post(&this->next_threads[this->next_threads_count].sem_sync);
-	}
+	VM_ATOMIC_STORE_RELEASE(this->next_threads[this->next_threads_count].terminate, 1);
+	this->wake_next_start.notify_all();
 	pthread_join(this->next_threads[this->next_threads_count].thread_handle, NULL);
-	this->next_threads[this->next_threads_count].sem_term();
 	this->next_threads[this->next_threads_count].null();
 }
 
@@ -13246,12 +12819,13 @@ void PreProcessPacket::terminate() {
 	this->out_thread_handle = 0;
 	for(int i = 0; i < this->next_threads_count; i++) {
 		if(this->next_threads[i].thread_handle) {
-			this->next_threads[i].terminate = true;
-			if(this->next_threads[i].sem_sync_inited) {
-				sem_post(&this->next_threads[i].sem_sync);
-			}
+			VM_ATOMIC_STORE_RELEASE(this->next_threads[i].terminate, 1);
+		}
+	}
+	this->wake_next_start.notify_all();
+	for(int i = 0; i < this->next_threads_count; i++) {
+		if(this->next_threads[i].thread_handle) {
 			pthread_join(this->next_threads[i].thread_handle, NULL);
-			this->next_threads[i].sem_term();
 			this->next_threads[i].null();
 		}
 	}
@@ -14563,17 +14137,18 @@ ProcessRtpPacket::ProcessRtpPacket(eType type, int indexThread) {
 	this->process_rtp_packets_hash_next_threads = max(opt_process_rtp_packets_hash_next_thread, 0);
 	this->process_rtp_packets_hash_next_threads_mod = 0;
 	this->active_threads_for_batch = 0;
-	if(type == hash && opt_process_rtp_packets_hash_next_thread_sem_sync == 2) {
-		sem_init(&this->sem_items_ready, 0, 0);
-	}
 	if(type == hash && this->process_rtp_packets_hash_next_threads) {
 		for(int i = 0; i < this->process_rtp_packets_hash_next_threads; i++) {
-			this->hash_next_threads[i].sem_init();
 			arg_next_thread *arg = new FILE_LINE(26031) arg_next_thread;
 			arg->processRtpPacket = this;
 			arg->next_thread_id = i + 1;
-			vm_pthread_create("hash next",
-					  &this->hash_next_threads[i].thread_handle, NULL, _ProcessRtpPacket_nextThreadFunction, arg, __FILE__, __LINE__);
+			if(vm_pthread_create("hash next",
+					     &this->hash_next_threads[i].thread_handle, NULL, _ProcessRtpPacket_nextThreadFunction, arg, __FILE__, __LINE__) != 0) {
+				delete arg;
+				this->hash_next_threads[i].null();
+				this->process_rtp_packets_hash_next_threads = i;
+				break;
+			}
 		}
 	}
 	this->calls = 0;
@@ -14604,10 +14179,6 @@ ProcessRtpPacket::~ProcessRtpPacket() {
 		delete this->qring[i];
 	}
 	delete [] this->qring;
-	extern int opt_process_rtp_packets_hash_next_thread_sem_sync;
-	if(type == hash && opt_process_rtp_packets_hash_next_thread_sem_sync == 2) {
-		sem_destroy(&this->sem_items_ready);
-	}
 	delete [] this->hash_find_flag;
 }
 
@@ -15336,7 +14907,6 @@ inline void ProcessRtpPacket::find_hash_finalize(packet_s_process_0 *packetS, un
 	}
 }
 
-template<bool SemConsumeMode>
 inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets, unsigned range_begin, unsigned range_end,
 					      unsigned *counters, u_int16_t stack_queue_index,
 					      bool enable_dtls_with_lock, bool enable_dtls_lockless,
@@ -15508,9 +15078,6 @@ inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets
 			unsigned batch_index = mb_base + k;
 			if(if_unlikely(items[k].mode == 0)) {
 				this->hash_find_flag[batch_index] = -2;
-				if(SemConsumeMode) {
-					sem_post(&this->sem_items_ready);
-				}
 				continue;
 			}
 			packet_s_process_0 *packetS = items[k].packetS;
@@ -15608,89 +15175,67 @@ inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets
 				PACKET_S_PROCESS_PUSH_TO_STACK(&packetS, stack_queue_index, batch_unlock);
 				this->hash_find_flag[batch_index] = -1;
 			}
-			if(SemConsumeMode) {
-				sem_post(&this->sem_items_ready);
-			}
 		}
 	}
 }
 
 void *ProcessRtpPacket::nextThreadFunction(int next_thread_index_plus) {
 	unsigned int tid = get_unix_tid();
-	this->hash_next_threads[next_thread_index_plus - 1].thread_id = tid;
-	syslog(LOG_NOTICE, "start ProcessRtpPacket next thread %s/%i", this->type == hash ? "hash" : "distribute", this->hash_next_threads[next_thread_index_plus - 1].thread_id);
+	s_hash_next_thread *hash_thread = &this->hash_next_threads[next_thread_index_plus - 1];
+	VM_ATOMIC_STORE_RELEASE(hash_thread->thread_id, tid);
+	syslog(LOG_NOTICE, "start ProcessRtpPacket next thread %s/%i", this->type == hash ? "hash" : "distribute", hash_thread->thread_id);
 	extern string opt_sched_pol_rtp_prep;
 	pthread_set_priority(opt_sched_pol_rtp_prep);
-	unsigned int usleepCounter = 0;
-	s_hash_next_thread *hash_thread = &this->hash_next_threads[next_thread_index_plus - 1];
 	s_hash_thread_data *hash_thread_data = &hash_thread->hash_data;
-	while(!hash_thread->terminate) {
-		if(opt_process_rtp_packets_hash_next_thread_sem_sync) {
-			if(vm_sem_wait(&hash_thread->sem_sync) != 0) {
-				continue;
+	while(!VM_ATOMIC_LOAD_ACQUIRE(hash_thread->terminate) || VM_ATOMIC_LOAD_ACQUIRE(hash_thread_data->processing)) {
+		if(!VM_ATOMIC_LOAD_ACQUIRE(hash_thread_data->processing)) {
+			for(int sp = 0; sp < 16 && !VM_ATOMIC_LOAD_ACQUIRE(hash_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(hash_thread->terminate); sp++) {
+				__ASM_PAUSE;
 			}
-		} else {
-			while(!hash_thread_data->data_ready && !hash_thread->terminate) {
-				extern unsigned int opt_rtp_batch_usleep;
-				if(opt_rtp_batch_usleep) {
-					USLEEP(opt_rtp_batch_usleep);
+			while(!VM_ATOMIC_LOAD_ACQUIRE(hash_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(hash_thread->terminate)) {
+				uint32_t wake_tok = this->wake_next_start.prepare_sleep();
+				if(!VM_ATOMIC_LOAD_ACQUIRE(hash_thread_data->processing) && !VM_ATOMIC_LOAD_ACQUIRE(hash_thread->terminate)) {
+					this->wake_next_start.sleep_if_marked(wake_tok, 50000U);
 				} else {
-					__ASM_PAUSE;
+					this->wake_next_start.cancel_sleep();
 				}
 			}
-			hash_thread_data->data_ready = 0;
 		}
-		if(hash_thread->terminate && !hash_thread_data->processing) {
+		if(VM_ATOMIC_LOAD_ACQUIRE(hash_thread->terminate) && !VM_ATOMIC_LOAD_ACQUIRE(hash_thread_data->processing)) {
 			break;
 		}
-		if(hash_thread_data->processing && hash_thread_data->batch) {
-			unsigned batch_index_start = hash_thread_data->start;
-			unsigned batch_index_end = hash_thread_data->end;
-			unsigned batch_index_skip = hash_thread_data->skip;
-			bool ENABLE_DTLS_QUEUE_WITH_LOCK_ = ENABLE_DTLS_QUEUE_WITH_LOCK;
-			bool ENABLE_DTLS_QUEUE_LOCKLESS_ = ENABLE_DTLS_QUEUE_LOCKLESS;
-			bool do_signal_done = hash_thread_data->signal_done;
-			bool sem_consume_mode = opt_process_rtp_packets_hash_next_thread_sem_sync == 2 && batch_index_skip > 1 && opt_use_sem_items_ready && !do_signal_done;
-			sBatchBlockUnlock batch_unlock;
-			const int rw_slot = next_thread_index_plus;
-			packet_s_process_0 **batch_packets = hash_thread_data->batch->batch;
-			u_int16_t stack_queue_index = 30 + next_thread_index_plus - 1;
-			unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
-			for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
-			    chunk_base < batch_index_end;
-			    chunk_base += batch_index_skip * chunk_size) {
-				unsigned chunk_end = chunk_base + chunk_size;
-				if(chunk_end > batch_index_end) {
-					chunk_end = batch_index_end;
+		if(VM_ATOMIC_LOAD_ACQUIRE(hash_thread_data->processing)) {
+			if(hash_thread_data->batch) {
+				unsigned batch_index_start = hash_thread_data->start;
+				unsigned batch_index_end = hash_thread_data->end;
+				unsigned batch_index_skip = hash_thread_data->skip;
+				bool ENABLE_DTLS_QUEUE_WITH_LOCK_ = ENABLE_DTLS_QUEUE_WITH_LOCK;
+				bool ENABLE_DTLS_QUEUE_LOCKLESS_ = ENABLE_DTLS_QUEUE_LOCKLESS;
+				sBatchBlockUnlock batch_unlock;
+				const int rw_slot = next_thread_index_plus;
+				packet_s_process_0 **batch_packets = hash_thread_data->batch->batch;
+				u_int16_t stack_queue_index = 30 + next_thread_index_plus - 1;
+				unsigned chunk_size = batch_chunk_size(batch_index_start, batch_index_end, batch_index_skip, 16u);
+				for(unsigned chunk_base = batch_chunk_base(batch_index_start, batch_index_skip, chunk_size);
+				    chunk_base < batch_index_end;
+				    chunk_base += batch_index_skip * chunk_size) {
+					unsigned chunk_end = chunk_base + chunk_size;
+					if(chunk_end > batch_index_end) {
+						chunk_end = batch_index_end;
+					}
+					calltable->lock_calls_hash_read_slot(rw_slot);
+					this->find_hash_range(batch_packets, chunk_base, chunk_end,
+							      hash_thread_data->counters, stack_queue_index,
+							      ENABLE_DTLS_QUEUE_WITH_LOCK_, ENABLE_DTLS_QUEUE_LOCKLESS_,
+							      &batch_unlock);
+					calltable->unlock_calls_hash_read_slot(rw_slot);
 				}
-				calltable->lock_calls_hash_read_slot(rw_slot);
-				if(if_unlikely(sem_consume_mode)) {
-					this->find_hash_range<true>(batch_packets, chunk_base, chunk_end,
-								    hash_thread_data->counters, stack_queue_index,
-								    ENABLE_DTLS_QUEUE_WITH_LOCK_, ENABLE_DTLS_QUEUE_LOCKLESS_,
-								    &batch_unlock);
-				} else {
-					this->find_hash_range<false>(batch_packets, chunk_base, chunk_end,
-								     hash_thread_data->counters, stack_queue_index,
-								     ENABLE_DTLS_QUEUE_WITH_LOCK_, ENABLE_DTLS_QUEUE_LOCKLESS_,
-								     &batch_unlock);
-				}
-				calltable->unlock_calls_hash_read_slot(rw_slot);
+				batch_unlock.flush();
 			}
-			batch_unlock.flush();
-			hash_thread_data->processing = 0;
-			__SYNC_DEC(this->active_threads_for_batch);
-			if(opt_process_rtp_packets_hash_next_thread_sem_sync == 2 && hash_thread->sem_done_inited &&
-			   do_signal_done) {
-				sem_post(&hash_thread->sem_done);
-			}
-			usleepCounter = 0;
-		} else {
-			extern unsigned int opt_rtp_batch_usleep;
-			if(opt_rtp_batch_usleep) {
-				USLEEP_C(opt_rtp_batch_usleep, usleepCounter++);
-			} else {
-				__ASM_PAUSE;
+			hash_thread_data->batch = NULL;
+			VM_ATOMIC_STORE_RELEASE(hash_thread_data->processing, 0);
+			if(__sync_sub_and_fetch(&this->active_threads_for_batch, 1) == 0) {
+				this->wake_next_done.notify();
 			}
 		}
 	}
@@ -15705,7 +15250,7 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 		}
 		int _process_rtp_packets_hash_next_threads = this->process_rtp_packets_hash_next_threads;
 		int _process_rtp_packets_distribute_threads_use = process_rtp_packets_distribute_threads_use;
-		int _find_hash_only_in_next_threads = opt_process_rtp_packets_hash_next_thread_sem_sync >= 1 && _process_rtp_packets_hash_next_threads > 1;
+		int _find_hash_only_in_next_threads = _process_rtp_packets_hash_next_threads > 1;
 		unsigned batch_index_distribute = 0;
 		memset((void*)this->hash_find_flag, 0, count * sizeof(this->hash_find_flag[0]));
 		if(ENABLE_DTLS_QUEUE_LOCKLESS) {
@@ -15739,59 +15284,11 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 					this->hash_next_threads[i].hash_data.skip = 1;
 				}
 				this->hash_next_threads[i].hash_data.batch = batch;
-				this->hash_next_threads[i].hash_data.signal_done = !_find_hash_only_in_next_threads;
-				this->hash_next_threads[i].hash_data.processing = 1;
-				if(opt_process_rtp_packets_hash_next_thread_sem_sync) {
-					sem_post(&this->hash_next_threads[i].sem_sync);
-				} else {
-					this->hash_next_threads[i].hash_data.data_ready = 1;
-				}
+				VM_ATOMIC_STORE_RELEASE(this->hash_next_threads[i].hash_data.processing, 1);
 			}
+			this->wake_next_start.notify_all();
 			if(_find_hash_only_in_next_threads) {
-				if(opt_process_rtp_packets_hash_next_thread_sem_sync == 2 && opt_use_sem_items_ready) {
-					while(batch_index_distribute < count) {
-						if(this->hash_find_flag[batch_index_distribute] != 0) {
-							packet_s_process_0 *packetS = batch->batch[batch_index_distribute];
-							batch->batch[batch_index_distribute] = NULL;
-							if(this->hash_find_flag[batch_index_distribute] == 1) {
-								if(sverb.sniffer_threads_ext > 1 && thread_data) {
-									thread_data->inc_packets_out(packetS->header_pt->caplen);
-								}
-								this->rtp_packet_distr(packetS, _process_rtp_packets_distribute_threads_use);
-							}
-							++batch_index_distribute;
-							sem_trywait(&this->sem_items_ready);
-						} else {
-							vm_sem_wait(&this->sem_items_ready);
-						}
-					}
-					unsigned int wait_counter = 0;
-					while(this->active_threads_for_batch > 0) {
-						extern unsigned int opt_rtp_batch_usleep;
-						BATCH_SYNC_WAIT(opt_rtp_batch_usleep, &wait_counter);
-					}
-					while(sem_trywait(&this->sem_items_ready) == 0);
-				} else {
-					unsigned int wait_counter = 0;
-					while(this->active_threads_for_batch > 0) {
-						if(batch_index_distribute < count &&
-						   this->hash_find_flag[batch_index_distribute] != 0) {
-							packet_s_process_0 *packetS = batch->batch[batch_index_distribute];
-							batch->batch[batch_index_distribute] = NULL;
-							if(this->hash_find_flag[batch_index_distribute] == 1) {
-								if(sverb.sniffer_threads_ext > 1 && thread_data) {
-									thread_data->inc_packets_out(packetS->header_pt->caplen);
-								}
-								this->rtp_packet_distr(packetS, _process_rtp_packets_distribute_threads_use);
-							}
-							++batch_index_distribute;
-							wait_counter = 0;
-						} else {
-							extern unsigned int opt_rtp_batch_usleep;
-							BATCH_SYNC_WAIT(opt_rtp_batch_usleep, &wait_counter);
-						}
-					}
-				}
+				this->wait_next_threads_done();
 				for(int i = 0; i < _process_rtp_packets_hash_next_threads; i++) {
 					counter_rtp_packets[0] += this->hash_next_threads[i].hash_data.counters[0];
 					counter_rtp_packets[1] += this->hash_next_threads[i].hash_data.counters[1];
@@ -15806,23 +15303,13 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 					unsigned chunk_end = chunk_base + 64u;
 					if(chunk_end > main_end) chunk_end = main_end;
 					calltable->lock_calls_hash_read_slot(0);
-					this->find_hash_range<false>(batch->batch, chunk_base, chunk_end,
-								     rtp_counters, 5, ENABLE_DTLS_QUEUE_WITH_LOCK_, ENABLE_DTLS_QUEUE_LOCKLESS_,
-								     &batch_unlock);
+					this->find_hash_range(batch->batch, chunk_base, chunk_end,
+							      rtp_counters, 5, ENABLE_DTLS_QUEUE_WITH_LOCK_, ENABLE_DTLS_QUEUE_LOCKLESS_,
+							      &batch_unlock);
 					calltable->unlock_calls_hash_read_slot(0);
 				}
 				batch_unlock.flush();
-				if(opt_process_rtp_packets_hash_next_thread_sem_sync == 2) {
-					for(int i = 0; i < _process_rtp_packets_hash_next_threads; i++) {
-						vm_sem_wait(&this->hash_next_threads[i].sem_done);
-					}
-				} else {
-					unsigned int wait_counter = 0;
-					while(this->active_threads_for_batch > 0) {
-						extern unsigned int opt_rtp_batch_usleep;
-						BATCH_SYNC_WAIT(opt_rtp_batch_usleep, &wait_counter);
-					}
-				}
+				this->wait_next_threads_done();
 				counter_rtp_packets[0] += rtp_counters[0];
 				counter_rtp_packets[1] += rtp_counters[1];
 				for(int i = 0; i < _process_rtp_packets_hash_next_threads; i++) {
@@ -15839,9 +15326,9 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 				unsigned chunk_end = chunk_base + 64u;
 				if(chunk_end > count) chunk_end = count;
 				calltable->lock_calls_hash_read_slot(0);
-				this->find_hash_range<false>(batch->batch, chunk_base, chunk_end,
-							     rtp_counters, 5, ENABLE_DTLS_QUEUE_WITH_LOCK_, ENABLE_DTLS_QUEUE_LOCKLESS_,
-							     &batch_unlock);
+				this->find_hash_range(batch->batch, chunk_base, chunk_end,
+						      rtp_counters, 5, ENABLE_DTLS_QUEUE_WITH_LOCK_, ENABLE_DTLS_QUEUE_LOCKLESS_,
+						      &batch_unlock);
 				calltable->unlock_calls_hash_read_slot(0);
 			}
 			batch_unlock.flush();
@@ -16066,13 +15553,16 @@ void ProcessRtpPacket::createNextHashThread() {
 		return;
 	}
 	this->hash_next_threads[this->process_rtp_packets_hash_next_threads].null();
-	this->hash_next_threads[this->process_rtp_packets_hash_next_threads].sem_init();
 	arg_next_thread *arg = new FILE_LINE(0) arg_next_thread;
 	arg->processRtpPacket = this;
 	arg->next_thread_id = this->process_rtp_packets_hash_next_threads + 1;
-	vm_pthread_create("hash next",
-			  &this->hash_next_threads[this->process_rtp_packets_hash_next_threads].thread_handle, NULL, _ProcessRtpPacket_nextThreadFunction, arg, __FILE__, __LINE__);
-	while(!this->hash_next_threads[this->process_rtp_packets_hash_next_threads].thread_id) {
+	if(vm_pthread_create("hash next",
+			     &this->hash_next_threads[this->process_rtp_packets_hash_next_threads].thread_handle, NULL, _ProcessRtpPacket_nextThreadFunction, arg, __FILE__, __LINE__) != 0) {
+		delete arg;
+		this->hash_next_threads[this->process_rtp_packets_hash_next_threads].null();
+		return;
+	}
+	while(!VM_ATOMIC_LOAD_ACQUIRE(this->hash_next_threads[this->process_rtp_packets_hash_next_threads].thread_id)) {
 		extern unsigned int opt_rtp_batch_usleep;
 		if(opt_rtp_batch_usleep) {
 			USLEEP(opt_rtp_batch_usleep);
@@ -16089,12 +15579,9 @@ void ProcessRtpPacket::termNextHashThread() {
 		return;
 	}
 	__SYNC_DEC(this->process_rtp_packets_hash_next_threads);
-	this->hash_next_threads[this->process_rtp_packets_hash_next_threads].terminate = true;
-	if(this->hash_next_threads[this->process_rtp_packets_hash_next_threads].sem_sync_inited) {
-		sem_post(&this->hash_next_threads[this->process_rtp_packets_hash_next_threads].sem_sync);
-	}
+	VM_ATOMIC_STORE_RELEASE(this->hash_next_threads[this->process_rtp_packets_hash_next_threads].terminate, 1);
+	this->wake_next_start.notify_all();
 	pthread_join(this->hash_next_threads[this->process_rtp_packets_hash_next_threads].thread_handle, NULL);
-	this->hash_next_threads[this->process_rtp_packets_hash_next_threads].sem_term();
 	this->hash_next_threads[this->process_rtp_packets_hash_next_threads].null();
 }
 
@@ -16141,12 +15628,13 @@ void ProcessRtpPacket::terminate() {
 	}
 	for(int i = 0; i < this->process_rtp_packets_hash_next_threads; i++) {
 		if(this->hash_next_threads[i].thread_handle) {
-			this->hash_next_threads[i].terminate = true;
-			if(this->hash_next_threads[i].sem_sync_inited) {
-				sem_post(&this->hash_next_threads[i].sem_sync);
-			}
+			VM_ATOMIC_STORE_RELEASE(this->hash_next_threads[i].terminate, 1);
+		}
+	}
+	this->wake_next_start.notify_all();
+	for(int i = 0; i < this->process_rtp_packets_hash_next_threads; i++) {
+		if(this->hash_next_threads[i].thread_handle) {
 			pthread_join(this->hash_next_threads[i].thread_handle, NULL);
-			this->hash_next_threads[i].sem_term();
 			this->hash_next_threads[i].null();
 		}
 	}

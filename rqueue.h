@@ -272,7 +272,7 @@ public:
 			wake_filled.cancel_sleep();
 			return(0);
 		}
-		return(usleep(timeout_us, counter, __FILE__, __LINE__, NULL));
+		return(usleep(timeout_us, counter, __FILE__, __LINE__));
 	}
 	unsigned int wait_for_free(unsigned int timeout_us, unsigned int counter = (unsigned int)-1) {
 		if(useSemSync) {
@@ -291,7 +291,7 @@ public:
 			wake_free.cancel_sleep();
 			return(0);
 		}
-		return(usleep(timeout_us, counter, __FILE__, __LINE__, NULL));
+		return(usleep(timeout_us, counter, __FILE__, __LINE__));
 	}
 	void wake_all() {
 		wake_free.notify_all();
