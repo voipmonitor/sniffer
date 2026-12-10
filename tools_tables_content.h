@@ -46,17 +46,7 @@ struct sDbString {
 	void setZeroTerm() {
 		*((char*)begin + offset + length) = 0;
 	}
-	void setNextData() {
-		const char *p = begin + offset;
-		flags = *p - '0';
-		if(*(p + 1) == ':') {
-			str = p + 2;
-		} else {
-			str = NULL;
-		}
-		cb_id = 0;
-		ai_id = 0;
-	}
+	void setNextData();
 	void setStr() {
 		str = begin + offset;
 	}
@@ -86,8 +76,8 @@ struct sDbString {
 		}
 		return(strncmp(s1.begin + s1.offset, s2.begin + s2.offset, s1.length) < 0);
 	}
-	void substCB(class cSqlDbData *dbData, list<string> *cb_inserts);
-	void substAI(class cSqlDbData *dbData, u_int64_t *ai_id, const char *table_name);
+	void substCB(class cSqlDbData *dbData, list<string> *cb_inserts, class SqlDb *sqlDb = NULL);
+	bool substAI(class cSqlDbData *dbData, u_int64_t *ai_id, const char *table_name, class SqlDb *sqlDb = NULL);
 };
 
 class cDbStrings {
@@ -117,8 +107,8 @@ public:
 	int findIndex(string &str) {
 		return(findIndex(str.c_str(), str.length()));
 	}
-	void substCB(class cSqlDbData *dbData, list<string> *cb_inserts);
-	void substAI(class cSqlDbData *dbData, u_int64_t *ai_id, const char *table_name);
+	void substCB(class cSqlDbData *dbData, list<string> *cb_inserts, class SqlDb *sqlDb = NULL);
+	bool substAI(class cSqlDbData *dbData, u_int64_t *ai_id, const char *table_name, class SqlDb *sqlDb = NULL);
 	string implodeInsertColumns();
 	string implodeInsertValues(const char *table, cDbStrings *header, class SqlDb *sqlDb);
 	void print();
@@ -282,8 +272,14 @@ public:
 			content = NULL;
 		}
 		void destroy() {
-			if(items) delete items;
-			if(content) delete [] content;
+			if(items) {
+				delete items;
+				items = NULL;
+			}
+			if(content) {
+				delete [] content;
+				content = NULL;
+			}
 		}
 		cDbStrings *items;
 		const char *content;
@@ -294,8 +290,14 @@ public:
 			content = NULL;
 		}
 		void destroy() {
-			if(items) delete items;
-			if(content) delete [] content;
+			if(items) {
+				delete items;
+				items = NULL;
+			}
+			if(content) {
+				delete [] content;
+				content = NULL;
+			}
 		}
 		cDbStrings *items;
 		const char *content;
@@ -305,8 +307,8 @@ public:
 	~cDbTableContent();
 	void addHeader(const char *source);
 	void addRow(const char *source);
-	void substCB(class cSqlDbData *dbData, list<string> *cb_inserts);
-	void substAI(class cSqlDbData *dbData, u_int64_t *ai_id);
+	void substCB(class cSqlDbData *dbData, list<string> *cb_inserts, class SqlDb *sqlDb = NULL);
+	bool substAI(class cSqlDbData *dbData, u_int64_t *ai_id, class SqlDb *sqlDb = NULL);
 	string insertQuery(SqlDb *sqlDb);
 	sColumnValues *getColumnValues(int columnIndex, eColumnValues type) {
 		if(columnIndex >= 0 && columnIndex < (int)values_cache.size()) {
@@ -347,8 +349,8 @@ public:
 		return(columnSlot->table ? columnSlot->table->getColumnValues(columnSlot->columnIndex, type) : NULL);
 	}
 	void addCsvRow(const char *source);
-	void substCB(class cSqlDbData *dbData, list<string> *cb_inserts);
-	void substAI(class cSqlDbData *dbData, u_int64_t *ai_id);
+	void substCB(class cSqlDbData *dbData, list<string> *cb_inserts, class SqlDb *sqlDb = NULL);
+	bool substAI(class cSqlDbData *dbData, u_int64_t *ai_id, class SqlDb *sqlDb = NULL);
 	string getMainTable();
 	void insertQuery(list<string> *dst, SqlDb *sqlDb);
 	sDbString *findColumn(const char *table, const char *column, unsigned rowIndex, int *columnIndex);

@@ -45,8 +45,8 @@ struct vm_pthread_struct {
 void *vm_pthread_create_start_routine(void *arg) {
 	vm_pthread_struct thread_data = *(vm_pthread_struct*)arg;
 	delete (vm_pthread_struct*)arg;
-	int tid = get_unix_tid();
 	#ifdef CLOUD_ROUTER_CLIENT
+	int tid = get_unix_tid();
 	pthread_t thread = pthread_self();
 	#ifndef __i686__
 	extern bool opt_use_thread_setname;
@@ -1015,10 +1015,10 @@ JsonExport::JsonExport() {
 }
 
 JsonExport::~JsonExport() {
-	while(items.size()) {
-		delete (*items.begin());
-		items.erase(items.begin());
+	for(size_t i = 0; i < items.size(); i++) {
+		delete items[i];
 	}
+	items.clear();
 }
 
 string JsonExport::getJson(JsonExport */*parent*/) {
@@ -1870,12 +1870,25 @@ std::vector<std::string> split(const std::string &s, char delim) {
 }
 
 std::vector<std::string> &split(const char *s, const char *delim, std::vector<std::string> &elems, bool enableTrim, bool useEmptyItems) {
-	char *p = (char*)s;
-	int delim_length = strlen(delim);
+	if(!s) {
+		return elems;
+	}
+	const char *p = s;
+	size_t delim_length = delim ? strlen(delim) : 0;
+	if(!delim_length) {
+		string elem(p);
+		if(enableTrim) {
+			trim(elem);
+		}
+		if(useEmptyItems || elem.length()) {
+			elems.push_back(elem);
+		}
+		return elems;
+	}
 	while(p) {
-		char *next_delim = strstr(p, delim);
+		const char *next_delim = strstr(p, delim);
 		string elem = next_delim ?
-			       std::string(p).substr(0, next_delim - p) :
+			       std::string(p, (size_t)(next_delim - p)) :
 			       std::string(p);
 		if(enableTrim) {
 			trim(elem);
@@ -1904,11 +1917,11 @@ std::vector<std::string> split(const char *s, std::vector<std::string> delim, bo
 	for(size_t i = 0; i < delim.size(); i++) {
 		if(delim[i].empty()) continue; 
 		vector<std::string> _elems;
+		_elems.reserve(elems.size());
 		for(size_t j = 0; j < elems.size(); j++) {
-			vector<std::string> __elems = split(elems[j].c_str(), delim[i].c_str(), enableTrim, useEmptyItems);
-			_elems.insert(_elems.end(), __elems.begin(), __elems.end());
+			split(elems[j].c_str(), delim[i].c_str(), _elems, enableTrim, useEmptyItems);
 		}
-		elems = _elems;
+		elems.swap(_elems);
 	}
 	return(elems);
 }
@@ -3924,6 +3937,7 @@ cDbCalls::cDbCalls(unsigned max_calls, unsigned max_age_calls) {
 
 void cDbCalls::push(const char *callid, u_int64_t calldate, int32_t sensor_id, bool exists_rtp) {
 	sDbCall dbCall;
+	dbCall.id = 0;
 	dbCall.callid = callid;
 	dbCall.calldate = calldate;
 	dbCall.sensor_id = sensor_id;
@@ -3938,12 +3952,13 @@ void cDbCalls::push(sDbCall *dbCall) {
 
 void cDbCalls::pop() {
 	u_int64_t time_s = getTimeS_rdtsc();
-	while(calls_queue.size() > max_calls ||
-	      calls_queue.front().calldate / 1000000ull + max_age_calls < time_s) {
+	while(!calls_queue.empty() &&
+	      (calls_queue.size() > max_calls ||
+	       calls_queue.front().calldate / 1000000ull + max_age_calls < time_s)) {
 		sDbCall call = calls_queue.front();
 		calls_queue.pop();
 		map<string, sDbCallInfo>::iterator iter = calls_map.find(call.callid);
-		if(iter != calls_map.end()) {
+		if(iter != calls_map.end() && iter->second.id == call.id && iter->second == call) {
 			/*
 			cout << "pop callid " << call.callid << endl;
 			*/

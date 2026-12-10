@@ -963,6 +963,8 @@ public:
 	}
 	int multi_on();
 	int multi_off();
+	int getDbVersion();
+	string getDbVersionString();
 	int getDbMajorVersion();
 	int getDbMinorVersion(int minorLevel  = 0);
 	string getDbName();
@@ -993,7 +995,11 @@ public:
 	string getOptimalCompressType_mysql(bool memoryEngine, bool useCache);
 	string getOptimalCompressType_mariadb(bool memoryEngine, bool useCache);
 	bool testCreateTable(bool memoryEngine, const char *compressType);
+	bool setMariaDbCompressionAlgorithm(const string &algorithm, bool *accessDenied = NULL);
 	void setSelectedCompressType(bool memoryEngine, const char *type, const char *subtype = NULL);
+	void setPrimaryDb(bool isPrimaryDb = true) {
+		this->isPrimaryDb = isPrimaryDb;
+	}
 private:
 	struct sMaxIdSrcSeen {
 		u_int64_t maxId;
@@ -1011,12 +1017,15 @@ private:
 	string dbVersion;
 	static string dbVersion_static;
 	static volatile int dbVersion_static_sync;
+	bool isPrimaryDb;
 	string dbDatadir;
 	unsigned long mysqlThreadId;
 	string selectedCompressType;
 	string selectedCompressSubtype;
+	bool selectedCompressType_set;
 	string selectedCompressType_memoryEngine;
 	string selectedCompressSubtype_memoryEngine;
+	bool selectedCompressType_memoryEngine_set;
 	static bool connect_options_ok;
 	static int configCompressTypeState;
 	static int configCompressTypeState_memoryEngine;
@@ -1801,6 +1810,7 @@ public:
 	static void *_checkIdCdrChildTables(void *arg);
 public:
 	bool check;
+	bool _runInThread;
 	static volatile int in_progress;
 };
 

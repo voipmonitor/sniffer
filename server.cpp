@@ -249,10 +249,108 @@ string *sSnifferServerServices::get_rchs_query() {
 }
 
 
+cSnifferSharedRsaKey::cSnifferSharedRsaKey() {
+	_sync_lock = 0;
+	last_rotation_s = 0;
+	rotating = false;
+	stopped = false;
+	active_callers = 0;
+}
+
+cSnifferSharedRsaKey::~cSnifferSharedRsaKey() {
+	lock();
+	stopped = true;
+	while(active_callers > 0) {
+		unlock();
+		USLEEP(1000);
+		lock();
+	}
+	current_key.clear();
+	unlock();
+}
+
+void cSnifferSharedRsaKey::stop() {
+	lock();
+	stopped = true;
+	unlock();
+}
+
+bool cSnifferSharedRsaKey::tryEnter() {
+	lock();
+	if(stopped) {
+		unlock();
+		return(false);
+	}
+	++active_callers;
+	unlock();
+	return(true);
+}
+
+void cSnifferSharedRsaKey::assignToEntered(cSocketBlock *sock, unsigned keylen, int rotation_s) {
+	bool do_generate = false;
+	lock();
+	while(!stopped && !current_key.isSetKeys() && rotating) {
+		unlock();
+		USLEEP(1000);
+		lock();
+	}
+	if(!stopped) {
+		u_int64_t now_s = getTimeS_rdtsc();
+		if(current_key.isSetKeys()) {
+			if(now_s + 5 < last_rotation_s) {
+				last_rotation_s = now_s;
+			}
+			if(!rotating && now_s >= last_rotation_s && (now_s - last_rotation_s) >= (u_int64_t)rotation_s) {
+				rotating = true;
+				do_generate = true;
+			} else {
+				sock->set_rsa_keys(current_key);
+			}
+		} else if(!rotating) {
+			rotating = true;
+			do_generate = true;
+		}
+	}
+	if(!do_generate) {
+		--active_callers;
+		unlock();
+		return;
+	}
+	unlock();
+
+	cRsa new_key;
+	new_key.generate_keys(keylen);
+
+	lock();
+	if(!stopped) {
+		if(new_key.isSetKeys()) {
+			current_key = new_key;
+			last_rotation_s = getTimeS_rdtsc();
+		}
+		if(current_key.isSetKeys()) {
+			sock->set_rsa_keys(current_key);
+		}
+	}
+	rotating = false;
+	--active_callers;
+	unlock();
+}
+
+
+static volatile int sniffer_server_connection_threads_sync = 0;
+
+void cSnifferServer::lock_connection_threads() {
+	__SYNC_LOCK(sniffer_server_connection_threads_sync);
+}
+
+void cSnifferServer::unlock_connection_threads() {
+	__SYNC_UNLOCK(sniffer_server_connection_threads_sync);
+}
+
 cSnifferServer::cSnifferServer() {
 	sqlStore = NULL;
 	terminate = false;
-	connection_threads_sync = 0;
+	active_server_ops = 0;
 	for(int i = 0; i < 2; i++) {
 		sql_queue_size_size[i] = 0;
 		sql_queue_size_time_ms[i] = 0;
@@ -261,13 +359,37 @@ cSnifferServer::cSnifferServer() {
 
 cSnifferServer::~cSnifferServer() {
 	terminate = true;
+	listen_stop_all();
+	shared_rsa_key_2048.stop();
+	shared_rsa_key_4096.stop();
 	terminateSocketInConnectionThreads();
 	unsigned counter = 0;
-	while(existConnectionThread() && counter < 100 && is_terminating() < 2) {
+	unsigned max_wait = is_terminating() >= 2 ? 20 : 100;
+	while(existConnectionThread() && counter < max_wait) {
 		USLEEP(100000);
 		++counter;
 	}
-	cancelConnectionThreads();
+	lock_connection_threads();
+	size_t remaining = connection_threads.size();
+	for(map<cSnifferServerConnection*, bool>::iterator iter = connection_threads.begin(); iter != connection_threads.end(); iter++) {
+		iter->first->doTerminate();
+		iter->first->setTerminateSocket();
+		iter->first->server = NULL;
+	}
+	connection_threads.clear();
+	unlock_connection_threads();
+	while(true) {
+		lock_connection_threads();
+		unsigned ops = active_server_ops;
+		unlock_connection_threads();
+		if(ops == 0) {
+			break;
+		}
+		USLEEP(1000);
+	}
+	if(remaining) {
+		syslog(LOG_WARNING, "cSnifferServer: %zu connection thread(s) still active on shutdown", remaining);
+	}
 }
 
 void cSnifferServer::setSqlStore(MySqlStore *sqlStore) {
@@ -288,7 +410,7 @@ int cSnifferServer::findMinStoreId2(int id_main) {
 
 unsigned int cSnifferServer::sql_queue_size(bool redirect) {
 	while(!sqlStore) {
-		if(is_terminating()) {
+		if(is_terminating() || terminate) {
 			return(0);
 		}
 		USLEEP(1000);
@@ -307,10 +429,17 @@ unsigned int cSnifferServer::sql_queue_size(bool redirect) {
  
 void cSnifferServer::createConnection(cSocket *socket) {
 	if(is_terminating() || terminate) {
+		if(socket) {
+			socket->close();
+			delete socket;
+		}
 		return;
 	}
 	cSnifferServerConnection *connection = new FILE_LINE(0) cSnifferServerConnection(socket, this);
-	connection->connection_start();
+	registerConnectionThread(connection);
+	if(!connection->connection_start()) {
+		delete connection;
+	}
 }
 
 void cSnifferServer::registerConnectionThread(class cSnifferServerConnection *connectionThread) {
@@ -319,10 +448,11 @@ void cSnifferServer::registerConnectionThread(class cSnifferServerConnection *co
 	unlock_connection_threads();
 }
 
-void cSnifferServer::unregisterConnectionThread(class cSnifferServerConnection *connectionThread) {
+void cSnifferServer::unregisterConnection(class cSnifferServerConnection *connectionThread) {
 	lock_connection_threads();
-	if(connection_threads.find(connectionThread) != connection_threads.end()) {
-		connection_threads.erase(connectionThread);
+	if(connectionThread->server) {
+		connectionThread->server->connection_threads.erase(connectionThread);
+		connectionThread->server = NULL;
 	}
 	unlock_connection_threads();
 }
@@ -337,25 +467,63 @@ bool cSnifferServer::existConnectionThread() {
 	return(exists);
 }
 
-void cSnifferServer::cancelConnectionThreads() {
-	lock_connection_threads();
-	for(map<cSnifferServerConnection*, bool>::iterator iter = connection_threads.begin(); iter != connection_threads.end(); iter++) {
-		pthread_cancel(iter->first->getThread());
-	}
-	unlock_connection_threads();
-}
-
 void cSnifferServer::terminateSocketInConnectionThreads() {
 	lock_connection_threads();
 	for(map<cSnifferServerConnection*, bool>::iterator iter = connection_threads.begin(); iter != connection_threads.end(); iter++) {
+		iter->first->doTerminate();
 		iter->first->setTerminateSocket();
 	}
 	unlock_connection_threads();
 }
 
+cSnifferServer *cSnifferServer::acquireServer(class cSnifferServerConnection *connection) {
+	cSnifferServer *srv = NULL;
+	lock_connection_threads();
+	if(connection->server && !connection->server->terminate) {
+		srv = connection->server;
+		++srv->active_server_ops;
+	}
+	unlock_connection_threads();
+	return(srv);
+}
+
+void cSnifferServer::releaseServer(cSnifferServer *server) {
+	if(!server) {
+		return;
+	}
+	lock_connection_threads();
+	if(server->active_server_ops > 0) {
+		--server->active_server_ops;
+	}
+	unlock_connection_threads();
+}
+
+void cSnifferServer::assignRsaKey(class cSnifferServerConnection *connection, cSocketBlock *sock, unsigned keylen) {
+	int rotation_s = snifferServerOptions.rsa_key_rotation_s;
+	if(rotation_s <= 0 || (keylen != 2048 && keylen != 4096)) {
+		if(!connection->isServerTerminate()) {
+			sock->generate_rsa_keys(keylen);
+		}
+		return;
+	}
+	cSnifferSharedRsaKey *shared_key = NULL;
+	lock_connection_threads();
+	if(connection->server && !connection->server->terminate) {
+		cSnifferSharedRsaKey *cand = (keylen == 4096) ? &connection->server->shared_rsa_key_4096 : &connection->server->shared_rsa_key_2048;
+		if(cand->tryEnter()) {
+			shared_key = cand;
+		}
+	}
+	unlock_connection_threads();
+	if(shared_key) {
+		shared_key->assignToEntered(sock, keylen, rotation_s);
+	}
+}
+
 
 cSnifferServerConnection::cSnifferServerConnection(cSocket *socket, cSnifferServer *server) 
  : cServerConnection(socket) {
+	thread = 0;
 	_sync_tasks = 0;
 	stop = false;
 	terminate = false;
@@ -366,7 +534,7 @@ cSnifferServerConnection::cSnifferServerConnection(cSocket *socket, cSnifferServ
 }
 
 cSnifferServerConnection::~cSnifferServerConnection() {
-	server->unregisterConnectionThread(this);
+	cSnifferServer::unregisterConnection(this);
 	if(!opt_server_log_suppress) {
 		syslog(LOG_NOTICE, "close connection from %s:%i, socket: %i, type connection: %s",
 		       socket->getIP().c_str(), socket->getPort(), socket->getHandle(),
@@ -375,7 +543,6 @@ cSnifferServerConnection::~cSnifferServerConnection() {
 }
 
 void cSnifferServerConnection::connection_process() {
-	server->registerConnectionThread(this);
 	JsonItem jsonData;
 	u_char *remainder = NULL;
 	size_t remainder_length = 0;
@@ -385,7 +552,8 @@ void cSnifferServerConnection::connection_process() {
 	SimpleBuffer readBuffer;
 	size_t readLength = bufferLength;
 	int endPos = -1;
-	while((rsltRead = socket->read(buffer, &readLength))) {
+	while(!isServerTerminate() &&
+	      (rsltRead = socket->read(buffer, &readLength))) {
 		if(readLength) {
 			readBuffer.add(buffer, readLength);
 			if(cManagerAes::existsEnd(&readBuffer, &endPos) ||
@@ -398,6 +566,10 @@ void cSnifferServerConnection::connection_process() {
 		readLength = bufferLength;
 	}
 	delete [] buffer;
+	if(isServerTerminate()) {
+		delete this;
+		return;
+	}
 	bool is_aes = cManagerAes::isAes(&readBuffer);
 	if(endPos >= 0) {
 		unsigned beginRemainderPos = endPos;
@@ -543,7 +715,8 @@ void cSnifferServerConnection::cp_gui_command(int32_t sensor_id, string command,
 	snifferServerGuiTasks.add(&task);
 	service_connection->addTask(task);
 	u_int64_t startTime = getTimeUS();
-	while(snifferServerGuiTasks.getTaskState(task.id) != sSnifferServerGuiTask::_complete && !is_terminating()) {
+	while(snifferServerGuiTasks.getTaskState(task.id) != sSnifferServerGuiTask::_complete &&
+	      !is_terminating() && !isServerTerminate()) {
 		USLEEP(1000);
 		if(getTimeUS() > startTime + 5 * 60 * 1000000ull) {
 			socket->write("timeout");
@@ -555,7 +728,16 @@ void cSnifferServerConnection::cp_gui_command(int32_t sensor_id, string command,
 }
 
 void cSnifferServerConnection::cp_service() {
-	socket->generate_rsa_keys(4096);
+	if(isServerTerminate()) {
+		delete this;
+		return;
+	}
+	cSnifferServer::assignRsaKey(this, socket, 4096);
+	if(socket->get_rsa_pub_key().empty()) {
+		socket->setError("failed generate rsa key");
+		delete this;
+		return;
+	}
 	JsonExport json_rsa_key;
 	json_rsa_key.add("rsa_key", socket->get_rsa_pub_key());
 	if(!socket->writeBlock(json_rsa_key.getJson())) {
@@ -569,6 +751,7 @@ void cSnifferServerConnection::cp_service() {
 		delete this;
 		return;
 	}
+	socket->clear_rsa_keys();
 	JsonItem jsonPasswordAesKeys;
 	jsonPasswordAesKeys.parse(rsltPasswordAesKeys);
 	string password = jsonPasswordAesKeys.getValue("password");
@@ -602,7 +785,13 @@ void cSnifferServerConnection::cp_service() {
 	}
 	if(jsonPasswordAesKeys.getValue("restore").empty() &&
 	   snifferServerServices->existsService(sensor_id, sensor_string.c_str())) {
-		sleep(5);
+		for(int i = 0; i < 50 && !isServerTerminate() && !is_terminating(); i++) {
+			USLEEP(100000);
+		}
+		if(isServerTerminate() || is_terminating()) {
+			delete this;
+			return;
+		}
 		string error = "client with sensor_id " + intToString(sensor_id) + " is already connected, refusing connection";
 		socket->writeBlock(error);
 		socket->setError(error.c_str());
@@ -677,8 +866,16 @@ void cSnifferServerConnection::cp_service() {
 		}
 		syslog(LOG_INFO, "%s", verbstr.str().c_str());
 	}
+	if(isServerTerminate()) {
+		delete this;
+		return;
+	}
 	if(!is_read_from_file_simple() && !is_load_pcap_via_client(sensor_string.c_str())) {
 		updateSensorState(sensor_id, sensor_name.c_str());
+	}
+	if(isServerTerminate()) {
+		delete this;
+		return;
 	}
 	sSnifferServerService service;
 	service.connect_ip = socket->getIPL();
@@ -694,8 +891,7 @@ void cSnifferServerConnection::cp_service() {
 	u_int64_t lastWriteTimeUS = 0;
 	u_int64_t wait_remote_chart_server_processing_to_time_ms = 0;
 	unsigned errors_counter = 0;
-	while(!server->isTerminate() &&
-	      !terminate) {
+	while(!isServerTerminate()) {
 		u_int64_t time_us = getTimeUS();
 		if(stop || !socket->checkHandleRead()) {
 			if(SS_VERBOSE().connect_info) {
@@ -847,6 +1043,13 @@ void cSnifferServerConnection::cp_service() {
 }
 
 void cSnifferServerConnection::cp_respone(string gui_task_id, u_char *remainder, size_t remainder_length) {
+	if(isServerTerminate()) {
+		if(remainder) {
+			delete [] remainder;
+		}
+		delete this;
+		return;
+	}
 	cSnifferServerConnection *gui_connection = snifferServerGuiTasks.getGuiConnection(gui_task_id);
 	if(SS_VERBOSE().connect_info) {
 		ostringstream verbstr;
@@ -880,7 +1083,7 @@ void cSnifferServerConnection::cp_respone(string gui_task_id, u_char *remainder,
 	socket->readDecodeAesAndResendTo(gui_connection->socket, remainder, remainder_length, 0,
 					 needStopServiceIfResponseOk ? &rsltBuffer : NULL,
 					 &task.aes_key, task.aes_cipher.c_str());
-	if(needStopServiceIfResponseOk &&
+	if(!isServerTerminate() && needStopServiceIfResponseOk &&
 	   rsltBuffer.data_len() >= 2 && !strncasecmp(rsltBuffer, "ok", 2)) {
 		snifferServerServices->stopServiceBySensorId(sensor_id);
 	}
@@ -901,12 +1104,9 @@ void cSnifferServerConnection::cp_responses() {
 	u_char *response;
 	size_t responseLength;
 	unsigned counter = 0;
-	while(!server->isTerminate() &&
+	while(!isServerTerminate() &&
 	      (response = socket->readBlock(&responseLength, cSocket::_te_aes, "", counter > 0, 0, 1024 * 1024)) != NULL) {
-		u_char response_last_char = response[responseLength - 1];
-		response[responseLength - 1] = 0;
-		u_char *response_task_id_separator = (u_char*)strchr((char*)response, '#');
-		response[responseLength - 1] = response_last_char;
+		u_char *response_task_id_separator = (u_char*)memchr(response, '#', responseLength);
 		if(!response_task_id_separator) {
 			socket->writeBlock("missing gui task id", cSocket::_te_aes);
 			continue;
@@ -942,7 +1142,7 @@ void cSnifferServerConnection::cp_query() {
 	size_t queryLength;
 	unsigned counter = 0;
 	int timeout = 60;
-	while(!server->isTerminate() &&
+	while(!isServerTerminate() &&
 	      (query = socket->readBlock(&queryLength, cSocket::_te_aes, "", counter > 0, timeout, 1024 * 1024)) != NULL) {
 		string queryStr;
 		eServerClientTypeCompress queryTypeCompress = _cs_compress_na;
@@ -1030,7 +1230,7 @@ void cSnifferServerConnection::cp_query() {
 
 void cSnifferServerConnection::cp_store() {
 	while(!dbDataIsSet()) {
-		if(is_terminating()) {
+		if(is_terminating() || isServerTerminate()) {
 			delete this;
 			return;
 		}
@@ -1060,7 +1260,7 @@ void cSnifferServerConnection::cp_store() {
 	u_char *query;
 	size_t queryLength;
 	unsigned counter = 0;
-	while(!server->isTerminate() &&
+	while(!isServerTerminate() &&
 	      (query = socket->readBlock(&queryLength, cSocket::_te_aes, "", counter > 0, 0, 1024 * 1024)) != NULL) {
 		if(queryLength == 5 && !strncmp((char*)query, "check", 5)) {
 			if(cp_store_check()) {
@@ -1094,12 +1294,22 @@ void cSnifferServerConnection::cp_store() {
 				size_t posStoreIdSeparator = queryStr.find('|');
 				if(posStoreIdSeparator != string::npos) {
 					int storeIdMain = atoi(queryStr.c_str());
-					while(!server->isSetSqlStore()) {
-						if(is_terminating()) {
+					while(!is_terminating() && !isServerTerminate()) {
+						cSnifferServer *srv = cSnifferServer::acquireServer(this);
+						if(!srv) {
 							delete this;
 							return;
 						}
+						bool set = srv->isSetSqlStore();
+						cSnifferServer::releaseServer(srv);
+						if(set) {
+							break;
+						}
 						USLEEP(1000);
+					}
+					if(is_terminating() || isServerTerminate()) {
+						delete this;
+						return;
 					}
 					size_t posBeginQuery = posStoreIdSeparator + 1;
 					if(queryStr[posBeginQuery] == 'T' && isdigit(queryStr[posBeginQuery + 1])) {
@@ -1125,9 +1335,9 @@ void cSnifferServerConnection::cp_store() {
 							posBeginQuery = posTimeSeparator + 1;
 						}
 					}
-					int storeId2 = server->findMinStoreId2(storeIdMain);
-					if(queryStr[posBeginQuery] == 'L' && isdigit(queryStr[posBeginQuery + 1])) {
-						list<string> queriesStr;
+					list<string> queriesStr;
+					bool isList = (queryStr[posBeginQuery] == 'L' && isdigit(queryStr[posBeginQuery + 1]));
+					if(isList) {
 						size_t pos = posBeginQuery;
 						do {
 							if(queryStr[pos] != 'L') {
@@ -1144,13 +1354,23 @@ void cSnifferServerConnection::cp_store() {
 							queriesStr.push_back(queryStr.substr(pos, length));
 							pos += length + 1;
 						} while(pos < queryStr.length());
-						if(!sverb.suppress_server_store) {
-							server->sql_query_lock(&queriesStr, storeIdMain, storeId2);
+					}
+					if(!sverb.suppress_server_store) {
+						cSnifferServer *srv = cSnifferServer::acquireServer(this);
+						if(!srv || !srv->isSetSqlStore()) {
+							if(srv) {
+								cSnifferServer::releaseServer(srv);
+							}
+							delete this;
+							return;
 						}
-					} else {
-						if(!sverb.suppress_server_store) {
-							server->sql_query_lock(queryStr.substr(posBeginQuery).c_str(), storeIdMain, storeId2);
+						int storeId2 = srv->findMinStoreId2(storeIdMain);
+						if(isList) {
+							srv->sql_query_lock(&queriesStr, storeIdMain, storeId2);
+						} else {
+							srv->sql_query_lock(queryStr.substr(posBeginQuery).c_str(), storeIdMain, storeId2);
 						}
+						cSnifferServer::releaseServer(srv);
 					}
 					socket->writeBlock("OK", cSocket::_te_aes);
 				}
@@ -1162,14 +1382,23 @@ void cSnifferServerConnection::cp_store() {
 }
 
 bool cSnifferServerConnection::cp_store_check() {
+	if(isServerTerminate()) {
+		return(false);
+	}
+	cSnifferServer *srv = cSnifferServer::acquireServer(this);
+	if(!srv) {
+		return(false);
+	}
 	extern int opt_mysql_redirect_cdr_queue;
-	if((snifferServerOptions.mysql_queue_limit &&
-	    server->sql_queue_size(false) > snifferServerOptions.mysql_queue_limit) ||
-	   (opt_mysql_redirect_cdr_queue &&
-	    (snifferServerOptions.mysql_redirect_queue_limit || snifferServerOptions.mysql_queue_limit) &&
-	    server->sql_queue_size(true) > (snifferServerOptions.mysql_redirect_queue_limit ? 
-					     snifferServerOptions.mysql_redirect_queue_limit : 
-					     snifferServerOptions.mysql_queue_limit / (opt_mysql_redirect_cdr_queue == 2 ? 5 : 1)))) {
+	bool full = (snifferServerOptions.mysql_queue_limit &&
+		     srv->sql_queue_size(false) > snifferServerOptions.mysql_queue_limit) ||
+		    (opt_mysql_redirect_cdr_queue &&
+		     (snifferServerOptions.mysql_redirect_queue_limit || snifferServerOptions.mysql_queue_limit) &&
+		     srv->sql_queue_size(true) > (snifferServerOptions.mysql_redirect_queue_limit ? 
+						  snifferServerOptions.mysql_redirect_queue_limit : 
+						  snifferServerOptions.mysql_queue_limit / (opt_mysql_redirect_cdr_queue == 2 ? 5 : 1)));
+	cSnifferServer::releaseServer(srv);
+	if(full) {
 		extern int opt_client_server_sleep_ms_if_queue_is_full;
 		JsonExport exp;
 		exp.add("error", "sql queue is full");
@@ -1189,10 +1418,10 @@ void cSnifferServerConnection::cp_packetbuffer_block() {
 		       socket->getIP().c_str(), socket->getPort(), socket->getHandle());
 	}
 	extern PcapQueue_readFromFifo *pcapQueueQ;
-	while(!server->isTerminate() && !is_terminating() && (!pcapQueueQ || !pcapQueueQ->isInitOk())) {
+	while(!isServerTerminate() && !is_terminating() && (!pcapQueueQ || !pcapQueueQ->isInitOk())) {
 		USLEEP(10000);
 	}
-	if(server->isTerminate() || is_terminating()) {
+	if(isServerTerminate() || is_terminating()) {
 		delete this;
 		return;
 	}
@@ -1207,7 +1436,7 @@ void cSnifferServerConnection::cp_packetbuffer_block() {
 	extern cBuffersControl buffersControl;
 	extern uint64_t opt_pcap_queue_store_queue_max_disk_size;
 	extern string opt_pcap_queue_disk_folder;
-	while(!server->isTerminate() &&
+	while(!isServerTerminate() &&
 	      (block = socket->readBlock(&blockLength, cSocket::_te_aes, "", counter > 0, 0, 1024 * 1024)) != NULL) {
 		if(is_readend() || !pcapQueueQ) {
 			break;
@@ -1390,6 +1619,11 @@ void cSnifferServerConnection::cp_sensor_upgrade() {
 	string urlMd5 = GetStringMD5(url);
 	string cachePath = cacheDir + "/" + urlMd5;
 	pthread_mutex_t *mtx = upgradeCacheLock(urlMd5);
+	if(isServerTerminate() || is_terminating()) {
+		pthread_mutex_unlock(mtx);
+		delete this;
+		return;
+	}
 	long long fileSize = GetFileSize(cachePath);
 	if(fileSize <= 0) {
 		string downloadTmp = cachePath + ".tmp";
@@ -1400,7 +1634,7 @@ void cSnifferServerConnection::cp_sensor_upgrade() {
 		extern int opt_upgrade_try_http_if_https_fail;
 		string downloadError;
 		bool downloaded = false;
-		for(int pass = 0; pass < (opt_upgrade_try_http_if_https_fail ? 2 : 1); pass++) {
+		for(int pass = 0; pass < (opt_upgrade_try_http_if_https_fail ? 2 : 1) && !isServerTerminate(); pass++) {
 			string _url = pass == 1 ? urlHttp : urlHttps;
 			if(!opt_server_log_suppress) {
 				syslog(LOG_NOTICE, "sensor_upgrade: download %s", _url.c_str());
@@ -1452,7 +1686,7 @@ void cSnifferServerConnection::cp_sensor_upgrade() {
 	size_t chunkSize = 1024 * 1024;
 	u_char *chunkBuf = new FILE_LINE(0) u_char[chunkSize];
 	bool ok = true;
-	while(!server->isTerminate()) {
+	while(!isServerTerminate()) {
 		size_t nread = fread(chunkBuf, 1, chunkSize, fh);
 		if(nread > 0) {
 			if(!socket->writeBlock(chunkBuf, nread, cSocket::_te_aes)) {
@@ -1471,7 +1705,7 @@ void cSnifferServerConnection::cp_sensor_upgrade() {
 	}
 	delete [] chunkBuf;
 	fclose(fh);
-	if(ok) {
+	if(ok && !isServerTerminate()) {
 		JsonExport eofExp;
 		eofExp.add("eof", (long long unsigned)1);
 		socket->writeBlock(eofExp.getJson(), cSocket::_te_aes);
@@ -1486,7 +1720,7 @@ void cSnifferServerConnection::cp_keycheck() {
 	}
 	unsigned counter = 0;
 	string input;
-	while(!server->isTerminate() &&
+	while(!isServerTerminate() &&
 	      socket->readBlock(&input, cSocket::_te_aes, "", counter > 0)) {
 		if(is_readend()) {
 			break;
@@ -1504,7 +1738,14 @@ void cSnifferServerConnection::cp_keycheck() {
 }
 
 bool cSnifferServerConnection::rsaAesInit(bool writeRsltOK) {
-	socket->generate_rsa_keys();
+	if(isServerTerminate()) {
+		return(false);
+	}
+	cSnifferServer::assignRsaKey(this, socket, 2048);
+	if(socket->get_rsa_pub_key().empty()) {
+		socket->setError("failed generate rsa key");
+		return(false);
+	}
 	JsonExport json_rsa_key;
 	json_rsa_key.add("rsa_key", socket->get_rsa_pub_key());
 	if(!socket->writeBlock(json_rsa_key.getJson())) {
@@ -1516,6 +1757,7 @@ bool cSnifferServerConnection::rsaAesInit(bool writeRsltOK) {
 		socket->setError("failed read password & aes keys");
 		return(false);
 	}
+	socket->clear_rsa_keys();
 	JsonItem jsonTokenAesKeys;
 	jsonTokenAesKeys.parse(rsltTokenAesKeys);
 	string password = jsonTokenAesKeys.getValue("password");
@@ -2265,9 +2507,9 @@ cSnifferClientService *snifferClientStart(sSnifferClientOptions *clientOptions,
 
 
 void snifferClientStop(cSnifferClientService *snifferClientService) {
-	snifferClientService->stopResponseSender();
-	snifferClientService->receive_stop();
 	if(snifferClientService) {
+		snifferClientService->stopResponseSender();
+		snifferClientService->receive_stop();
 		delete snifferClientService;
 	}
 }

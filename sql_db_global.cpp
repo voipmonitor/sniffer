@@ -62,13 +62,16 @@ void cSqlDbAutoIncrement::set(const char *table, const char *idColumn, SqlDb *sq
 		sqlDb = createSqlObject();
 		_createSqlObject = true;
 	}
-	u_int64_t last_id = get_last_id(table, idColumn ? idColumn : "id", sqlDb);
-	if(useLockAutoInc) {
-		lock_autoinc();
-	}
-	autoinc[table] = last_id;
-	if(useLockAutoInc) {
-		unlock_autoinc();
+	bool ok = true;
+	u_int64_t last_id = get_last_id(table, idColumn ? idColumn : "id", sqlDb, &ok);
+	if(ok) {
+		if(useLockAutoInc) {
+			lock_autoinc();
+		}
+		autoinc[table] = last_id;
+		if(useLockAutoInc) {
+			unlock_autoinc();
+		}
 	}
 	if(_createSqlObject) {
 		delete sqlDb;
@@ -92,7 +95,7 @@ u_int64_t cSqlDbAutoIncrement::getId(const char *table, const char *idColumn, Sq
 	return(id);
 }
 
-u_int64_t cSqlDbAutoIncrement::get_last_id(const char *table, const char *idColumn, SqlDb *sqlDb) {
+u_int64_t cSqlDbAutoIncrement::get_last_id(const char *table, const char *idColumn, SqlDb *sqlDb, bool *ok) {
 	u_int64_t last_id = 0;
 	bool _createSqlObject = false;
 	if(!sqlDb) {
@@ -100,24 +103,36 @@ u_int64_t cSqlDbAutoIncrement::get_last_id(const char *table, const char *idColu
 		_createSqlObject = true;
 	}
 	#ifdef CLOUD_ROUTER_CLIENT
-	sqlDb->query(string("select ") + idColumn + " from " + sqlDb->escapeTableName(table) + " order by id desc limit 1");
+	bool hasResult = sqlDb->query(string("select ") + idColumn + " from " + sqlDb->escapeTableName(table) + " order by id desc limit 1");
+	if(ok) {
+		*ok = true;
+	}
 	#endif
 	#ifdef CLOUD_ROUTER_SERVER
+	extern bool CR_TERMINATE();
+	bool queryOk = false;
+	bool hasResult = false;
 	unsigned tryCounter = 0;
-	while(true) {
+	while(!CR_TERMINATE() && tryCounter < 10) {
 		if(tryCounter) {
 			sleep(1);
 		}
 		++tryCounter;
 		if(sqlDb->query(string("select ") + idColumn + " from " + sqlDb->escapeTableName(table) + " order by id desc limit 1")) {
+			queryOk = true;
+			hasResult = true;
 			break;
 		} else if(sqlDb->getErrorCode() == ER_ACCESS_DENIED_ERROR ||
 			  sqlDb->getErrorCode() == ER_NO_SUCH_TABLE) {
+			queryOk = (sqlDb->getErrorCode() == ER_NO_SUCH_TABLE);
 			break;
 		}
 	}
+	if(ok) {
+		*ok = queryOk;
+	}
 	#endif
-	string last_id_str = sqlDb->fetchValue();
+	string last_id_str = hasResult ? sqlDb->fetchValue() : "";
 	if(!last_id_str.empty()) {
 		last_id = atoll(last_id_str.c_str());
 	}
@@ -215,7 +230,9 @@ unsigned cSqlDbCodebook::getId(const char *stringValueInput, bool enableInsert, 
 		#ifdef CLOUD_ROUTER_SERVER
 		if(sqlDb && !loaded) {
 			lock_load();
-			this->_load(data, NULL, sqlDb);
+			if(this->_load(data, &data_overflow, sqlDb)) {
+				loaded = true;
+			}
 			unlock_load();
 			if(data->size()) {
 				map<string, unsigned>::iterator iter = data->find(stringValue);
@@ -299,15 +316,21 @@ unsigned cSqlDbCodebook::getId(const char *stringValueInput, bool enableInsert, 
 			}
 		#endif
 		#ifdef CLOUD_ROUTER_SERVER
-			rslt = autoincrement->getId(this->table.c_str());
-			string columns = columnId + "," + columnStringValue;
-			string values = intToString(rslt) + "," + sqlEscapeStringBorder(stringValueInputSafe);
-			for(list<SqlDb_condField>::iterator iter = this->cond.begin(); iter != this->cond.end(); iter++) {
-				columns += "," + iter->field;
-				values += "," + sqlEscapeStringBorder(iter->value);
+			if(loaded) {
+				rslt = autoincrement->getId(this->table.c_str(), columnId.c_str(), sqlDb);
+				if(rslt) {
+					if(insertQuery) {
+						string columns = columnId + "," + columnStringValue;
+						string values = intToString(rslt) + "," + sqlEscapeStringBorder(stringValueInputSafe);
+						for(list<SqlDb_condField>::iterator iter = this->cond.begin(); iter != this->cond.end(); iter++) {
+							columns += "," + iter->field;
+							values += "," + sqlEscapeStringBorder(iter->value);
+						}
+						*insertQuery = "insert into " + this->table + " (" + columns + ") values (" + values + ")";
+					}
+					(*data)[stringValue] = rslt;
+				}
 			}
-			*insertQuery = "insert into " + this->table + " (" + columns + ") values (" + values + ")";
-			(*data)[stringValue] = rslt;
 		#endif
 	}
 	unlock_data();
@@ -328,7 +351,7 @@ void cSqlDbCodebook::load(SqlDb *sqlDb) {
 		if(!reverse) {
 			map<string, unsigned> *data = new FILE_LINE(0) map<string, unsigned>;
 			bool data_overflow;
-			_load(data, &data_overflow, sqlDb);
+			bool loadOk = _load(data, &data_overflow, sqlDb);
 			if(data->size() || data_overflow) {
 				lock_data();
 				delete this->data;
@@ -338,7 +361,9 @@ void cSqlDbCodebook::load(SqlDb *sqlDb) {
 			} else {
 				delete data;
 			}
-			loaded = true;
+			if(loadOk) {
+				loaded = true;
+			}
 		} else {
 			map<unsigned, string> *data_r = new FILE_LINE(0) map<unsigned, string>;
 			_load(data_r, sqlDb);
@@ -403,10 +428,11 @@ unsigned cSqlDbCodebook::convId(unsigned old_id, cSqlDbCodebook *cb_dst) {
 	return(cb_dst->getId(iter->second.c_str()));
 }
 
-void cSqlDbCodebook::_load(map<string, unsigned> *data, bool *overflow, SqlDb *sqlDb) {
+bool cSqlDbCodebook::_load(map<string, unsigned> *data, bool *overflow, SqlDb *sqlDb) {
 	extern cUtfConverter utfConverter;
 	lastBeginLoadTime = getTimeS();
 	data->clear();
+	bool loadOk = true;
 	bool _createSqlObject = false;
 	if(!sqlDb) {
 		sqlDb = createSqlObject();
@@ -459,40 +485,51 @@ void cSqlDbCodebook::_load(map<string, unsigned> *data, bool *overflow, SqlDb *s
 		}
 	#endif
 	#ifdef CLOUD_ROUTER_SERVER
+		extern bool CR_TERMINATE();
 		string condStr;
 		if(cond.size()) {
 			condStr = SqlDb_condField::getCondStr(&cond, NULL, "'");
 		}
+		loadOk = false;
+		bool hasResult = false;
 		unsigned tryCounter = 0;
-		while(true) {
+		while(!CR_TERMINATE() && tryCounter < 10) {
 			if(tryCounter) {
 				sleep(1);
 			}
 			++tryCounter;
 			if(sqlDb->query("select * from " + table + (!condStr.empty() ? " where " + condStr : ""))) {
+				loadOk = true;
+				hasResult = true;
 				break;
 			} else if(sqlDb->getErrorCode() == ER_ACCESS_DENIED_ERROR ||
 				  sqlDb->getErrorCode() == ER_NO_SUCH_TABLE) {
+				loadOk = (sqlDb->getErrorCode() == ER_NO_SUCH_TABLE);
 				break;
 			}
 		}
-		vector<map<string, string_null> > *rows = sqlDb->get_rslt();
-		if(rows->size()) {
-			for(unsigned i = 0; i < rows->size(); i++) {
-				string stringValue = (*rows)[i][columnStringValue].str;
-				unsigned id = atol((*rows)[i][columnId].str.c_str());
+		unsigned rowCount = hasResult ? sqlDb->getRsltRows() : 0;
+		if(rowCount) {
+			int idxVal = sqlDb->getFieldIndex(columnStringValue.c_str());
+			int idxId = sqlDb->getFieldIndex(columnId.c_str());
+			for(unsigned i = 0; i < rowCount; i++) {
+				string stringValue = idxVal >= 0 ? sqlDb->fetchValue(idxVal, i) : "";
+				unsigned id = idxId >= 0 ? atol(sqlDb->fetchValue(idxId, i).c_str()) : 0;
 				if(!caseSensitive) {
 					stringValue = utfConverter.toUpper(stringValue.c_str());
 				}
 				(*data)[stringValue] = id;
 			}
 		}
-		*overflow = false;
+		if(overflow) {
+			*overflow = false;
+		}
 	#endif
 	if(_createSqlObject) {
 		delete sqlDb;
 	}
 	lastEndLoadTime = getTimeS();
+	return(loadOk);
 }
 
 void cSqlDbCodebook::_load(map<unsigned, string> *data_r, SqlDb *sqlDb) {
@@ -650,6 +687,8 @@ cSqlDbData::cSqlDbData() {
 	codebooks = NULL;
 	autoincrement = NULL;
 	_sync_data = 0;
+	initialized = false;
+	need_reload = false;
 }
 
 cSqlDbData::~cSqlDbData() {
@@ -661,9 +700,21 @@ cSqlDbData::~cSqlDbData() {
 	}
 }
 
-void cSqlDbData::init(bool loadAll, unsigned limitTableRows, SqlDb *sqlDb, bool reload) {
+void cSqlDbData::invalidate() {
 	lock_data();
-	if(reload) {
+	VM_ATOMIC_STORE_RELEASE(need_reload, true);
+	VM_ATOMIC_STORE_RELEASE(initialized, false);
+	unlock_data();
+}
+
+void cSqlDbData::init(bool loadAll, unsigned limitTableRows, SqlDb *sqlDb, bool reload) {
+	if(!reload && !VM_ATOMIC_LOAD_ACQUIRE(need_reload) && VM_ATOMIC_LOAD_ACQUIRE(initialized)) {
+		return;
+	}
+	lock_data();
+	if(reload || VM_ATOMIC_LOAD_ACQUIRE(need_reload)) {
+		VM_ATOMIC_STORE_RELEASE(initialized, false);
+		VM_ATOMIC_STORE_RELEASE(need_reload, false);
 		if(codebooks) {
 			delete codebooks;
 			codebooks = NULL;
@@ -689,6 +740,7 @@ void cSqlDbData::init(bool loadAll, unsigned limitTableRows, SqlDb *sqlDb, bool 
 	if(_initAutoincrement && loadAll) {
 		initAutoIncrement(sqlDb);
 	}
+	VM_ATOMIC_STORE_RELEASE(initialized, true);
 	unlock_data();
 }
 
@@ -955,7 +1007,15 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 			     #if CLOUD_ROUTER_SERVER
 			     int cdr_check_exists_callid,
 			     #endif
-			     long unsigned maxAllowedPacket) {
+			     long unsigned maxAllowedPacket,
+			     bool *prepareOk
+			     #if CLOUD_ROUTER_SERVER
+			     , vector<cDbCalls::sDbCall> *pendingDbCalls
+			     #endif
+			     ) {
+	if(prepareOk) {
+		*prepareOk = true;
+	}
 	vector<string> q_delim;
 	q_delim.push_back(_MYSQL_QUERY_END_new);
 	q_delim.push_back(_MYSQL_QUERY_END_SUBST_new);
@@ -1031,9 +1091,9 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 				}
 				if(!skip) {
 					if(!store_flags || (store_flags & Call::_sf_db)) {
-						tablesContent->substCB(dbData, cb_inserts);
+						tablesContent->substCB(dbData, cb_inserts, sqlDb);
 						u_int64_t main_id = 0;
-						tablesContent->substAI(dbData, &main_id);
+						tablesContent->substAI(dbData, &main_id, sqlDb);
 						if(use_cdr_check_exists_callid) {
 							dbCall.id = main_id;
 							#if DEBUG_CDR_CHECK_EXISTS_CALLID
@@ -1108,49 +1168,111 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 						     << "sensor_id: " << dbCall.sensor_id << ", "
 						     << "exists_rtp: " << dbCall.exists_rtp << endl;
 						#endif
-						dbCalls->lock();
-						if(dbCalls->exists(dbCall.callid.c_str(), &dbCallExists)) {
+						int pendingReplaceIdx = -1;
+						bool existsInDbCalls = false;
+						if(pendingDbCalls) {
+							for(size_t pi = 0; pi < pendingDbCalls->size(); pi++) {
+								if((*pendingDbCalls)[pi].callid == dbCall.callid) {
+									existsInDbCalls = true;
+									dbCallExists = (*pendingDbCalls)[pi];
+									pendingReplaceIdx = (int)pi;
+									break;
+								}
+							}
+							if(!existsInDbCalls) {
+								dbCalls->lock();
+								existsInDbCalls = dbCalls->exists(dbCall.callid.c_str(), &dbCallExists);
+								dbCalls->unlock();
+							}
+						} else {
+							dbCalls->lock();
+							existsInDbCalls = dbCalls->exists(dbCall.callid.c_str(), &dbCallExists);
+						}
+						if(existsInDbCalls) {
 							if(dbCall.exists_rtp && !dbCallExists.exists_rtp) {
 								replace_due_to_existence_rtp = true;
 								#if DEBUG_CDR_CHECK_EXISTS_CALLID
 								cout << "REPLACE" << endl;
 								#endif
 							} else {
-								dbCalls->pop();
-								dbCalls->unlock();
+								if(!pendingDbCalls) {
+									dbCalls->pop();
+									dbCalls->unlock();
+								}
 								skip = true;
 								#if DEBUG_CDR_CHECK_EXISTS_CALLID
 								cout << "SKIP" << endl;
 								#endif
 							}
 						}
-					}
-				}
-				if(!skip) {
-					tablesContent->substCB(dbData, cb_inserts);
-					u_int64_t main_id = 0;
-					tablesContent->substAI(dbData, &main_id);
-					if(use_cdr_check_exists_callid) {
-						dbCall.id = main_id;
-						#if DEBUG_CDR_CHECK_EXISTS_CALLID
-						cout << "id: " << dbCall.id << endl;
-						#endif
-						dbCalls->push(&dbCall);
-						dbCalls->pop();
-						dbCalls->unlock();
-						if(replace_due_to_existence_rtp) {
-							if(mainTable == "cdr") {
-								string calldate_str = sqlDateTimeString_us2ms(dbCallExists.calldate);
-								queries_delete_list.push_back("delete from cdr where id = " + intToString(dbCallExists.id) + " and " +
-											      "calldate = '" + calldate_str + "'");
-								queries_delete_list.push_back("delete from cdr_next where cdr_id = " + intToString(dbCallExists.id) + " and " +
-											      "calldate = '" + calldate_str + "'");
+						if(!skip) {
+							u_int64_t main_id = 0;
+							if(!tablesContent->substAI(dbData, &main_id, sqlDb)) {
+								if(!pendingDbCalls) {
+									dbCalls->unlock();
+								}
+								delete tablesContent;
+								if(prepareOk) {
+									*prepareOk = false;
+								}
+								if(dbData && cb_inserts && !cb_inserts->empty()) {
+									dbData->invalidate();
+								}
+								if(cb_inserts) cb_inserts->clear();
+								if(queries_list) queries_list->clear();
+								if(queries_str) queries_str->clear();
+								if(pendingDbCalls) pendingDbCalls->clear();
+								return;
 							}
+							tablesContent->substCB(dbData, cb_inserts, sqlDb);
+							dbCall.id = main_id;
 							#if DEBUG_CDR_CHECK_EXISTS_CALLID
-							cout << "remove old id: " << dbCallExists.id << endl;
+							cout << "id: " << dbCall.id << endl;
 							#endif
+							if(pendingDbCalls) {
+								if(pendingReplaceIdx >= 0) {
+									(*pendingDbCalls)[pendingReplaceIdx] = dbCall;
+								} else {
+									pendingDbCalls->push_back(dbCall);
+								}
+							} else {
+								dbCalls->push(&dbCall);
+								dbCalls->pop();
+								dbCalls->unlock();
+							}
+							if(replace_due_to_existence_rtp) {
+								if(mainTable == "cdr") {
+									string calldate_str = sqlDateTimeString_us2ms(dbCallExists.calldate);
+									queries_delete_list.push_back("delete from cdr where id = " + intToString(dbCallExists.id) + " and " +
+												      "calldate = '" + calldate_str + "'");
+									queries_delete_list.push_back("delete from cdr_next where cdr_id = " + intToString(dbCallExists.id) + " and " +
+												      "calldate = '" + calldate_str + "'");
+								}
+								#if DEBUG_CDR_CHECK_EXISTS_CALLID
+								cout << "remove old id: " << dbCallExists.id << endl;
+								#endif
+							}
+							tablesContent->insertQuery(&ig, sqlDb);
 						}
 					}
+				}
+				if(!skip && !use_cdr_check_exists_callid) {
+					u_int64_t main_id = 0;
+					if(!tablesContent->substAI(dbData, &main_id, sqlDb)) {
+						delete tablesContent;
+						if(prepareOk) {
+							*prepareOk = false;
+						}
+						if(dbData && cb_inserts && !cb_inserts->empty()) {
+							dbData->invalidate();
+						}
+						if(cb_inserts) cb_inserts->clear();
+						if(queries_list) queries_list->clear();
+						if(queries_str) queries_str->clear();
+						if(pendingDbCalls) pendingDbCalls->clear();
+						return;
+					}
+					tablesContent->substCB(dbData, cb_inserts, sqlDb);
 					tablesContent->insertQuery(&ig, sqlDb);
 				}
 				delete tablesContent;
@@ -1164,37 +1286,6 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 			bool setIdMainRecord = false;
 			u_int64_t idMainRecord = 0;
 			if(enable_set_id) {
-				for(unsigned i = 0; i < query_vect.size(); i++) {
-					size_t cbIdPrefixPos = string::npos;
-					size_t cbIdLengthSeparatorPos = string::npos;
-					size_t cbIdValueSeparatorPos = string::npos;
-					while((cbIdPrefixPos = query_vect[i].find(MYSQL_CODEBOOK_ID_PREFIX)) != string::npos &&
-					      (cbIdLengthSeparatorPos = query_vect[i].find(":", cbIdPrefixPos + MYSQL_CODEBOOK_ID_PREFIX.length())) != string::npos &&
-					      (cbIdValueSeparatorPos = query_vect[i].find(";", cbIdLengthSeparatorPos + 1)) != string::npos) {
-						unsigned nameValueLength = atoi(query_vect[i].c_str() + cbIdPrefixPos + MYSQL_CODEBOOK_ID_PREFIX.length());
-						unsigned endPos = cbIdLengthSeparatorPos + nameValueLength;
-						if(endPos < query_vect[i].length() - 2 &&
-						   (query_vect[i][endPos + 1] == ',' ||
-						    query_vect[i][endPos + 1] == ')' ||
-						    (query_vect[i][endPos + 1] == ' ' && query_vect[i][endPos + 2] == ')'))) {
-							string cb_name = query_vect[i].substr(cbIdLengthSeparatorPos + 1, cbIdValueSeparatorPos - cbIdLengthSeparatorPos - 1);
-							string cb_value = query_vect[i].substr(cbIdValueSeparatorPos + 1, nameValueLength - (cbIdValueSeparatorPos - cbIdLengthSeparatorPos - 1) - 1);
-							//cout << "/" << cb_name << "/" << cb_value << "/" << endl;
-							string cb_insert;
-							unsigned cb_id = dbData->getCbId(cb_name.c_str(), cb_value.c_str(), true, false,
-											 &cb_insert, sqlDb);
-							if(!cb_insert.empty()) {
-								cb_inserts->push_back(cb_insert);
-							}
-							string cb_id_str = cb_id ? intToString(cb_id) : "NULL";
-							//cout << cb_id_str << endl;
-							query_vect[i] = query_vect[i].substr(0, cbIdPrefixPos) + cb_id_str + query_vect[i].substr(cbIdLengthSeparatorPos + 1 + nameValueLength);
-							//cout << query_vect[i] << endl;
-						} else {
-							query_vect[i] = query_vect[i].substr(0, cbIdPrefixPos) + MYSQL_CODEBOOK_ID_PREFIX_SUBST + query_vect[i].substr(cbIdPrefixPos + MYSQL_CODEBOOK_ID_PREFIX.length());
-						}
-					}
-				}
 				string tableMainRecord;
 				for(unsigned i = 0; i < query_vect.size(); i++) {
 					if(MYSQL_EXISTS_PREFIX_L(query_vect[i], _MYSQL_MAIN_INSERT_new, _MYSQL_MAIN_INSERT_new_length) &&
@@ -1211,6 +1302,53 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 				}
 				if(setIdMainRecord) {
 					idMainRecord = dbData->getAiId(tableMainRecord.c_str(), NULL, sqlDb);
+					if(!idMainRecord) {
+						if(prepareOk) {
+							*prepareOk = false;
+						}
+						if(dbData && cb_inserts && !cb_inserts->empty()) {
+							dbData->invalidate();
+						}
+						if(cb_inserts) cb_inserts->clear();
+						if(queries_list) queries_list->clear();
+						if(queries_str) queries_str->clear();
+						#if CLOUD_ROUTER_SERVER
+						if(pendingDbCalls) pendingDbCalls->clear();
+						#endif
+						return;
+					}
+				}
+				for(unsigned i = 0; i < query_vect.size(); i++) {
+					size_t cbIdPrefixPos = string::npos;
+					size_t cbIdLengthSeparatorPos = string::npos;
+					size_t cbIdValueSeparatorPos = string::npos;
+					while((cbIdPrefixPos = query_vect[i].find(MYSQL_CODEBOOK_ID_PREFIX)) != string::npos &&
+					      (cbIdLengthSeparatorPos = query_vect[i].find(":", cbIdPrefixPos + MYSQL_CODEBOOK_ID_PREFIX.length())) != string::npos &&
+					      (cbIdValueSeparatorPos = query_vect[i].find(";", cbIdLengthSeparatorPos + 1)) != string::npos) {
+						int nameValueLength = atoi(query_vect[i].c_str() + cbIdPrefixPos + MYSQL_CODEBOOK_ID_PREFIX.length());
+						size_t endPos = nameValueLength > 0 ? cbIdLengthSeparatorPos + (size_t)nameValueLength : 0;
+						if(nameValueLength > 0 && cbIdValueSeparatorPos <= endPos &&
+						   query_vect[i].length() > 2 && endPos < query_vect[i].length() - 2 &&
+						   (query_vect[i][endPos + 1] == ',' ||
+						    query_vect[i][endPos + 1] == ')' ||
+						    (query_vect[i][endPos + 1] == ' ' && query_vect[i][endPos + 2] == ')'))) {
+							string cb_name = query_vect[i].substr(cbIdLengthSeparatorPos + 1, cbIdValueSeparatorPos - cbIdLengthSeparatorPos - 1);
+							string cb_value = query_vect[i].substr(cbIdValueSeparatorPos + 1, endPos - cbIdValueSeparatorPos);
+							//cout << "/" << cb_name << "/" << cb_value << "/" << endl;
+							string cb_insert;
+							unsigned cb_id = dbData->getCbId(cb_name.c_str(), cb_value.c_str(), true, false,
+											 &cb_insert, sqlDb);
+							if(!cb_insert.empty()) {
+								cb_inserts->push_back(cb_insert);
+							}
+							string cb_id_str = cb_id ? intToString(cb_id) : "NULL";
+							//cout << cb_id_str << endl;
+							query_vect[i] = query_vect[i].substr(0, cbIdPrefixPos) + cb_id_str + query_vect[i].substr(cbIdLengthSeparatorPos + 1 + nameValueLength);
+							//cout << query_vect[i] << endl;
+						} else {
+							query_vect[i] = query_vect[i].substr(0, cbIdPrefixPos) + MYSQL_CODEBOOK_ID_PREFIX_SUBST + query_vect[i].substr(cbIdPrefixPos + MYSQL_CODEBOOK_ID_PREFIX.length());
+						}
+					}
 				}
 			}
 			if(enable_multiple_rows_insert) {
@@ -1227,7 +1365,7 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 							i++;
 						}
 					}
-				} else {
+				} else if(!query_vect.empty()) {
 					if(MYSQL_EXISTS_PREFIX_L(query_vect[0], _MYSQL_MAIN_INSERT_GROUP_new, _MYSQL_MAIN_INSERT_GROUP_new_length)) {
 						bool allItemsIsMIG = true;
 						for(unsigned i = 1; i < query_vect.size(); i++) {
@@ -1240,7 +1378,11 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 							for(unsigned i = 0; i < query_vect.size(); i++) {
 								ig.push_back(query_vect[i].substr(_MYSQL_MAIN_INSERT_GROUP_new_length));
 							}
+							#ifdef CLOUD_ROUTER_SERVER
+							iter++;
+							#else
 							queries->erase(iter++);
+							#endif
 							continue;
 						}
 					}
@@ -1296,7 +1438,7 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 				}
 			}
 			for(unsigned i = 0; i < query_vect.size(); i++) {
-				if(query_vect[i][0] == ':') {
+				if(!query_vect[i].empty() && query_vect[i][0] == ':') {
 					if(MYSQL_EXISTS_PREFIX_L(query_vect[i], _MYSQL_MAIN_INSERT_new, _MYSQL_MAIN_INSERT_new_length)) {
 						query_vect[i] = query_vect[i].substr(_MYSQL_MAIN_INSERT_new_length);
 					} else if(MYSQL_EXISTS_PREFIX_L(query_vect[i], _MYSQL_MAIN_INSERT_GROUP_new, _MYSQL_MAIN_INSERT_GROUP_new_length)) {
@@ -1336,7 +1478,12 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 		}
 		for(map<string, list<string> >::iterator iter = nig_map.begin(); iter != nig_map.end(); iter++) {
 			list<string> *values = &iter->second;
+			size_t totalValuesLen = 0;
+			for(list<string>::iterator iter_values = values->begin(); iter_values != values->end(); iter_values++) {
+				totalValuesLen += iter_values->length() + 5;
+			}
 			string values_str;
+			values_str.reserve(maxAllowedPacket ? min(totalValuesLen, (size_t)maxAllowedPacket) : totalValuesLen);
 			for(list<string>::iterator iter_values = values->begin(); iter_values != values->end(); iter_values++) {
 				if(maxAllowedPacket && values_str.length() *1.1 > maxAllowedPacket) {
 					if(enable_new_store == 2) {
@@ -1373,8 +1520,12 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 }
 
 string mysqlCharsetSafe() {
+	#ifdef CLOUD_ROUTER_CLIENT
 	extern char opt_mysql_charset[256];
 	string charset = strlwr(opt_mysql_charset[0] ? opt_mysql_charset : "utf8");
+	#else
+	string charset = "utf8";
+	#endif
 	for(size_t i = 0; i < charset.length(); i++) {
 		if(!((charset[i] >= 'a' && charset[i] <= 'z') ||
 		     (charset[i] >= '0' && charset[i] <= '9') || charset[i] == '_')) {

@@ -23,26 +23,164 @@ extern cResolver resolver;
 extern void hexdump(u_char *data, unsigned size);
 
 cRsa::cRsa() {
-	#ifdef HAVE_OPENSSL
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	priv_pkey = NULL;
+	pub_pkey = NULL;
+	padding = RSA_PKCS1_PADDING;
+	#elif defined(HAVE_OPENSSL)
 	priv_rsa = NULL;
 	pub_rsa = NULL;
 	padding = RSA_PKCS1_PADDING;
+	#else
+	priv_rsa = NULL;
+	pub_rsa = NULL;
+	padding = 0;
 	#endif
+}
+
+cRsa::cRsa(const cRsa &other) {
+	priv_key = other.priv_key;
+	pub_key_gener = other.pub_key_gener;
+	pub_key = other.pub_key;
+	padding = other.padding;
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	priv_pkey = (other.priv_pkey && EVP_PKEY_up_ref(other.priv_pkey) == 1) ? other.priv_pkey : NULL;
+	pub_pkey = (other.pub_pkey && EVP_PKEY_up_ref(other.pub_pkey) == 1) ? other.pub_pkey : NULL;
+	#else
+	priv_rsa = NULL;
+	pub_rsa = NULL;
+	#endif
+}
+
+cRsa &cRsa::operator=(const cRsa &other) {
+	if(this != &other) {
+		clear();
+		priv_key = other.priv_key;
+		pub_key_gener = other.pub_key_gener;
+		pub_key = other.pub_key;
+		padding = other.padding;
+		#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+		if(other.priv_pkey && EVP_PKEY_up_ref(other.priv_pkey) == 1) {
+			priv_pkey = other.priv_pkey;
+		}
+		if(other.pub_pkey && EVP_PKEY_up_ref(other.pub_pkey) == 1) {
+			pub_pkey = other.pub_pkey;
+		}
+		#endif
+	}
+	return(*this);
 }
 
 cRsa::~cRsa() {
-	#ifdef HAVE_OPENSSL
+	clear();
+}
+
+void cRsa::clear() {
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	if(priv_pkey) {
+		EVP_PKEY_free(priv_pkey);
+		priv_pkey = NULL;
+	}
+	if(pub_pkey) {
+		EVP_PKEY_free(pub_pkey);
+		pub_pkey = NULL;
+	}
+	#elif defined(HAVE_OPENSSL)
 	if(priv_rsa) {
 		RSA_free(priv_rsa);
+		priv_rsa = NULL;
 	}
 	if(pub_rsa) {
 		RSA_free(pub_rsa);
+		pub_rsa = NULL;
 	}
 	#endif
+	if(!priv_key.empty()) {
+		#ifdef HAVE_OPENSSL
+		OPENSSL_cleanse(&priv_key[0], priv_key.size());
+		#endif
+		priv_key.clear();
+	}
+	pub_key_gener.clear();
+	pub_key.clear();
+}
+
+void cRsa::setPubKey(string pub_key) {
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	if(pub_pkey) {
+		EVP_PKEY_free(pub_pkey);
+		pub_pkey = NULL;
+	}
+	#elif defined(HAVE_OPENSSL)
+	if(pub_rsa) {
+		RSA_free(pub_rsa);
+		pub_rsa = NULL;
+	}
+	#endif
+	this->pub_key = pub_key;
 }
 
 void cRsa::generate_keys(unsigned keylen) {
-	#ifdef HAVE_OPENSSL
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	ERR_clear_error();
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+	if(!ctx) {
+		return;
+	}
+	EVP_PKEY *pkey = NULL;
+	if(EVP_PKEY_keygen_init(ctx) <= 0 ||
+	   EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, (int)keylen) <= 0 ||
+	   EVP_PKEY_keygen(ctx, &pkey) <= 0 || !pkey) {
+		EVP_PKEY_CTX_free(ctx);
+		return;
+	}
+	EVP_PKEY_CTX_free(ctx);
+	clear();
+	// priv key
+	BIO *priv_key_bio = BIO_new(BIO_s_mem());
+	if(priv_key_bio) {
+		if(PEM_write_bio_PrivateKey(priv_key_bio, pkey, NULL, NULL, 0, NULL, NULL) == 1) {
+			int priv_key_length = BIO_pending(priv_key_bio);
+			if(priv_key_length > 0) {
+				priv_key.resize((size_t)priv_key_length);
+				int read_len = BIO_read(priv_key_bio, &priv_key[0], priv_key_length);
+				if(read_len > 0) {
+					priv_key.resize((size_t)read_len);
+				} else {
+					priv_key.clear();
+				}
+			}
+		}
+		BIO_free_all(priv_key_bio);
+	}
+	// pub key (SubjectPublicKeyInfo: -----BEGIN PUBLIC KEY-----)
+	BIO *pub_key_bio = BIO_new(BIO_s_mem());
+	if(pub_key_bio) {
+		if(PEM_write_bio_PUBKEY(pub_key_bio, pkey) == 1) {
+			int pub_key_length = BIO_pending(pub_key_bio);
+			if(pub_key_length > 0) {
+				pub_key_gener.resize((size_t)pub_key_length);
+				int read_len = BIO_read(pub_key_bio, &pub_key_gener[0], pub_key_length);
+				if(read_len > 0) {
+					pub_key_gener.resize((size_t)read_len);
+					pub_key = pub_key_gener;
+				} else {
+					pub_key_gener.clear();
+				}
+			}
+		}
+		BIO_free_all(pub_key_bio);
+	}
+	if(priv_key.empty() || pub_key.empty()) {
+		EVP_PKEY_free(pkey);
+		clear();
+		return;
+	}
+	priv_pkey = pkey;
+	if(EVP_PKEY_up_ref(pkey) == 1) {
+		pub_pkey = pkey;
+	}
+	#elif defined(HAVE_OPENSSL)
 	#if __GNUC__ >= 8
 	#pragma GCC diagnostic push
 	#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
@@ -51,54 +189,83 @@ void cRsa::generate_keys(unsigned keylen) {
 	#if __GNUC__ >= 8
 	#pragma GCC diagnostic pop
 	#endif
-	/* newer versions of rsa creation
-	RSA *rsa = RSA_new();
 	if(!rsa) {
 		return;
 	}
-	BIGNUM *bn = BN_new();
-	if(!bn) {
-		RSA_free(rsa);
-		return;
-	}
-	if(!BN_set_word(bn, RSA_F4)) {
-		BN_free(bn);
-		RSA_free(rsa);
-		return;
-	}
-	if(RSA_generate_key_ex(rsa, keylen, bn, NULL) != 1) {
-		BN_free(bn);
-		RSA_free(rsa);
-		return;
-	}
-	BN_free(bn);
-	*/
+	clear();
 	// priv key
 	BIO *priv_key_bio = BIO_new(BIO_s_mem());
-	PEM_write_bio_RSAPrivateKey(priv_key_bio, rsa, NULL, NULL, 0, NULL, NULL);
-	int priv_key_length = BIO_pending(priv_key_bio);
-	char *priv_key_buffer = new FILE_LINE(0) char[priv_key_length];
-	BIO_read(priv_key_bio, priv_key_buffer, priv_key_length);
-	priv_key = string(priv_key_buffer, priv_key_length);
-	delete [] priv_key_buffer;
-	BIO_free_all(priv_key_bio);
+	if(priv_key_bio) {
+		PEM_write_bio_RSAPrivateKey(priv_key_bio, rsa, NULL, NULL, 0, NULL, NULL);
+		int priv_key_length = BIO_pending(priv_key_bio);
+		if(priv_key_length > 0) {
+			char *priv_key_buffer = new FILE_LINE(0) char[priv_key_length];
+			BIO_read(priv_key_bio, priv_key_buffer, priv_key_length);
+			priv_key = string(priv_key_buffer, priv_key_length);
+			delete [] priv_key_buffer;
+		}
+		BIO_free_all(priv_key_bio);
+	}
 	// pub key
 	BIO *pub_key_bio = BIO_new(BIO_s_mem());
-	PEM_write_bio_RSA_PUBKEY(pub_key_bio, rsa);
-	int pub_key_length = BIO_pending(pub_key_bio);
-	char *pub_key_buffer = new FILE_LINE(0) char[pub_key_length];
-	BIO_read(pub_key_bio, pub_key_buffer, pub_key_length);
-	pub_key_gener = string(pub_key_buffer, pub_key_length);
-	pub_key = pub_key_gener;
-	delete [] pub_key_buffer;
-	BIO_free_all(pub_key_bio);
-	//
+	if(pub_key_bio) {
+		PEM_write_bio_RSA_PUBKEY(pub_key_bio, rsa);
+		int pub_key_length = BIO_pending(pub_key_bio);
+		if(pub_key_length > 0) {
+			char *pub_key_buffer = new FILE_LINE(0) char[pub_key_length];
+			BIO_read(pub_key_bio, pub_key_buffer, pub_key_length);
+			pub_key_gener = string(pub_key_buffer, pub_key_length);
+			pub_key = pub_key_gener;
+			delete [] pub_key_buffer;
+		}
+		BIO_free_all(pub_key_bio);
+	}
 	RSA_free(rsa);
 	#endif
 }
 
+#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+EVP_PKEY *cRsa::create_pkey(const char *key, eTypeKey typeKey) {
+	if(!key || !*key) {
+		return(NULL);
+	}
+	BIO *key_bio = BIO_new_mem_buf((void*)key, -1);
+	if(!key_bio) {
+		return(NULL);
+	}
+	EVP_PKEY *pkey = NULL;
+	if(typeKey == _private) {
+		pkey = PEM_read_bio_PrivateKey(key_bio, NULL, NULL, NULL);
+	} else {
+		pkey = PEM_read_bio_PUBKEY(key_bio, NULL, NULL, NULL);
+	}
+	BIO_free_all(key_bio);
+	return(pkey);
+}
+
+EVP_PKEY *cRsa::create_pkey(eTypeKey typeKey) {
+	EVP_PKEY *pkey = create_pkey(typeKey == _private ? priv_key.c_str() : pub_key.c_str(), typeKey);
+	if(pkey) {
+		if(typeKey == _private) {
+			if(priv_pkey) {
+				EVP_PKEY_free(priv_pkey);
+			}
+			priv_pkey = pkey;
+		} else {
+			if(pub_pkey) {
+				EVP_PKEY_free(pub_pkey);
+			}
+			pub_pkey = pkey;
+		}
+	}
+	return(pkey);
+}
+#else
 RSA *cRsa::create_rsa(const char *key, eTypeKey typeKey) {
 	#ifdef HAVE_OPENSSL
+	if(!key || !*key) {
+		return(NULL);
+	}
 	BIO *key_bio = BIO_new_mem_buf((void*)key, -1);
 	if(!key_bio) {
 		return(NULL);
@@ -121,8 +288,14 @@ RSA *cRsa::create_rsa(eTypeKey typeKey) {
 	RSA *rsa = create_rsa(typeKey == _private ? priv_key.c_str() : pub_key.c_str(), typeKey);
 	if(rsa) {
 		if(typeKey == _private) {
+			if(priv_rsa) {
+				RSA_free(priv_rsa);
+			}
 			priv_rsa = rsa;
 		} else {
+			if(pub_rsa) {
+				RSA_free(pub_rsa);
+			}
 			pub_rsa = rsa;
 		}
 	}
@@ -131,9 +304,43 @@ RSA *cRsa::create_rsa(eTypeKey typeKey) {
 	return(NULL);
 	#endif
 }
+#endif
 
 bool cRsa::public_encrypt(u_char **data, size_t *datalen, bool destroyOldData) {
-	#ifdef HAVE_OPENSSL
+	if(!data || !*data || !datalen || !*datalen) {
+		return(false);
+	}
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	ERR_clear_error();
+	if(!pub_pkey && !create_pkey(_public)) {
+		return(false);
+	}
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pub_pkey, NULL);
+	if(!ctx) {
+		return(false);
+	}
+	size_t outlen = 0;
+	if(EVP_PKEY_encrypt_init(ctx) <= 0 ||
+	   EVP_PKEY_CTX_set_rsa_padding(ctx, padding) <= 0 ||
+	   EVP_PKEY_encrypt(ctx, NULL, &outlen, *data, *datalen) <= 0 ||
+	   outlen == 0) {
+		EVP_PKEY_CTX_free(ctx);
+		return(false);
+	}
+	u_char *data_enc = new FILE_LINE(0) u_char[outlen];
+	if(EVP_PKEY_encrypt(ctx, data_enc, &outlen, *data, *datalen) <= 0 || outlen == 0) {
+		EVP_PKEY_CTX_free(ctx);
+		delete [] data_enc;
+		return(false);
+	}
+	EVP_PKEY_CTX_free(ctx);
+	if(destroyOldData) {
+		delete [] *data;
+	}
+	*data = data_enc;
+	*datalen = outlen;
+	return(true);
+	#elif defined(HAVE_OPENSSL)
 	if(!pub_rsa) {
 		if(!create_rsa(_public)) {
 			return(false);
@@ -142,6 +349,7 @@ bool cRsa::public_encrypt(u_char **data, size_t *datalen, bool destroyOldData) {
 	u_char *data_enc = new FILE_LINE(0) u_char[*datalen * 2 + 1000];
 	int data_enc_len = RSA_public_encrypt(*datalen, *data, data_enc, pub_rsa, padding);
 	if(data_enc_len <= 0) {
+		delete [] data_enc;
 		return(false);
 	}
 	if(destroyOldData) {
@@ -156,7 +364,40 @@ bool cRsa::public_encrypt(u_char **data, size_t *datalen, bool destroyOldData) {
 }
 
 bool cRsa::private_decrypt(u_char **data, size_t *datalen, bool destroyOldData) {
-	#ifdef HAVE_OPENSSL
+	if(!data || !*data || !datalen || !*datalen) {
+		return(false);
+	}
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	ERR_clear_error();
+	if(!priv_pkey && !create_pkey(_private)) {
+		return(false);
+	}
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(priv_pkey, NULL);
+	if(!ctx) {
+		return(false);
+	}
+	size_t outlen = 0;
+	if(EVP_PKEY_decrypt_init(ctx) <= 0 ||
+	   EVP_PKEY_CTX_set_rsa_padding(ctx, padding) <= 0 ||
+	   EVP_PKEY_decrypt(ctx, NULL, &outlen, *data, *datalen) <= 0 ||
+	   outlen == 0) {
+		EVP_PKEY_CTX_free(ctx);
+		return(false);
+	}
+	u_char *data_dec = new FILE_LINE(0) u_char[outlen];
+	if(EVP_PKEY_decrypt(ctx, data_dec, &outlen, *data, *datalen) <= 0 || outlen == 0) {
+		EVP_PKEY_CTX_free(ctx);
+		delete [] data_dec;
+		return(false);
+	}
+	EVP_PKEY_CTX_free(ctx);
+	if(destroyOldData) {
+		delete [] *data;
+	}
+	*data = data_dec;
+	*datalen = outlen;
+	return(true);
+	#elif defined(HAVE_OPENSSL)
 	if(!priv_rsa) {
 		if(!create_rsa(_private)) {
 			return(false);
@@ -165,6 +406,7 @@ bool cRsa::private_decrypt(u_char **data, size_t *datalen, bool destroyOldData) 
 	u_char *data_dec = new FILE_LINE(0) u_char[*datalen * 2 + 1000];
 	int data_dec_len = RSA_private_decrypt(*datalen, *data, data_dec, priv_rsa, padding);
 	if(data_dec_len <= 0) {
+		delete [] data_dec;
 		return(false);
 	}
 	if(destroyOldData) {
@@ -179,7 +421,40 @@ bool cRsa::private_decrypt(u_char **data, size_t *datalen, bool destroyOldData) 
 }
  
 bool cRsa::private_encrypt(u_char **data, size_t *datalen, bool destroyOldData) {
-	#ifdef HAVE_OPENSSL
+	if(!data || !*data || !datalen || !*datalen) {
+		return(false);
+	}
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	ERR_clear_error();
+	if(!priv_pkey && !create_pkey(_private)) {
+		return(false);
+	}
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(priv_pkey, NULL);
+	if(!ctx) {
+		return(false);
+	}
+	size_t outlen = 0;
+	if(EVP_PKEY_sign_init(ctx) <= 0 ||
+	   EVP_PKEY_CTX_set_rsa_padding(ctx, padding) <= 0 ||
+	   EVP_PKEY_sign(ctx, NULL, &outlen, *data, *datalen) <= 0 ||
+	   outlen == 0) {
+		EVP_PKEY_CTX_free(ctx);
+		return(false);
+	}
+	u_char *data_enc = new FILE_LINE(0) u_char[outlen];
+	if(EVP_PKEY_sign(ctx, data_enc, &outlen, *data, *datalen) <= 0 || outlen == 0) {
+		EVP_PKEY_CTX_free(ctx);
+		delete [] data_enc;
+		return(false);
+	}
+	EVP_PKEY_CTX_free(ctx);
+	if(destroyOldData) {
+		delete [] *data;
+	}
+	*data = data_enc;
+	*datalen = outlen;
+	return(true);
+	#elif defined(HAVE_OPENSSL)
 	if(!priv_rsa) {
 		if(!create_rsa(_private)) {
 			return(false);
@@ -188,6 +463,7 @@ bool cRsa::private_encrypt(u_char **data, size_t *datalen, bool destroyOldData) 
 	u_char *data_enc = new FILE_LINE(0) u_char[*datalen * 2 + 1000];
 	int data_enc_len = RSA_private_encrypt(*datalen, *data, data_enc, priv_rsa, padding);
 	if(data_enc_len <= 0) {
+		delete [] data_enc;
 		return(false);
 	}
 	if(destroyOldData) {
@@ -202,7 +478,40 @@ bool cRsa::private_encrypt(u_char **data, size_t *datalen, bool destroyOldData) 
 }
 
 bool cRsa::public_decrypt(u_char **data, size_t *datalen, bool destroyOldData) {
-	#ifdef HAVE_OPENSSL
+	if(!data || !*data || !datalen || !*datalen) {
+		return(false);
+	}
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	ERR_clear_error();
+	if(!pub_pkey && !create_pkey(_public)) {
+		return(false);
+	}
+	EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new(pub_pkey, NULL);
+	if(!ctx) {
+		return(false);
+	}
+	size_t outlen = 0;
+	if(EVP_PKEY_verify_recover_init(ctx) <= 0 ||
+	   EVP_PKEY_CTX_set_rsa_padding(ctx, padding) <= 0 ||
+	   EVP_PKEY_verify_recover(ctx, NULL, &outlen, *data, *datalen) <= 0 ||
+	   outlen == 0) {
+		EVP_PKEY_CTX_free(ctx);
+		return(false);
+	}
+	u_char *data_dec = new FILE_LINE(0) u_char[outlen];
+	if(EVP_PKEY_verify_recover(ctx, data_dec, &outlen, *data, *datalen) <= 0 || outlen == 0) {
+		EVP_PKEY_CTX_free(ctx);
+		delete [] data_dec;
+		return(false);
+	}
+	EVP_PKEY_CTX_free(ctx);
+	if(destroyOldData) {
+		delete [] *data;
+	}
+	*data = data_dec;
+	*datalen = outlen;
+	return(true);
+	#elif defined(HAVE_OPENSSL)
 	if(!pub_rsa) {
 		if(!create_rsa(_public)) {
 			return(false);
@@ -211,6 +520,7 @@ bool cRsa::public_decrypt(u_char **data, size_t *datalen, bool destroyOldData) {
 	u_char *data_dec = new FILE_LINE(0) u_char[*datalen * 2 + 1000];
 	int data_dec_len = RSA_public_decrypt(*datalen, *data, data_dec, pub_rsa, padding);
 	if(data_dec_len <= 0) {
+		delete [] data_dec;
 		return(false);
 	}
 	if(destroyOldData) {
@@ -226,12 +536,12 @@ bool cRsa::public_decrypt(u_char **data, size_t *datalen, bool destroyOldData) {
 
 string cRsa::getError() {
 	#ifdef HAVE_OPENSSL
-	char *error_buffer = new FILE_LINE(0) char[1000];;
+	#if OPENSSL_VERSION_NUMBER < 0x10100000L
 	ERR_load_crypto_strings();
-	ERR_error_string(ERR_get_error(), error_buffer);
-	string error = error_buffer;
-	delete [] error_buffer;
-	return(error);
+	#endif
+	char error_buffer[256];
+	ERR_error_string_n(ERR_get_error(), error_buffer, sizeof(error_buffer));
+	return(string(error_buffer));
 	#else
 	return("openssl library is not present");
 	#endif
@@ -239,22 +549,49 @@ string cRsa::getError() {
 
 
 void cAesKey::generate_keys() {
-	srand(getTimeUS());
-	ckey.resize(0);
-	for(int i = 0; i < 32; i++) {
-		char ch = (char)((double)rand() * ('z' - '0') / RAND_MAX + '0');
-		ckey.append(1, ch);
+	static const char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+	const unsigned alphabet_len = sizeof(alphabet) - 1;
+	u_char rnd[48];
+	bool ok_rnd = false;
+	#ifdef HAVE_OPENSSL
+	ok_rnd = (RAND_bytes(rnd, sizeof(rnd)) == 1);
+	#endif
+	if(!ok_rnd) {
+		unsigned int seed = (unsigned int)(getTimeUS() ^ ((u_int64_t)get_unix_tid() << 16));
+		for(size_t i = 0; i < sizeof(rnd); i++) {
+			rnd[i] = (u_char)(rand_r(&seed) & 0xFF);
+		}
 	}
-	ivec.resize(0);
+	ckey.resize(32);
+	for(int i = 0; i < 32; i++) {
+		ckey[i] = alphabet[rnd[i] % alphabet_len];
+	}
+	ivec.resize(16);
 	for(int i = 0; i < 16; i++) {
-		char ch = (char)((double)rand() * ('z' - '0') / RAND_MAX + '0');
-		ivec.append(1, ch);
+		ivec[i] = alphabet[rnd[32 + i] % alphabet_len];
 	}
 }
 
 cAes::cAes() {
 	ctx_enc = NULL;
 	ctx_dec = NULL;
+}
+
+cAes::cAes(const cAes &other) {
+	ctx_enc = NULL;
+	ctx_dec = NULL;
+	key = other.key;
+	cipher = other.cipher;
+}
+
+cAes &cAes::operator=(const cAes &other) {
+	if(this != &other) {
+		destroyCtxEnc();
+		destroyCtxDec();
+		key = other.key;
+		cipher = other.cipher;
+	}
+	return(*this);
 }
 
 cAes::~cAes() {
@@ -273,28 +610,64 @@ const EVP_CIPHER *cAes::getCipher() {
 	}
 	return(rslt);
 }
+
+static bool aesInitCtx(EVP_CIPHER_CTX **ctx, const EVP_CIPHER *c, const cAesKey &key, bool encrypt) {
+	if(!c) {
+		return(false);
+	}
+	int key_len = EVP_CIPHER_key_length(c);
+	int iv_len = EVP_CIPHER_iv_length(c);
+	if(key_len < 0 || key_len > EVP_MAX_KEY_LENGTH || iv_len < 0 || iv_len > EVP_MAX_IV_LENGTH ||
+	   (key_len > 0 && key.ckey.empty()) || (iv_len > 0 && key.ivec.empty())) {
+		return(false);
+	}
+	*ctx = EVP_CIPHER_CTX_new();
+	if(!*ctx) {
+		return(false);
+	}
+	u_char key_buf[EVP_MAX_KEY_LENGTH];
+	u_char iv_buf[EVP_MAX_IV_LENGTH];
+	memset(key_buf, 0, sizeof(key_buf));
+	memset(iv_buf, 0, sizeof(iv_buf));
+	if(key_len > 0) {
+		memcpy(key_buf, key.ckey.data(), min<size_t>(key.ckey.size(), (size_t)key_len));
+	}
+	if(iv_len > 0) {
+		memcpy(iv_buf, key.ivec.data(), min<size_t>(key.ivec.size(), (size_t)iv_len));
+	}
+	int ok = encrypt ? EVP_EncryptInit_ex(*ctx, c, NULL, key_len > 0 ? key_buf : NULL, iv_len > 0 ? iv_buf : NULL)
+			 : EVP_DecryptInit_ex(*ctx, c, NULL, key_len > 0 ? key_buf : NULL, iv_len > 0 ? iv_buf : NULL);
+	OPENSSL_cleanse(key_buf, sizeof(key_buf));
+	OPENSSL_cleanse(iv_buf, sizeof(iv_buf));
+	if(!ok) {
+		ERR_clear_error();
+		EVP_CIPHER_CTX_free(*ctx);
+		*ctx = NULL;
+		return(false);
+	}
+	return(true);
+}
 #endif
 
 bool cAes::encrypt(u_char *data, size_t datalen, u_char **data_enc, size_t *datalen_enc, bool final) {
 	#ifdef HAVE_OPENSSL
 	*data_enc = NULL;
 	*datalen_enc = 0;
+	ERR_clear_error();
 	if(!ctx_enc) {
 		if(!data && final) {
 			return(true);
 		}
-		ctx_enc = EVP_CIPHER_CTX_new();
-		if(!EVP_EncryptInit(ctx_enc, getCipher(), (u_char*)key.ckey.c_str(), (u_char*)key.ivec.c_str())) {
-			EVP_CIPHER_CTX_free(ctx_enc);
-			ctx_enc = NULL;
+		if(!aesInitCtx(&ctx_enc, getCipher(), key, true)) {
 			return(false);
 		}
 	}
-	*data_enc = new FILE_LINE(0) u_char[datalen * 2 + 1000];
+	*data_enc = new FILE_LINE(0) u_char[datalen + 64];
 	int datalen_enc_part1 = 0;
 	int datalen_enc_part2 = 0;
 	if(datalen) {
 		if(!EVP_EncryptUpdate(ctx_enc, *data_enc, &datalen_enc_part1, data, datalen)) {
+			ERR_clear_error();
 			delete [] *data_enc;
 			*data_enc = NULL;
 			destroyCtxEnc();
@@ -302,7 +675,8 @@ bool cAes::encrypt(u_char *data, size_t datalen, u_char **data_enc, size_t *data
 		}
 	}
 	if(final) {
-		if(!EVP_EncryptFinal(ctx_enc, *data_enc + datalen_enc_part1, &datalen_enc_part2)) {
+		if(!EVP_EncryptFinal_ex(ctx_enc, *data_enc + datalen_enc_part1, &datalen_enc_part2)) {
+			ERR_clear_error();
 			delete [] *data_enc;
 			*data_enc = NULL;
 			destroyCtxEnc();
@@ -325,18 +699,16 @@ bool cAes::decrypt(u_char *data, size_t datalen, u_char **data_dec, size_t *data
 	#ifdef HAVE_OPENSSL
 	*data_dec = NULL;
 	*datalen_dec = 0;
+	ERR_clear_error();
 	if(!ctx_dec) {
 		if(!data && final) {
 			return(true);
 		}
-		ctx_dec = EVP_CIPHER_CTX_new();
-		if(!EVP_DecryptInit(ctx_dec, getCipher(), (u_char*)key.ckey.c_str(), (u_char*)key.ivec.c_str())) {
-			EVP_CIPHER_CTX_free(ctx_dec);
-			ctx_dec = NULL;
+		if(!aesInitCtx(&ctx_dec, getCipher(), key, false)) {
 			return(false);
 		}
 	}
-	*data_dec = new FILE_LINE(0) u_char[datalen + 1000];
+	*data_dec = new FILE_LINE(0) u_char[datalen + 64];
 	int datalen_dec_part1 = 0;
 	int datalen_dec_part2 = 0;
 	if(datalen) {
@@ -347,6 +719,7 @@ bool cAes::decrypt(u_char *data, size_t datalen, u_char **data_dec, size_t *data
 				ERR_error_string_n(err_code, err_msg, sizeof(err_msg));
 				syslog(LOG_ERR, "Error in decrypt: %s (%lu)\n", err_msg, err_code);
 			}
+			ERR_clear_error();
 			delete [] *data_dec;
 			*data_dec = NULL;
 			destroyCtxDec();
@@ -354,13 +727,14 @@ bool cAes::decrypt(u_char *data, size_t datalen, u_char **data_dec, size_t *data
 		}
 	}
 	if(final) {
-		if(!EVP_DecryptFinal(ctx_dec, *data_dec + datalen_dec_part1, &datalen_dec_part2)) {
+		if(!EVP_DecryptFinal_ex(ctx_dec, *data_dec + datalen_dec_part1, &datalen_dec_part2)) {
 			unsigned long err_code = ERR_get_error();
 			if(err_code) {
 				char err_msg[256];
 				ERR_error_string_n(err_code, err_msg, sizeof(err_msg));
 				syslog(LOG_ERR, "Error in decrypt: %s (%lu)\n", err_msg, err_code);
 			}
+			ERR_clear_error();
 			delete [] *data_dec;
 			*data_dec = NULL;
 			destroyCtxDec();
@@ -395,7 +769,6 @@ string cAes::getError() {
 void cAes::destroyCtxEnc() {
 	#ifdef HAVE_OPENSSL
 	if(ctx_enc) {
-		EVP_CIPHER_CTX_cleanup(ctx_enc);
 		EVP_CIPHER_CTX_free(ctx_enc);
 		ctx_enc = NULL;
 	}
@@ -405,7 +778,6 @@ void cAes::destroyCtxEnc() {
 void cAes::destroyCtxDec() {
 	#ifdef HAVE_OPENSSL
 	if(ctx_dec) {
-		EVP_CIPHER_CTX_cleanup(ctx_dec);
 		EVP_CIPHER_CTX_free(ctx_dec);
 		ctx_dec = NULL;
 	}
@@ -623,10 +995,11 @@ bool cSocket::listen() {
 			setError("cannot bind to port [%d] error:[%s] - trying again after 5 seconds", port, strerror(errno));
 			sleep(5);
 		}
+		if(terminate || CR_TERMINATE()) {
+			close();
+			return(false);
+		}
 		if(!udp) {
-			if(terminate || CR_TERMINATE()) {
-				return(false);
-			}
 			rsltListen = ::listen(handle, 512);
 			if(rsltListen == -1) {
 				clearError();
@@ -685,7 +1058,7 @@ bool cSocket::await(cSocket **clientSocket) {
 				doAccept = true;
 			}
 		}
-		if(doAccept) {
+		if(doAccept && !terminate) {
 			vmIP clientIP;
 			vmPort clientPort;
 			clientHandle = socket_accept(handle, &clientIP, &clientPort);
@@ -740,7 +1113,7 @@ bool cSocket::write(u_char *data, size_t dataLen) {
 		}
 	}
 	lastTimeOkWrite = getTimeUS();
-	return(true);
+	return(dataLenWrited == dataLen);
 }
 
 bool cSocket::write(const char *data) {
@@ -765,6 +1138,10 @@ bool cSocket::_write(u_char *data, size_t *dataLen) {
 		fds[0].events = POLLOUT;
 		int rsltPool = poll(fds, 1, timeouts.write * 1000);
 		if(rsltPool < 0) {
+			if(errno == EINTR) {
+				*dataLen = 0;
+				return(true);
+			}
 			*dataLen = 0;
 			setError(_se_loss_connection, "failed poll()");
 			perror("poll()");
@@ -782,6 +1159,10 @@ bool cSocket::_write(u_char *data, size_t *dataLen) {
 		tv.tv_usec = 0;
 		int rsltSelect = select(handle + 1, (fd_set *) 0, &wfds, (fd_set *) 0, &tv);
 		if(rsltSelect < 0) {
+			if(errno == EINTR) {
+				*dataLen = 0;
+				return(true);
+			}
 			*dataLen = 0;
 			setError(_se_loss_connection, "failed select()");
 			perror("select()");
@@ -795,6 +1176,9 @@ bool cSocket::_write(u_char *data, size_t *dataLen) {
 		ssize_t sendLen = send(handle, data, *dataLen, MSG_NOSIGNAL);
 		if(sendLen > 0) {
 			*dataLen = sendLen;
+		} else if(sendLen < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+			*dataLen = 0;
+			return(true);
 		} else {
 			*dataLen = 0;
 			return(false);
@@ -828,6 +1212,10 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 			     << " fds[0].revents " << fds[0].revents << endl;
 		}
 		if(rsltPool < 0) {
+			if(errno == EINTR) {
+				*dataLen = 0;
+				return(true);
+			}
 			*dataLen = 0;
 			setError(_se_loss_connection, "failed poll()");
 			perror("poll()");
@@ -845,6 +1233,10 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 		tv.tv_usec = 0;
 		int rsltSelect = select(handle + 1, &rfds, (fd_set *) 0, (fd_set *) 0, &tv);
 		if(rsltSelect < 0) {
+			if(errno == EINTR) {
+				*dataLen = 0;
+				return(true);
+			}
 			*dataLen = 0;
 			setError(_se_loss_connection, "failed select()");
 			perror("select()");
@@ -968,7 +1360,7 @@ bool cSocket::read(u_char *data, size_t *dataLen, bool quietEwouldblock, bool de
 				}
 				return(false);
 			}
-			if(errno != EWOULDBLOCK) {
+			if(errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) {
 				if(errno != 0 && !quietEwouldblock && !(isTerminate() || CR_TERMINATE())) {
 					setError(_se_loss_connection, "failed read()");
 				}
@@ -1033,7 +1425,7 @@ bool cSocket::decodeAesReadBuffer(u_char *data, size_t dataLen, u_char **data_de
 	return(aes.decrypt(data, dataLen, data_dec, dataLenDec, final));
 }
 
-bool cSocket::checkHandleRead() {
+bool cSocket::checkHandleRead(bool peek) {
 	if(!okHandle()) {
 		return(false);
 	}
@@ -1045,9 +1437,12 @@ bool cSocket::checkHandleRead() {
 		fds[0].events = POLLIN;
 		int rsltPool = poll(fds, 1, 100);
 		if(rsltPool < 0) {
-			return(false);
+			return(errno == EINTR);
 		}
 		if(rsltPool > 0 && fds[0].revents) {
+			if(fds[0].revents & (POLLERR | POLLNVAL)) {
+				return(false);
+			}
 			doRead = true;
 		}
 	} else {
@@ -1059,7 +1454,7 @@ bool cSocket::checkHandleRead() {
 		tv.tv_usec = 100000;
 		int rsltSelect = select(handle + 1, &rfds, (fd_set *) 0, (fd_set *) 0, &tv);
 		if(rsltSelect < 0) {
-			return(false);
+			return(errno == EINTR);
 		}
 		if(rsltSelect > 0 && FD_ISSET(handle, &rfds)) {
 			doRead = true;
@@ -1067,8 +1462,9 @@ bool cSocket::checkHandleRead() {
 	}
 	if(doRead) {
 		u_char buffer[10];
-		ssize_t recvLen = recv(handle, buffer, 10, 0);
-		if(!recvLen && errno != EWOULDBLOCK) {
+		errno = 0;
+		ssize_t recvLen = recv(handle, buffer, peek ? 1 : sizeof(buffer), peek ? MSG_PEEK : 0);
+		if(recvLen == 0 || (recvLen < 0 && errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR)) {
 			return(false);
 		}
 	}
@@ -1080,6 +1476,23 @@ bool cSocket::checkHandleWrite() {
 	if(!okHandle()) {
 		return(false);
 	}
+	if(opt_socket_use_poll) {
+		pollfd fds[1];
+		fds[0].fd = handle;
+		fds[0].events = POLLOUT;
+		fds[0].revents = 0;
+		int rsltPoll = poll(fds, 1, 1);
+		if(rsltPoll < 0) {
+			return(errno == EINTR);
+		}
+		if(rsltPoll > 0 && (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))) {
+			return(false);
+		}
+		return(true);
+	}
+	if(handle >= FD_SETSIZE) {
+		return(false);
+	}
 	fd_set wfds;
 	FD_ZERO(&wfds);
 	FD_SET(handle, &wfds);
@@ -1088,7 +1501,7 @@ bool cSocket::checkHandleWrite() {
 	tv.tv_usec = 1000;
 	int rsltSelect = select(handle + 1, (fd_set *) 0, &wfds, (fd_set *) 0, &tv);
 	if(rsltSelect < 0) {
-		return(false);
+		return(errno == EINTR);
 	}
 	return(true);
 	
@@ -1152,14 +1565,12 @@ void cSocket::setError(const char *formatError, ...) {
 		return;
 	}
 	error = _se_error_str;
-	unsigned error_buffer_length = 1024*1024;
-	char *error_buffer = new FILE_LINE(0) char[error_buffer_length];
+	char error_buffer[4096];
 	va_list args;
 	va_start(args, formatError);
-	vsnprintf(error_buffer, error_buffer_length, formatError, args);
+	vsnprintf(error_buffer, sizeof(error_buffer), formatError, args);
 	va_end(args);
 	error_str = error_buffer;
-	delete [] error_buffer;
 	logError();
 }
 
@@ -1227,13 +1638,19 @@ bool cSocketBlock::writeBlock(u_char *data, size_t dataLen, eTypeEncode typeEnco
 		memcpy(xor_key_data, data, dataLen);
 		xorData(xor_key_data, dataLen, xor_key.c_str(), xor_key.length(), 0);
 		data = xor_key_data;
-	} else if(typeEncode == _te_rsa && rsa.isSetPubKey()) {
+	} else if(typeEncode == _te_rsa) {
+		if(!rsa.isSetPubKey()) {
+			return(false);
+		}
 		rsa_data = data;
 		size_t rsa_data_len = dataLen;
 		if(rsa.public_encrypt(&rsa_data, &rsa_data_len, false)) {
 			data = rsa_data;
 			dataLen = rsa_data_len;
 		} else {
+			#ifdef HAVE_OPENSSL
+			ERR_clear_error();
+			#endif
 			return(false);
 		}
 	} else if(typeEncode == _te_aes) {
@@ -1280,6 +1697,15 @@ u_char *cSocketBlock::readBlock(size_t *dataLen, eTypeEncode typeEncode, string 
 	bool blockHeaderOK = false;
 	u_int64_t startTime = getTimeUS();
 	do {
+		#ifdef CLOUD_ROUTER_SERVER
+		if(terminate || CR_TERMINATE()) {
+		#else
+		if(terminate) {
+		#endif
+			rsltRead = false;
+			readBlockError = _sbe_timeout;
+			break;
+		}
 		readBuffer.needFreeSize(readLength, bufferIncLength);
 		rsltRead = read(readBuffer.buffer + readBuffer.length, &readLength, quietEwouldblock);
 		if(rsltRead) {
@@ -1287,7 +1713,9 @@ u_char *cSocketBlock::readBlock(size_t *dataLen, eTypeEncode typeEncode, string 
 				readBuffer.incLength(readLength);
 				if(!blockHeaderOK) {
 					if(readBuffer.length >= sizeof(sBlockHeader)) {
-						if(readBuffer.okBlockHeader(block_header_string)) {
+						u_int32_t maxBlockLength = (typeEncode == _te_rsa) ? (16u * 1024u) : (256u * 1024u * 1024u);
+						if(readBuffer.okBlockHeader(block_header_string) &&
+						   readBuffer.lengthBlockHeader() <= maxBlockLength) {
 							blockHeaderOK = true;
 						} else {
 							rsltRead = false;
@@ -1300,20 +1728,28 @@ u_char *cSocketBlock::readBlock(size_t *dataLen, eTypeEncode typeEncode, string 
 					if(readBuffer.length >= readBuffer.lengthBlockHeader(true)) {
 						if(typeEncode == _te_xor && !xor_key.empty()) {
 							xorData(readBuffer.buffer + sizeof(sBlockHeader), readBuffer.lengthBlockHeader(), xor_key.c_str(), xor_key.length(), 0);
-						} else if(typeEncode == _te_rsa && rsa.isSetPrivKey()) {
-							u_char *rsa_data = readBuffer.buffer + sizeof(sBlockHeader);
-							size_t rsa_data_len = readBuffer.lengthBlockHeader();
-							if(rsa.private_decrypt(&rsa_data, &rsa_data_len, false)) {
-								size_t new_buffer_length = rsa_data_len + sizeof(sBlockHeader);
-								u_char *new_buffer = new FILE_LINE(0) u_char[new_buffer_length];
-								memcpy(new_buffer, readBuffer.buffer, sizeof(sBlockHeader));
-								((sBlockHeader*)new_buffer)->length = rsa_data_len;
-								memcpy(new_buffer + sizeof(sBlockHeader), rsa_data, rsa_data_len);
-								readBuffer.set(new_buffer, new_buffer_length);
-								delete [] rsa_data;
-							} else {
+						} else if(typeEncode == _te_rsa) {
+							if(!rsa.isSetPrivKey()) {
 								rsltRead = false;
 								readBlockError = _sbe_failed_private_decrypt;
+							} else {
+								u_char *rsa_data = readBuffer.buffer + sizeof(sBlockHeader);
+								size_t rsa_data_len = readBuffer.lengthBlockHeader();
+								if(rsa.private_decrypt(&rsa_data, &rsa_data_len, false)) {
+									size_t new_buffer_length = rsa_data_len + sizeof(sBlockHeader);
+									u_char *new_buffer = new FILE_LINE(0) u_char[new_buffer_length];
+									memcpy(new_buffer, readBuffer.buffer, sizeof(sBlockHeader));
+									((sBlockHeader*)new_buffer)->length = rsa_data_len;
+									memcpy(new_buffer + sizeof(sBlockHeader), rsa_data, rsa_data_len);
+									readBuffer.set(new_buffer, new_buffer_length);
+									delete [] rsa_data;
+								} else {
+									#ifdef HAVE_OPENSSL
+									ERR_clear_error();
+									#endif
+									rsltRead = false;
+									readBlockError = _sbe_failed_private_decrypt;
+								}
 							}
 						} else if(typeEncode == _te_aes) {
 							u_char *aes_data;
@@ -1340,7 +1776,11 @@ u_char *cSocketBlock::readBlock(size_t *dataLen, eTypeEncode typeEncode, string 
 				}
 			} else {
 				USLEEP(1000);
+				#ifdef CLOUD_ROUTER_SERVER
+				if((timeout && getTimeUS() > startTime + timeout * 1000000ull) || terminate || CR_TERMINATE()) {
+				#else
 				if((timeout && getTimeUS() > startTime + timeout * 1000000ull) || terminate) {
+				#endif
 					rsltRead = false;
 					readBlockError = _sbe_timeout;
 					break;
@@ -1374,29 +1814,29 @@ bool cSocketBlock::readBlock(string *str, eTypeEncode typeEncode, string xor_key
 	}
 }
 
-string cSocketBlock::readLine(u_char **remainder, size_t *remainder_length) {
+string cSocketBlock::readLine(u_char **remainder, size_t *remainder_length, u_int16_t timeout) {
+	static const size_t maxLineLength = 4 * 1024 * 1024;
 	string line;
 	size_t bufferLength = 10 * 1024;
 	u_char *buffer = new FILE_LINE(0) u_char[bufferLength];
 	bool rsltRead = true;
+	bool foundEndLine = false;
 	readBuffer.clear();
 	size_t readLength = bufferLength;
-	while((rsltRead = read(buffer, &readLength))) {
+	u_int64_t startTime = getTimeUS();
+	while(!terminate && !CR_TERMINATE() && (rsltRead = read(buffer, &readLength))) {
 		if(readLength) {
 			size_t endLinePos = 0;
 			for(size_t i = 0; i < readLength; i++) {
-				if(buffer[i] == '\r' || buffer[i] == '\n') {
+				if(buffer[i] == '\n') {
 					endLinePos = i;
+					foundEndLine = true;
 					break;
 				}
 			}
-			if(endLinePos) {
+			if(foundEndLine) {
 				if(remainder) {
-					size_t pos = endLinePos;
-					while(pos < readLength && 
-					      (buffer[pos] == '\r' || buffer[pos] == '\n')) {
-						++pos;
-					}
+					size_t pos = endLinePos + 1;
 					if(pos < readLength) {
 						size_t _remainder_length = readLength - pos;
 						*remainder = new FILE_LINE(0) u_char[_remainder_length];
@@ -1406,16 +1846,28 @@ string cSocketBlock::readLine(u_char **remainder, size_t *remainder_length) {
 						}
 					}
 				}
-			}
-			line += string((char*)buffer, endLinePos ? endLinePos : readLength);
-			if(endLinePos) {
+				line.append((char*)buffer, endLinePos);
+				if(!line.empty() && line[line.length() - 1] == '\r') {
+					line.erase(line.length() - 1);
+				}
 				break;
 			}
-			
+			line.append((char*)buffer, readLength);
+			if(line.length() > maxLineLength) {
+				line.clear();
+				break;
+			}
 		} else {
 			USLEEP(1000);
 		}
+		if(timeout && getTimeUS() > startTime + timeout * 1000000ull) {
+			line.clear();
+			break;
+		}
 		readLength = bufferLength;
+	}
+	if(!foundEndLine) {
+		line.clear();
 	}
 	delete [] buffer;
 	return(line);
@@ -1453,6 +1905,9 @@ void cSocketBlock::readDecodeAesAndResendTo(cSocketBlock *dest, u_char *remainde
 			} else {
 				dest->write(data_dec, data_dec_len);
 			}
+			if(rsltBuffer) {
+				rsltBuffer->add(data_dec, data_dec_len);
+			}
 		}
 		if(data_dec) {
 			delete [] data_dec;
@@ -1464,23 +1919,24 @@ void cSocketBlock::readDecodeAesAndResendTo(cSocketBlock *dest, u_char *remainde
 	size_t bufferLen = 10000;
 	u_char *buffer = new FILE_LINE(0) u_char[bufferLen];
 	unsigned counter = 0;
-	while(!CR_TERMINATE()) {
+	while(!CR_TERMINATE() && !this->isTerminate() && !(dest && dest->isTerminate())) {
 		size_t len = bufferLen;
 		if(this->read(buffer, &len, counter > 0 || remainder)) {
 			if(len) {
 				u_char *data_dec;
 				size_t data_dec_len;
 				this->decodeAesReadBuffer(buffer, len, &data_dec, &data_dec_len, false);
+				bool writeOk = true;
 				if(data_dec_len) {
 					if(resend_aes) {
 						u_char *data_enc;
 						size_t datalen_enc;
 						if(resend_aes->encrypt(data_dec, data_dec_len, &data_enc, &datalen_enc, false)) {
-							dest->write(data_enc, datalen_enc);
+							writeOk = dest->write(data_enc, datalen_enc);
 							delete [] data_enc;
 						}
 					} else {
-						dest->write(data_dec, data_dec_len);
+						writeOk = dest->write(data_dec, data_dec_len);
 					}
 					if(rsltBuffer) {
 						rsltBuffer->add(data_dec, data_dec_len);
@@ -1491,6 +1947,9 @@ void cSocketBlock::readDecodeAesAndResendTo(cSocketBlock *dest, u_char *remainde
 				}
 				if(CR_VERBOSE().socket_decode) {
 					verb_str += "data: " + intToString(len) + "/d:" + intToString(data_dec_len) + "; ";
+				}
+				if(!writeOk && !rsltBuffer) {
+					break;
 				}
 			} else {
 				USLEEP(200);
@@ -1532,11 +1991,13 @@ void cSocketBlock::readDecodeAesAndResendTo(cSocketBlock *dest, u_char *remainde
 		delete [] remainder;
 	}
 	if(resend_aes) {
-		u_char *data_enc;
-		size_t datalen_enc;
-		if(resend_aes->encrypt((u_char*)"", 0, &data_enc, &datalen_enc, true)) {
-			dest->write(data_enc, datalen_enc);
-			delete [] data_enc;
+		if(!CR_TERMINATE() && !this->isTerminate() && !(dest && dest->isTerminate())) {
+			u_char *data_enc;
+			size_t datalen_enc;
+			if(resend_aes->encrypt((u_char*)"", 0, &data_enc, &datalen_enc, true)) {
+				dest->write(data_enc, datalen_enc);
+				delete [] data_enc;
+			}
 		}
 		delete resend_aes;
 	}
@@ -1627,11 +2088,15 @@ bool cServer::_listen_start(const char *name, string host, u_int16_t port, bool 
 void cServer::listen_stop(unsigned index) {
 	if(listen_socket[index]) {
 		listen_socket[index]->setTerminate();
-		listen_socket[index]->close();
+		int fd = listen_socket[index]->getHandle();
+		if(fd >= 0) {
+			::shutdown(fd, SHUT_RDWR);
+		}
 		if(listen_thread[index]) {
 			pthread_join(listen_thread[index], NULL);
 			listen_thread[index] = 0;
 		}
+		listen_socket[index]->close();
 		delete listen_socket[index];
 		listen_socket[index] = NULL;
 	}
@@ -1668,7 +2133,7 @@ void cServer::listen_process(int index) {
 					delete clientSocket;
 				} else 
 				#endif
-				if(!CR_TERMINATE()) {
+				if(!CR_TERMINATE() && !(listen_socket[index] && listen_socket[index]->isTerminate())) {
 					if(CR_VERBOSE().connect_info && !disable_verbose_connect_from) {
 						ostringstream verbstr;
 						verbstr << "NEW CONNECTION FROM: " 
@@ -1678,6 +2143,7 @@ void cServer::listen_process(int index) {
 					}
 					createConnection(clientSocket);
 				} else {
+					clientSocket->close();
 					delete clientSocket;
 				}
 			}
@@ -1708,7 +2174,9 @@ void cServer::listen_process(int index) {
 
 void cServer::createConnection(cSocket *socket) {
 	cServerConnection *connection = new FILE_LINE(0) cServerConnection(socket, simple_read);
-	connection->connection_start();
+	if(!connection->connection_start()) {
+		delete connection;
+	}
 }
 
 void cServer::evData(u_char */*data*/, size_t /*dataLen*/, vmIP /*ip*/, vmPort /*port*/, vmIP /*local_ip*/, vmPort /*local_port*/, cSocket */*socket*/) {
@@ -1735,8 +2203,7 @@ cServerConnection::~cServerConnection() {
 }
 
 bool cServerConnection::connection_start() {
-	vm_pthread_create_autodestroy("cServerConnection::connection_start", &thread, NULL, cServerConnection::connection_process, this, __FILE__, __LINE__);
-	return(true);
+	return(vm_pthread_create_autodestroy("cServerConnection::connection_start", &thread, NULL, cServerConnection::connection_process, this, __FILE__, __LINE__) == 0);
 }
 
 void *cServerConnection::connection_process(void *arg) {

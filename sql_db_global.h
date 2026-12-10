@@ -87,7 +87,7 @@ public:
 	void set(const char *table, const char *idColumn = NULL, class SqlDb *sqlDb = NULL, bool useLockAutoInc = true);
 	u_int64_t getId(const char *table, const char *idColumn = NULL, class SqlDb *sqlDb = NULL);
 private:
-	u_int64_t get_last_id(const char *table, const char *idColumn = NULL, SqlDb *sqlDb = NULL);
+	u_int64_t get_last_id(const char *table, const char *idColumn = NULL, SqlDb *sqlDb = NULL, bool *ok = NULL);
 	void lock_autoinc() {
 		__SYNC_LOCK(_sync_autoinc);
 	}
@@ -128,7 +128,7 @@ public:
 	void registerAutoincrement(cSqlDbAutoIncrement *autoincrement, SqlDb *sqlDb = NULL);
 	void merge(cSqlDbCodebook *dst, SqlDb *dst_db, const char *table_name);
 private:
-	void _load(map<string, unsigned> *data, bool *overflow, SqlDb *sqlDb = NULL);
+	bool _load(map<string, unsigned> *data, bool *overflow, SqlDb *sqlDb = NULL);
 	void _load(map<unsigned, string> *data_r, SqlDb *sqlDb = NULL);
 	static void *_loadInBackground(void *arg);
 	void lock_data() {
@@ -211,6 +211,7 @@ public:
 	cSqlDbData();
 	~cSqlDbData();
 	void init(bool loadAll, unsigned limitTableRows, SqlDb *sqlDb, bool reload = false);
+	void invalidate();
 	unsigned getCbId(cSqlDbCodebook::eTypeCodebook type, const char *stringValue, bool enableInsert = false, bool enableAutoLoad =  false,
 			 string *insertQuery = NULL, SqlDb *sqlDb = NULL);
 	unsigned getCbId(cSqlDbCodebook::eTypeCodebook type, string &stringValue, bool enableInsert = false, bool enableAutoLoad =  false,
@@ -235,6 +236,8 @@ private:
 	cSqlDbCodebooks *codebooks;
 	cSqlDbAutoIncrement *autoincrement;
 	volatile int _sync_data;
+	volatile bool initialized;
+	volatile bool need_reload;
 };
 
 
@@ -341,7 +344,12 @@ void __store_prepare_queries(list<string> *queries, cSqlDbData *dbData, cDbCalls
 			     #if CLOUD_ROUTER_SERVER
 			     int cdr_check_exists_callid,
 			     #endif
-			     long unsigned maxAllowedPacket);
+			     long unsigned maxAllowedPacket,
+			     bool *prepareOk = NULL
+			     #if CLOUD_ROUTER_SERVER
+			     , vector<cDbCalls::sDbCall> *pendingDbCalls = NULL
+			     #endif
+			     );
 string mysqlCharsetSafe();
 int mysqlCharsetMaxMb();
 

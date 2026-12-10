@@ -28,8 +28,11 @@
 #include <openssl/aes.h>
 #include <openssl/evp.h>
 #include <openssl/err.h>
+#include <openssl/rand.h>
+#include <openssl/crypto.h>
 #else
 typedef u_char RSA;
+typedef u_char EVP_PKEY;
 typedef u_char EVP_CIPHER_CTX;
 #endif
 
@@ -46,8 +49,11 @@ using namespace std;
 struct sCloudRouterVerbose {
 	sCloudRouterVerbose() {
 		memset(this, 0, sizeof(*this));
+		#ifdef CLOUD_ROUTER_CLIENT
 		extern int opt_server_log_suppress;
-		if(!opt_server_log_suppress) {
+		if(!opt_server_log_suppress)
+		#endif
+		{
 			start_server = true;
 			start_client = true;
 			connect_command = true;
@@ -78,17 +84,23 @@ public:
 	};
 public:
 	cRsa();
+	cRsa(const cRsa &other);
+	cRsa &operator=(const cRsa &other);
 	~cRsa();
+	void clear();
 	void generate_keys(unsigned keylen = 2048);
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	EVP_PKEY *create_pkey(const char *key, eTypeKey typeKey);
+	EVP_PKEY *create_pkey(eTypeKey typeKey);
+	#else
 	RSA *create_rsa(const char *key, eTypeKey typeKey);
 	RSA *create_rsa(eTypeKey typeKey);
+	#endif
 	bool public_encrypt(u_char **data, size_t *datalen, bool destroyOldData);
 	bool private_decrypt(u_char **data, size_t *datalen, bool destroyOldData);
 	bool private_encrypt(u_char **data, size_t *datalen, bool destroyOldData);
 	bool public_decrypt(u_char **data, size_t *datalen, bool destroyOldData);
-	void setPubKey(string pub_key) {
-		this->pub_key = pub_key;
-	}
+	void setPubKey(string pub_key);
 	string getPrivKey() {
 		return(this->priv_key);
 	}
@@ -109,8 +121,13 @@ private:
 	string priv_key;
 	string pub_key_gener;
 	string pub_key;
+	#if defined(HAVE_OPENSSL) && OPENSSL_VERSION_NUMBER >= 0x10100000L
+	EVP_PKEY *priv_pkey;
+	EVP_PKEY *pub_pkey;
+	#else
 	RSA *priv_rsa;
 	RSA *pub_rsa;
+	#endif
 	int padding;
 };
 
@@ -142,6 +159,8 @@ public:
 class cAes {
 public:
 	cAes();
+	cAes(const cAes &other);
+	cAes &operator=(const cAes &other);
 	~cAes();
 	void generate_keys() {
 		key.generate_keys();
@@ -180,16 +199,43 @@ private:
 
 class cBlockIP {
 public:
+	cBlockIP() {
+		pthread_rwlock_init(&rwlock, NULL);
+		last_cleanup_ms = 0;
+	}
+	~cBlockIP() {
+		pthread_rwlock_destroy(&rwlock);
+	}
 	void setBlock(vmIP ip, unsigned expirationS) {
-		block_ip_time[ip] = getTimeMS_rdtsc() + expirationS * 1000;
+		u_int64_t now_ms = getTimeMS_rdtsc();
+		pthread_rwlock_wrlock(&rwlock);
+		if(block_ip_time.size() > 1000 && now_ms > last_cleanup_ms + 60000ull) {
+			for(map<vmIP, u_int64_t>::iterator iter = block_ip_time.begin(); iter != block_ip_time.end(); ) {
+				if(iter->second <= now_ms) {
+					block_ip_time.erase(iter++);
+				} else {
+					++iter;
+				}
+			}
+			last_cleanup_ms = now_ms;
+		}
+		block_ip_time[ip] = now_ms + (u_int64_t)expirationS * 1000ull;
+		pthread_rwlock_unlock(&rwlock);
 	}
 	bool isBlocked(vmIP ip) {
+		u_int64_t now_ms = getTimeMS_rdtsc();
+		pthread_rwlock_rdlock(&rwlock);
 		map<vmIP, u_int64_t>::iterator iter = block_ip_time.find(ip);
-		return(iter != block_ip_time.end() &&
-		       block_ip_time[ip] > getTimeMS_rdtsc());
+		bool blocked = (iter != block_ip_time.end() && iter->second > now_ms);
+		pthread_rwlock_unlock(&rwlock);
+		return(blocked);
 	}
 private:
+	cBlockIP(const cBlockIP&);
+	cBlockIP& operator=(const cBlockIP&);
 	map<vmIP, u_int64_t> block_ip_time;
+	pthread_rwlock_t rwlock;
+	u_int64_t last_cleanup_ms;
 };
 
 
@@ -205,14 +251,16 @@ public:
                 if(iter != ip_counter.end()) {
                         if(inc >= 0) {
                                 iter->second += inc;
+                                rslt = iter->second;
                         } else {
                                 if(iter->second <= (unsigned)-inc) {
-                                        iter->second = 0;
+                                        ip_counter.erase(iter);
+                                        rslt = 0;
                                 } else {
                                         iter->second += inc;
+                                        rslt = iter->second;
                                 }
                         }
-                        rslt = iter->second;
                 } else {
                         if(inc > 0) {
                                 ip_counter[ip] = inc;
@@ -261,12 +309,23 @@ public:
 public:
 	cCounterIP_per_interval(u_int64_t interval_ms = 10000) {
 		this->interval_ms = interval_ms;
+		this->last_cleanup_ms = 0;
 		_sync_lock = 0;
 	}
 	u_int32_t inc(vmIP ip) {
 		u_int32_t rslt = 0;
 		lock();
 		u_int64_t act_time_ms = getTimeMS_rdtsc();
+		if(ip_counter.size() > 1000 && act_time_ms > last_cleanup_ms + interval_ms) {
+			for(map<vmIP, sCountInterval>::iterator it = ip_counter.begin(); it != ip_counter.end(); ) {
+				if(act_time_ms > it->second.start_interval_ms + interval_ms) {
+					ip_counter.erase(it++);
+				} else {
+					++it;
+				}
+			}
+			last_cleanup_ms = act_time_ms;
+		}
 		map<vmIP, sCountInterval>::iterator iter = ip_counter.find(ip);
 		if(iter != ip_counter.end()) {
 			if(act_time_ms > iter->second.start_interval_ms + interval_ms) {
@@ -295,8 +354,10 @@ private:
         }
 private:
 	u_int64_t interval_ms;
+	u_int64_t last_cleanup_ms;
         map<vmIP, sCountInterval> ip_counter;
-        volatile int _sync_lock;};
+        volatile int _sync_lock;
+};
 
 
 struct sHost {
@@ -397,7 +458,7 @@ public:
 	void decodeXorKeyReadBuffer(u_char *data, size_t dataLen);
 	bool encodeAesWriteBuffer(u_char *data, size_t dataLen, u_char **data_enc, size_t *dataLenEnc, bool final);
 	bool decodeAesReadBuffer(u_char *data, size_t dataLen, u_char **data_dec, size_t *dataLenDec, bool final);
-	bool checkHandleRead();
+	bool checkHandleRead(bool peek = false);
 	bool checkHandleWrite();
 	bool okHandle() {
 		return(handle >= 0);
@@ -647,18 +708,24 @@ public:
 	bool readBlockTimeout(string *str, u_int16_t timeout, eTypeEncode typeCode = _te_na, string xor_key = "", bool quietEwouldblock = false) {
 		return(readBlock(str, typeCode, xor_key, quietEwouldblock, timeout));
 	}
-	string readLine(u_char **remainder = NULL, size_t *remainder_length = NULL);
+	string readLine(u_char **remainder = NULL, size_t *remainder_length = NULL, u_int16_t timeout = 30);
 	void readDecodeAesAndResendTo(cSocketBlock *dest, u_char *remainder = NULL, size_t remainder_length = 0, u_int16_t timeout = 0,
 				      SimpleBuffer *rsltBuffer = NULL,
 				      cAesKey *resend_aes_key = NULL, const char *resend_aes_cipher = NULL);
 	void generate_rsa_keys(unsigned keylen = 2048) {
 		rsa.generate_keys(keylen);
 	}
+	void set_rsa_keys(const cRsa &src) {
+		rsa = src;
+	}
+	void clear_rsa_keys() {
+		rsa.clear();
+	}
 	string get_rsa_pub_key() {
 		return(rsa.getPubKey());
 	}
 	void set_rsa_pub_key(string key) {
-		return(rsa.setPubKey(key));
+		rsa.setPubKey(key);
 	}
 	void sendEnd() {
 		if(aes.isSetKeys()) {

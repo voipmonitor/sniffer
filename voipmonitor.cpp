@@ -2262,7 +2262,9 @@ int SqlInitSchema(string *rsltConnectErrorString = NULL) {
 			sleep(1);
 		}
 		if(rsltConnect && sqlDb->connected()) {
-			if(!is_read_from_file_simple() &&
+			if(connectId == 0 &&
+			   !is_read_from_file_simple() &&
+			   !isCloud() &&
 			   sqlDb->getDbName() == "mysql" &&
 			   sqlDb->getDbVersion() >= 80000 && sqlDb->getDbVersion() < 80400) {
 				if(is_support_for_mysql_new_store()) {
@@ -2279,13 +2281,15 @@ int SqlInitSchema(string *rsltConnectErrorString = NULL) {
 					}
 				}
 			}
-			if(opt_save_energylevels &&
+			if(connectId == 0 &&
+			   opt_save_energylevels &&
 			   sqlDb->getDbName() == "mysql" &&
 			   sqlDb->getDbVersion() < 50601) {
 				cLogSensor::log(cLogSensor::critical, "The save-energylevels option is supported for mysql since version 5.6.1. Please update mysql if you require this option enabled.");
 				opt_save_energylevels = false;
 			}
-			if(opt_mysql_latin1_utf_bytes &&
+			if(connectId == 0 &&
+			   opt_mysql_latin1_utf_bytes &&
 			   sqlDb->getDbVersion() > 0 && sqlDb->getDbVersion() < 50503) {
 				cLogSensor::log(cLogSensor::warning, "Your database version does not support the utf8mb4 character set (supported since version 5.5.3) - the mysql_latin1_utf_bytes option has been disabled.");
 				opt_mysql_latin1_utf_bytes = false;
@@ -2299,7 +2303,9 @@ int SqlInitSchema(string *rsltConnectErrorString = NULL) {
 					}
 					sql_disable_next_attempt_if_error = 0;
 				}
-				sqlDb->checkDbMode();
+				if(connectId == 0) {
+					sqlDb->checkDbMode();
+				}
 				if(!opt_database_backup) {
 					if(!(opt_disable_dbupgradecheck || is_read_from_file_simple() ||
 					     (is_client() && 
@@ -2320,12 +2326,16 @@ int SqlInitSchema(string *rsltConnectErrorString = NULL) {
 							}
 						}
 					}
-					sqlDb->updateSensorState();
-					set_context_config_after_check_db_schema();
+					if(connectId == 0) {
+						sqlDb->updateSensorState();
+						set_context_config_after_check_db_schema();
+					}
 				}
-				sensorsMap.fillSensors(sqlDb);
-				if(enable_register_engine && !opt_database_backup) {
-					initRegistersDb(sqlDb);
+				if(connectId == 0) {
+					sensorsMap.fillSensors(sqlDb);
+					if(enable_register_engine && !opt_database_backup) {
+						initRegistersDb(sqlDb);
+					}
 				}
 			}
 		} else {
@@ -3185,7 +3195,7 @@ void stop_cloud_or_client() {
 	} else if(is_client()) {
 		snifferClientStop(snifferClientService);
 		snifferClientService = NULL;
-		if(opt_next_server_connections > 0) {
+		if(opt_next_server_connections > 0 && snifferClientNextServices) {
 			for(int i = 0; i < opt_next_server_connections; i++) {
 				snifferClientStop(snifferClientNextServices[i]);
 			}
@@ -4554,7 +4564,7 @@ int main(int argc, char *argv[]) {
 		   snifferClientOptions_charts_cache.hosts.isSet()) {
 			snifferClientService_charts_cache = snifferClientStart(&snifferClientOptions_charts_cache, NULL, snifferClientService_charts_cache);
 		}
-	} else if(is_server() && !is_read_from_file_simple()) {
+	} else if(is_server() && !is_read_from_file_simple() && !opt_test && !opt_database_backup && !opt_generator) {
 		snifferServerStart();
 	}
 
@@ -4607,6 +4617,7 @@ int main(int argc, char *argv[]) {
 					if(wdt) {
 						delete wdt;
 					}
+					snifferServerStop();
 					return 1;
 				} else {
 					syslog(LOG_ERR, "%s", (connectErrorString + " - trying again after 10s").c_str());
@@ -4619,6 +4630,7 @@ int main(int argc, char *argv[]) {
 			string connectErrorString;
 			if(SqlInitSchema(&connectErrorString) <= 0) {
 				syslog(LOG_ERR, "%s", (connectErrorString + " - exit!").c_str());
+				snifferServerStop();
 				return 1;
 			}
 		}
@@ -4650,6 +4662,7 @@ int main(int argc, char *argv[]) {
 			main_init_sqlstore();
 			int rslt_main_init_read = main_init_read();
 			if(rslt_main_init_read) {
+				snifferServerStop();
 				return(rslt_main_init_read);
 			}
 			main_term_read();
@@ -4658,8 +4671,6 @@ int main(int argc, char *argv[]) {
 			}
 		} else {
 			if(opt_database_backup) {
-				sqlStore = new FILE_LINE(42010) MySqlStore(mysql_host, mysql_user, mysql_password, mysql_database, opt_mysql_port, mysql_socket,
-									   isCloud() ? cloud_host : NULL, cloud_token, cloud_router, &optMySsl);
 				custom_headers_cdr = new FILE_LINE(42011) CustomHeaders(CustomHeaders::cdr);
 				custom_headers_message = new FILE_LINE(42012) CustomHeaders(CustomHeaders::message);
 				custom_headers_sip_msg = new FILE_LINE(0) CustomHeaders(CustomHeaders::sip_msg);
@@ -4681,6 +4692,7 @@ int main(int argc, char *argv[]) {
 				log_terminating_signal();
 				manager_parse_command_disable();
 			}
+			snifferServerStop();
 			if(sqlStore) {
 				delete sqlStore;
 				sqlStore = NULL;
@@ -5917,6 +5929,7 @@ void terminate_processpacket() {
 void main_term_read() {
 	log_terminating_signal();
 	set_readend();
+	snifferServerStop();
 
 	if(is_read_from_file_simple() && global_pcap_handle) {
 		pcap_close(global_pcap_handle);
@@ -6434,6 +6447,8 @@ void stop_servers() {
 	if(!opt_siprec_bind_ip.empty() && opt_siprec_bind_port) {
 		sipRecStop();
 	}
+
+	snifferServerStop();
 }
 
 void terminate_packetbuffer() {
@@ -8025,6 +8040,7 @@ void cConfig::addConfigItems() {
 					#endif
 					);
 				addConfigItem(new FILE_LINE(0) cConfigItem_yesno("server_cp_store_simple_connect_response", &snifferServerOptions.cp_store_simple_connect_response));
+				addConfigItem(new FILE_LINE(0) cConfigItem_integer("server_rsa_key_rotation_s", &snifferServerOptions.rsa_key_rotation_s));
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("client_server_connect_maximum_time_diff_s", &opt_client_server_connect_maximum_time_diff_s));
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("client_server_sleep_ms_if_queue_is_full", &opt_client_server_sleep_ms_if_queue_is_full));
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("client_server_receiver_timeout", &opt_client_server_receiver_timeout_s));

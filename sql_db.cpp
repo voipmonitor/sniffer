@@ -693,10 +693,16 @@ bool SqlDb::queryByRemoteSocket(string query, bool callFromStoreProcessWithFixDe
 	bool ok = false;
 	unsigned int attempt = 0;
 	unsigned int send_query_counter = 0;
+	bool reusedSocket = (this->remote_socket != NULL);
 	u_int64_t startTimeMS = getTimeMS();
 	for(unsigned int pass = 0; pass < this->maxQueryPass; attempt++) {
 		if(is_terminating() > 1 ||
+		   (this->disableNextAttemptIfError && attempt > 0 && (attempt - (reusedSocket ? 1 : 0)) >= this->maxQueryPass) ||
 		   (isCloud() && is_read_from_file_simple() && getTimeMS() > startTimeMS + 5 * 1000)) {
+			if(attempt > 0 && this->remote_socket) {
+				delete this->remote_socket;
+				this->remote_socket = NULL;
+			}
 			break;
 		}
 		string preparedQuery = this->prepareQuery(query, !callFromStoreProcessWithFixDeadlock && send_query_counter > 1);
@@ -711,6 +717,7 @@ bool SqlDb::queryByRemoteSocket(string query, bool callFromStoreProcessWithFixDe
 			if(!this->remote_socket->checkHandleRead()) {
 				delete this->remote_socket;
 				this->remote_socket = NULL;
+				reusedSocket = false;
 			}
 		}
 		if(!this->remote_socket) {
@@ -952,12 +959,11 @@ SqlDb::eQueryByRemoteSocketRslt SqlDb::processResponseFromQueryBy(const char *re
 			} else {
 				errorString = result;
 			}
-			if((!sql_noerror && !this->disableLogError) || opt_sql_log_all_errors) {
-				if(query) {
-					errorString = "sql response: [" + errorString + "] from query: [" + query + "]";
-				}
-				setLastError(errorCode, errorString.c_str(), true);
+			bool logError = (!sql_noerror && !this->disableLogError) || opt_sql_log_all_errors;
+			if(logError && query) {
+				errorString = "sql response: [" + errorString + "] from query: [" + query + "]";
 			}
+			setLastError(errorCode, errorString.c_str(), logError);
 			if(tryNext) {
 				if(sql_disable_next_attempt_if_error || 
 				   this->disableNextAttemptIfError ||
@@ -1967,7 +1973,10 @@ SqlDb_mysql::SqlDb_mysql() {
 	this->hMysql = NULL;
 	this->hMysqlConn = NULL;
 	this->hMysqlRes = NULL;
+	this->isPrimaryDb = false;
 	this->mysqlThreadId = 0;
+	this->selectedCompressType_set = false;
+	this->selectedCompressType_memoryEngine_set = false;
 }
 
 string SqlDb_mysql::dbVersion_static;
@@ -2130,6 +2139,37 @@ bool SqlDb_mysql::connect(bool createDb, bool mainInit) {
 					rslt = false;
 				}
 			}
+			if(this->dbVersion.empty() && !isCloud()) {
+				if(this->isPrimaryDb && !mainInit) {
+					__SYNC_LOCK(this->dbVersion_static_sync);
+					if(!this->dbVersion_static.empty()) {
+						this->dbVersion = this->dbVersion_static;
+					}
+					__SYNC_UNLOCK(this->dbVersion_static_sync);
+				}
+				if(this->dbVersion.empty()) {
+					bool disableLogErrorOld = false;
+					if(silentConnect) {
+						disableLogErrorOld = getDisableLogError();
+						setDisableLogError(true);
+					}
+					if(this->query("SHOW VARIABLES LIKE \"version\"")) {
+						SqlDb_row row;
+						if((row = this->fetchRow()) && row.getCountFields() >= 2) {
+							this->dbVersion = row[1];
+							if(!this->dbVersion.empty() && this->isPrimaryDb) {
+								__SYNC_LOCK(this->dbVersion_static_sync);
+								this->dbVersion_static = this->dbVersion;
+								__SYNC_UNLOCK(this->dbVersion_static_sync);
+							}
+						}
+						while(this->fetchRow());
+					}
+					if(silentConnect) {
+						setDisableLogError(disableLogErrorOld);
+					}
+				}
+			}
 			if(createDb || !opt_mysql_use_init_command) {
 				char tmp[1024];
 				if(createDb) {
@@ -2157,12 +2197,6 @@ bool SqlDb_mysql::connect(bool createDb, bool mainInit) {
 			}
 			if(mainInit) {
 				if(!isCloud()) {
-					this->query("SHOW VARIABLES LIKE \"version\"");
-					SqlDb_row row;
-					if((row = this->fetchRow())) {
-						this->dbVersion = row[1];
-					}
-					while(this->fetchRow());
 					if(this->conn_showversion) {
 						syslog(LOG_INFO, "connect - db version %s (%i) %s / maximum partitions: %i / connect via %s", 
 						       this->getDbVersionString().c_str(), 
@@ -2309,25 +2343,22 @@ int SqlDb_mysql::multi_off() {
 		mysql_set_server_option(this->hMysql, MYSQL_OPTION_MULTI_STATEMENTS_OFF);
 }
 
+int SqlDb_mysql::getDbVersion() {
+	this->_getDbVersion();
+	return(_getDbMajorVersion(this->dbVersion.c_str()) * 10000 +
+	       _getDbMinorVersion(this->dbVersion.c_str()) * 100 +
+	       _getDbMinorVersion(this->dbVersion.c_str(), 1));
+}
+
+string SqlDb_mysql::getDbVersionString() {
+	this->_getDbVersion();
+	return(intToString(_getDbMajorVersion(this->dbVersion.c_str())) + "." +
+	       intToString(_getDbMinorVersion(this->dbVersion.c_str())) + "." +
+	       intToString(_getDbMinorVersion(this->dbVersion.c_str(), 1)));
+}
+
 int SqlDb_mysql::getDbMajorVersion() {
 	this->_getDbVersion();
-	if(this->dbVersion.empty()) {
-		if(!isCloud()) {
-			this->query("SHOW VARIABLES LIKE \"version\"");
-			SqlDb_row row = this->fetchRow();
-			if(row) {
-				this->dbVersion = row[1];
-				__SYNC_LOCK(this->dbVersion_static_sync);
-				this->dbVersion_static = this->dbVersion;
-				__SYNC_UNLOCK(this->dbVersion_static_sync);
-			}
-		} else if(!cloud_db_version.empty()) {
-			this->dbVersion = cloud_db_version;
-			__SYNC_LOCK(this->dbVersion_static_sync);
-			this->dbVersion_static = cloud_db_version;
-			__SYNC_UNLOCK(this->dbVersion_static_sync);
-		}
-	}
 	return(_getDbMajorVersion(this->dbVersion.c_str()));
 }
 
@@ -2342,12 +2373,7 @@ string SqlDb_mysql::getDbName() {
 }
 
 bool SqlDb_mysql::useRowAliasInOnDuplicateUpdate() {
-	if(this->dbVersion.empty()) {
-		if(this->hMysqlRes) {
-			return(getDbName_static() == "mysql" && getDbVersion_static() >= 80019);
-		}
-		this->_getDbVersion();
-	}
+	this->_getDbVersion();
 	return(_getDbName(this->dbVersion.c_str()) == "mysql" &&
 	       (_getDbMajorVersion(this->dbVersion.c_str()) * 10000 +
 		_getDbMinorVersion(this->dbVersion.c_str()) * 100 +
@@ -2502,20 +2528,43 @@ bool SqlDb_mysql::isSupportForDatetimeMs() {
 
 bool SqlDb_mysql::_getDbVersion() {
 	if(this->dbVersion.empty()) {
-		if(!isCloud()) {
-			this->query("SHOW VARIABLES LIKE \"version\"");
-			SqlDb_row row = this->fetchRow();
-			if(row) {
-				this->dbVersion = row[1];
-				__SYNC_LOCK(this->dbVersion_static_sync);
-				this->dbVersion_static = this->dbVersion;
-				__SYNC_UNLOCK(this->dbVersion_static_sync);
-			}
-		} else if(!cloud_db_version.empty()) {
+		if(isCloud() && !cloud_db_version.empty()) {
 			this->dbVersion = cloud_db_version;
 			__SYNC_LOCK(this->dbVersion_static_sync);
 			this->dbVersion_static = cloud_db_version;
 			__SYNC_UNLOCK(this->dbVersion_static_sync);
+		} else {
+			if(isCloud() || snifferClientOptions.isEnableRemoteQuery() || this->isPrimaryDb) {
+				__SYNC_LOCK(this->dbVersion_static_sync);
+				if(!this->dbVersion_static.empty()) {
+					this->dbVersion = this->dbVersion_static;
+				}
+				__SYNC_UNLOCK(this->dbVersion_static_sync);
+			}
+			if(this->dbVersion.empty() && !opt_nocdr &&
+			   !this->hMysqlRes && this->response_data_index >= this->response_data_rows) {
+				unsigned int maxQueryPassOld = this->getMaxQueryPass();
+				bool disableNextAttemptOld = this->disableNextAttemptIfError;
+				unsigned int lastErrorOld = this->getLastError();
+				string lastErrorStringOld = this->getLastErrorString();
+				this->setMaxQueryPass(1);
+				this->setDisableNextAttemptIfError();
+				if(this->query("SHOW VARIABLES LIKE \"version\"")) {
+					SqlDb_row row = this->fetchRow();
+					if(row && row.getCountFields() >= 2 && !row[1].empty()) {
+						this->dbVersion = row[1];
+						if(isCloud() || snifferClientOptions.isEnableRemoteQuery() || this->isPrimaryDb) {
+							__SYNC_LOCK(this->dbVersion_static_sync);
+							this->dbVersion_static = this->dbVersion;
+							__SYNC_UNLOCK(this->dbVersion_static_sync);
+						}
+					}
+					while(this->fetchRow());
+				}
+				this->setMaxQueryPass(maxQueryPassOld);
+				this->disableNextAttemptIfError = disableNextAttemptOld;
+				this->setLastError(lastErrorOld, lastErrorStringOld, false);
+			}
 		}
 	}
 	return(!this->dbVersion.empty());
@@ -3639,11 +3688,11 @@ string SqlDb_mysql::getOptimalCompressType(bool memoryEngine, bool useCache) {
 string SqlDb_mysql::getOptimalCompressType_mysql(bool memoryEngine, bool useCache) {
 	if(useCache) {
 		if(memoryEngine) {
-			if(!selectedCompressType_memoryEngine.empty()) {
+			if(selectedCompressType_memoryEngine_set) {
 				return(selectedCompressType_memoryEngine);
 			}
 		} else {
-			if(!selectedCompressType.empty()) {
+			if(selectedCompressType_set) {
 				return(selectedCompressType);
 			}
 		}
@@ -3665,22 +3714,45 @@ string SqlDb_mysql::getOptimalCompressType_mysql(bool memoryEngine, bool useCach
 	return("");
 }
 
+bool SqlDb_mysql::setMariaDbCompressionAlgorithm(const string &algorithm, bool *accessDenied) {
+	if(isCloud()) {
+		return(false);
+	}
+	unsigned int maxQueryPassOld = getMaxQueryPass();
+	bool disableNextAttemptOld = this->disableNextAttemptIfError;
+	bool disableLogErrorOld = getDisableLogError();
+	unsigned int lastErrorOld = getLastError();
+	string lastErrorStringOld = getLastErrorString();
+	setMaxQueryPass(1);
+	setDisableNextAttemptIfError();
+	setDisableLogError(true);
+	bool ok = query("SET GLOBAL innodb_compression_algorithm='" + algorithm + "'");
+	if(!ok && accessDenied && getLastError() == ER_SPECIFIC_ACCESS_DENIED_ERROR) {
+		*accessDenied = true;
+	}
+	setMaxQueryPass(maxQueryPassOld);
+	this->disableNextAttemptIfError = disableNextAttemptOld;
+	setDisableLogError(disableLogErrorOld);
+	setLastError(lastErrorOld, lastErrorStringOld, false);
+	return(ok);
+}
+
 string SqlDb_mysql::getOptimalCompressType_mariadb(bool memoryEngine, bool useCache) {
 	if(useCache) {
 		if(memoryEngine) {
-			if(!selectedCompressType_memoryEngine.empty()) {
+			if(selectedCompressType_memoryEngine_set) {
 				if(selectedCompressType_memoryEngine == MARIADB_PAGE_COMPRESSED) {
-					if(getQueryRsltStringValue("show global variables like 'innodb_compression_algorithm'", 1) != selectedCompressSubtype_memoryEngine) {
-						query("SET GLOBAL innodb_compression_algorithm='" + selectedCompressSubtype_memoryEngine + "'");
+					if(!isCloud() && getQueryRsltStringValue("show global variables like 'innodb_compression_algorithm'", 1) != selectedCompressSubtype_memoryEngine) {
+						setMariaDbCompressionAlgorithm(selectedCompressSubtype_memoryEngine);
 					}
 				}
 				return(selectedCompressType_memoryEngine);
 			}
 		} else {
-			if(!selectedCompressType.empty()) {
+			if(selectedCompressType_set) {
 				if(selectedCompressType == MARIADB_PAGE_COMPRESSED) {
-					if(getQueryRsltStringValue("show global variables like 'innodb_compression_algorithm'", 1) != selectedCompressSubtype) {
-						query("SET GLOBAL innodb_compression_algorithm='" + selectedCompressSubtype + "'");
+					if(!isCloud() && getQueryRsltStringValue("show global variables like 'innodb_compression_algorithm'", 1) != selectedCompressSubtype) {
+						setMariaDbCompressionAlgorithm(selectedCompressSubtype);
 					}
 				}
 				return(selectedCompressType);
@@ -3714,12 +3786,16 @@ string SqlDb_mysql::getOptimalCompressType_mariadb(bool memoryEngine, bool useCa
 				}
 			}
 		}
+		bool setGlobalAccessDenied = false;
 		for(unsigned i = 0; try_compress_order[i][0]; i++) {
 			if(try_compress_order[i][0]) {
 				if(!try_compress_order[i][1] || 
 				   mariadb_compress_enable_types[try_compress_order[i][1]]) {
-					if(getQueryRsltStringValue("show global variables like 'innodb_compression_algorithm'", 1) == try_compress_order[i][0] ||
-					   query(string("SET GLOBAL innodb_compression_algorithm='") + try_compress_order[i][0] + "'")) {
+					bool compressAlgOk = getQueryRsltStringValue("show global variables like 'innodb_compression_algorithm'", 1) == try_compress_order[i][0];
+					if(!compressAlgOk && !isCloud() && !setGlobalAccessDenied) {
+						compressAlgOk = setMariaDbCompressionAlgorithm(try_compress_order[i][0], &setGlobalAccessDenied);
+					}
+					if(compressAlgOk) {
 						string compressType_test = MARIADB_PAGE_COMPRESSED;
 						if(testCreateTable(memoryEngine, compressType_test.c_str())) {
 							setSelectedCompressType(memoryEngine, compressType_test.c_str(), try_compress_order[i][0]);
@@ -3763,9 +3839,11 @@ void SqlDb_mysql::setSelectedCompressType(bool memoryEngine, const char *type, c
 	if(memoryEngine) {
 		selectedCompressType_memoryEngine = type ? type : "";
 		selectedCompressSubtype_memoryEngine = subtype ? subtype : "";
+		selectedCompressType_memoryEngine_set = true;
 	} else {
 		selectedCompressType = type ? type : "";
 		selectedCompressSubtype = subtype ? subtype : "";
+		selectedCompressType_set = true;
 	}
 }
 
@@ -4483,7 +4561,7 @@ void MySqlStore_process::store() {
 					#endif
 					this->unlock();
 					if(id_main == STORE_PROC_ID_CHARTS_CACHE_REMOTE) {
-						while(!add_rchs_query(query.c_str(), true)) {
+						while(!add_rchs_query(query.c_str(), true) && !this->terminated && !is_terminating()) {
 							USLEEP(1000);
 						}
 					} else {
@@ -4504,7 +4582,7 @@ void MySqlStore_process::store() {
 					}
 					this->unlock();
 					if(id_main == STORE_PROC_ID_CHARTS_CACHE_REMOTE) {
-						while(!add_rchs_query(queries.c_str(), true)) {
+						while(!add_rchs_query(queries.c_str(), true) && !this->terminated && !is_terminating()) {
 							USLEEP(1000);
 						}
 					} else {
@@ -6361,10 +6439,12 @@ SqlDb *createSqlObject(int connectId) {
 				return(NULL);
 			}
 		}
-		sqlDb = new FILE_LINE(29010) SqlDb_mysql();
+		SqlDb_mysql *sqlDb_mysql = new FILE_LINE(29010) SqlDb_mysql();
+		sqlDb = sqlDb_mysql;
 		if(connectId == 1) {
 			sqlDb->setConnectParameters(mysql_2_host, mysql_2_user, mysql_2_password, mysql_2_database, opt_mysql_2_port, mysql_2_socket, true, &optMySsl_2);
 		} else {
+			sqlDb_mysql->setPrimaryDb(true);
 			sqlDb->setConnectParameters(mysql_host, mysql_user, mysql_password, mysql_database, opt_mysql_port, mysql_socket, true, &optMySsl);
 			if(isCloud()) {
 				extern char cloud_host[256];
@@ -6833,6 +6913,7 @@ bool SqlDb_mysql::createSchema_tables_other(int connectId) {
 		   sqlDbSrc->existsColumn("cdr", "price_customer_mult100")) {
 			extPrecisionBilling = false;
 		}
+		delete sqlDbSrc;
 	}
 
 	this->query(string(
@@ -8318,7 +8399,7 @@ bool SqlDb_mysql::createSchema_tables_other(int connectId) {
 		KEY `digestusername` (`digestusername`),\
 		KEY `rrd_avg` (`rrd_avg`),\
 		KEY `src_mac` (`src_mac`)\
-	) ENGINE=MEMORY DEFAULT CHARSET=latin1 " + compress + ";");
+	) ENGINE=MEMORY DEFAULT CHARSET=latin1 " + compress_memory + ";");
 	}
 
 	this->query(string(
@@ -13398,6 +13479,9 @@ void sCreatePartitions::createPartitions(bool inThread) {
 			pthread_t thread;
 			successStartThread = vm_pthread_create_autodestroy("create partitions",
 									   &thread, NULL, _createPartitions, createPartitionsData, __FILE__, __LINE__) == 0;
+			if(!successStartThread) {
+				delete createPartitionsData;
+			}
 		}
 		if(!inThread || !successStartThread) {
 			this->_runInThread = false;
@@ -13420,15 +13504,15 @@ void *sCreatePartitions::_createPartitions(void *arg) {
 	if(!opt_partition_operations_drop_first) {
 		createPartitionsData->doDropPartitions();
 	}
+	if(!is_read_from_file_simple()) {
+		createPartitionsData->unsetIndicPartitionOperations();
+	}
 	if(createPartitionsData->_runInThread) {
 		delete createPartitionsData;
 	}
 	extern volatile int partitionsServiceIsInProgress;
 	partitionsServiceIsInProgress = 0;
 	sCreatePartitions::in_progress = 0;
-	if(!is_read_from_file_simple()) {
-		createPartitionsData->unsetIndicPartitionOperations();
-	}
 	return(NULL);
 }
 
@@ -13523,6 +13607,7 @@ sCheckIdCdrChildTables::sCheckIdCdrChildTables() {
 
 void sCheckIdCdrChildTables::init() {
 	check = false;
+	_runInThread = false;
 }
 
 bool sCheckIdCdrChildTables::isSet() {
@@ -13531,21 +13616,33 @@ bool sCheckIdCdrChildTables::isSet() {
 
 void sCheckIdCdrChildTables::checkIdCdrChildTables(bool inThread) {
 	if(isSet()) {
+		sCheckIdCdrChildTables::in_progress = 1;
+		bool successStartThread = false;
 		if(inThread) {
+			sCheckIdCdrChildTables *checkIdCdrChildTablesData = new FILE_LINE(42005) sCheckIdCdrChildTables;
+			*checkIdCdrChildTablesData = *this;
+			checkIdCdrChildTablesData->_runInThread = true;
 			pthread_t thread;
-			vm_pthread_create_autodestroy("check child cdr id",
-						      &thread, NULL, _checkIdCdrChildTables, this, __FILE__, __LINE__);
-		} else {
+			successStartThread = vm_pthread_create_autodestroy("check child cdr id",
+									   &thread, NULL, _checkIdCdrChildTables, checkIdCdrChildTablesData, __FILE__, __LINE__) == 0;
+			if(!successStartThread) {
+				delete checkIdCdrChildTablesData;
+			}
+		}
+		if(!inThread || !successStartThread) {
+			this->_runInThread = false;
 			_checkIdCdrChildTables(this);
 		}
 	}
 }
 	
 void *sCheckIdCdrChildTables::_checkIdCdrChildTables(void *arg) {
-	sCheckIdCdrChildTables::in_progress = 1;
-	sCheckIdCdrChildTables *checkIdCdrChildTables = (sCheckIdCdrChildTables*)arg;
-	if(checkIdCdrChildTables->check) {
+	sCheckIdCdrChildTables *checkIdCdrChildTablesData = (sCheckIdCdrChildTables*)arg;
+	if(checkIdCdrChildTablesData->check) {
 		checkMysqlIdCdrChildTables();
+	}
+	if(checkIdCdrChildTablesData->_runInThread) {
+		delete checkIdCdrChildTablesData;
 	}
 	sCheckIdCdrChildTables::in_progress = 0;
 	return(NULL);

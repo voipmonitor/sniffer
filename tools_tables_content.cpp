@@ -5,11 +5,24 @@
 #include "tools_tables_content.h"
 
 
-void sDbString::substCB(cSqlDbData *dbData, list<string> *cb_inserts) {
-	if((flags & SqlDb_row::_ift_base) >= SqlDb_row::_ift_cb_string) {
+void sDbString::setNextData() {
+	const char *p = begin + offset;
+	flags = length > 0 ? (*p - '0') : 0;
+	if(length >= 2 && *(p + 1) == ':') {
+		str = p + 2;
+	} else {
+		str = NULL;
+		flags = (flags & SqlDb_row::_ift_null) ? SqlDb_row::_ift_null : 0;
+	}
+	cb_id = 0;
+	ai_id = 0;
+}
+
+void sDbString::substCB(cSqlDbData *dbData, list<string> *cb_inserts, SqlDb *sqlDb) {
+	if(!(flags & SqlDb_row::_ift_null) && str && (flags & SqlDb_row::_ift_base) >= SqlDb_row::_ift_cb_string) {
 		string cb_insert;
 		cb_id = dbData->getCbId((cSqlDbCodebook::eTypeCodebook)((flags & SqlDb_row::_ift_base) - SqlDb_row::_ift_cb_string), str, true, false,
-					&cb_insert);
+					&cb_insert, sqlDb);
 		if(!cb_insert.empty()) {
 			cb_inserts->push_back(cb_insert);
 		}
@@ -17,15 +30,19 @@ void sDbString::substCB(cSqlDbData *dbData, list<string> *cb_inserts) {
 	}
 }
 
-void sDbString::substAI(cSqlDbData *dbData, u_int64_t *ai_id, const char *table_name) {
-	if(flags == SqlDb_row::_ift_sql &&
+bool sDbString::substAI(cSqlDbData *dbData, u_int64_t *ai_id, const char *table_name, SqlDb *sqlDb) {
+	if(flags == SqlDb_row::_ift_sql && str &&
 	   !strcmp(str, MYSQL_MAIN_INSERT_ID.c_str())) {
 		if(!*ai_id) {
-			*ai_id = dbData->getAiId(table_name);
+			*ai_id = dbData->getAiId(table_name, NULL, sqlDb);
+			if(!*ai_id) {
+				return(false);
+			}
 		}
 		this->ai_id = *ai_id;
 		//cout << "AI: " << flags << " / " << str << " / " << *ai_id << endl;
 	}
+	return(true);
 }
 
 cDbStrings::cDbStrings(unsigned capacity, unsigned capacity_inc) {
@@ -62,9 +79,9 @@ void cDbStrings::add(const char *begin, unsigned offset, unsigned length, bool n
 		strings = strings_new;
 		capacity += capacity_inc;
 	}
-	if(needUnescape) {
+	if(needUnescape && length >= 3) {
 		const char *_begin = begin + offset;
-		for(unsigned i = 0; i < length - 2; i++) {
+		for(unsigned i = 0; i + 2 < length; i++) {
 			if(_begin[i] == '\\' && _begin[i + 1] == '"' && _begin[i + 2] == ',') {
 				for(unsigned j = i; j < length - 1; j++) {
 					((char*)_begin)[j] = _begin[j + 1];
@@ -92,13 +109,13 @@ void cDbStrings::explodeCsv(const char *csv, bool header) {
 		bool needUnescape = false;
 		if(nextSep && is_string) {
 			while(nextSep) {
-				if(*(nextSep - 1) == '\\') {
+				if(nextSep > csv && *(nextSep - 1) == '\\') {
 					needUnescape = true;
 				} else if(!header) {
 					unsigned posNextSep = nextSep - csv;
-					if((posNextSep < lengthCsv - 2 && 
+					if((posNextSep + 2 < lengthCsv && 
 					    *(nextSep + 2) == ('0' + SqlDb_row::_ift_null)) ||
-					   (posNextSep < lengthCsv - 3 && 
+					   (posNextSep + 4 < lengthCsv && 
 					    *(nextSep + 2) == '"' && *(nextSep + 4) == ':' && *(nextSep + 3) >= '0' && *(nextSep + 3) < ('0' + SqlDb_row::_ift_null))) {
 						break;
 					}
@@ -111,14 +128,14 @@ void cDbStrings::explodeCsv(const char *csv, bool header) {
 		if(nextSep) {
 			unsigned nextSepPos = nextSep - csv;
 			if(is_string) {
-				add(csv, pos + 1, nextSepPos - pos - 1, needUnescape);
+				add(csv, pos + 1, nextSepPos > pos ? nextSepPos - pos - 1 : 0, needUnescape);
 			} else {
 				add(csv, pos, nextSepPos - pos);
 			}
 			pos = nextSepPos + (is_string ? 2 : 1);
 		} else {
 			if(is_string) {
-				add(csv, pos + 1, lengthCsv - pos - 2, needUnescape);
+				add(csv, pos + 1, lengthCsv >= pos + 2 ? lengthCsv - pos - 2 : 0, needUnescape);
 			} else {
 				add(csv, pos, lengthCsv - pos);
 			}
@@ -160,16 +177,19 @@ void cDbStrings::print() {
 	}
 }
 
-void cDbStrings::substCB(cSqlDbData *dbData, list<string> *cb_inserts) {
+void cDbStrings::substCB(cSqlDbData *dbData, list<string> *cb_inserts, SqlDb *sqlDb) {
 	for(unsigned i = 0; i < size; i++) {
-		strings[i].substCB(dbData, cb_inserts);
+		strings[i].substCB(dbData, cb_inserts, sqlDb);
 	}
 }
 
-void cDbStrings::substAI(cSqlDbData *dbData, u_int64_t *ai_id, const char *table_name) {
+bool cDbStrings::substAI(cSqlDbData *dbData, u_int64_t *ai_id, const char *table_name, SqlDb *sqlDb) {
 	for(unsigned i = 0; i < size; i++) {
-		strings[i].substAI(dbData, ai_id, table_name);
+		if(!strings[i].substAI(dbData, ai_id, table_name, sqlDb)) {
+			return(false);
+		}
 	}
+	return(true);
 }
 
 string cDbStrings::implodeInsertColumns() {
@@ -203,11 +223,12 @@ string cDbStrings::implodeInsertValues(const char *table, cDbStrings *header, Sq
 		} else {
 			switch(strings[i].flags & SqlDb_row::_ift_base) {
 			case SqlDb_row::_ift_string: {
+				#ifdef CLOUD_ROUTER_CLIENT
 				extern bool opt_mysql_latin1_utf_bytes;
 				extern cUtfConverter utfConverter;
-				const char *column = header->strings[i].getStr();
-				if(opt_mysql_latin1_utf_bytes && !utfConverter.is_ascii(strings[i].str) &&
-				   SqlDb::getColumnCharset(table, column) == "latin1") {
+				if(opt_mysql_latin1_utf_bytes && header && i < header->size &&
+				   !utfConverter.is_ascii(strings[i].str) &&
+				   SqlDb::getColumnCharset(table, header->strings[i].getStr()) == "latin1") {
 					string content = utfConverter.get_max_mb(strings[i].str) < 0 ?
 							 utfConverter.replace_exceeding_utf8_mb(strings[i].str, 4) :
 							 string(strings[i].str);
@@ -218,7 +239,9 @@ string cDbStrings::implodeInsertValues(const char *table, cDbStrings *header, Sq
 						string content_raw = sqlUnescapeString(content);
 						rslt += "UNHEX('" + hexencode((unsigned char*)content_raw.c_str(), content_raw.length()) + "')";
 					}
-				} else {
+				} else
+				#endif
+				{
 					rslt += string_border + strings[i].str + string_border;
 				}
 				break;
@@ -229,7 +252,7 @@ string cDbStrings::implodeInsertValues(const char *table, cDbStrings *header, Sq
 				rslt += strings[i].str;
 				break;
 			case SqlDb_row::_ift_ip:
-				if(VM_IPV6 && sqlDb->isIPv6Column(table, header->strings[i].getStr())) {
+				if(VM_IPV6 && header && i < header->size && sqlDb->isIPv6Column(table, header->strings[i].getStr())) {
 					rslt += string("inet6_aton('") + strings[i].str + "')";
 				} else {
 					rslt += intToString(str_2_vmIP(strings[i].str).getIPv4());
@@ -272,6 +295,7 @@ cDbTableContent::~cDbTableContent() {
 }
 
 void cDbTableContent::addHeader(const char *source) {
+	header.destroy();
 	char *content = new FILE_LINE(0) char[strlen(source) + 1];
 	strcpy(content, source);
 	header.content = content;
@@ -293,20 +317,26 @@ void cDbTableContent::addRow(const char *source) {
 	rows.push_back(row);
 }
 
-void cDbTableContent::substCB(class cSqlDbData *dbData, list<string> *cb_inserts) {
+void cDbTableContent::substCB(class cSqlDbData *dbData, list<string> *cb_inserts, SqlDb *sqlDb) {
 	for(vector<sRow>::iterator iter = rows.begin(); iter != rows.end(); iter++) {
-		iter->items->substCB(dbData, cb_inserts);
+		iter->items->substCB(dbData, cb_inserts, sqlDb);
 	}
 }
 
-void cDbTableContent::substAI(class cSqlDbData *dbData, u_int64_t *ai_id) {
+bool cDbTableContent::substAI(class cSqlDbData *dbData, u_int64_t *ai_id, SqlDb *sqlDb) {
 	//cout << "TABLE: " << table_name << endl;
 	for(vector<sRow>::iterator iter = rows.begin(); iter != rows.end(); iter++) {
-		iter->items->substAI(dbData, ai_id, table_name.c_str());
+		if(!iter->items->substAI(dbData, ai_id, table_name.c_str(), sqlDb)) {
+			return(false);
+		}
 	}
+	return(true);
 }
 
 string cDbTableContent::insertQuery(SqlDb *sqlDb) {
+	if(!header.items || rows.empty()) {
+		return("");
+	}
 	string insert_str = "INSERT INTO " + table_name + " ( ";
 	insert_str += header.items->implodeInsertColumns();
 	insert_str += " ) VALUES ";
@@ -385,7 +415,7 @@ cDbTablesContent::~cDbTablesContent() {
 
 cDbTableContent::sColumnValues *cDbTablesContent::getColumnValues(unsigned table_enum, const char *column, cDbTableContent::eColumnValues type, int *columnIndex) {
 	map<unsigned, cDbTableContent*>::iterator iter = tables_enum_map.find(table_enum);
-	if(iter == tables_enum_map.end()) {
+	if(iter == tables_enum_map.end() || !iter->second->header.items) {
 		if(columnIndex) {
 			*columnIndex = -2;
 		}
@@ -414,7 +444,7 @@ cDbTableContent::sColumnValues *cDbTablesContent::getColumnValues_slot_slow(unsi
 	columnSlot->table = NULL;
 	columnSlot->columnIndex = -2;
 	map<unsigned, cDbTableContent*>::iterator iter = tables_enum_map.find(table_enum);
-	if(iter != tables_enum_map.end()) {
+	if(iter != tables_enum_map.end() && iter->second->header.items) {
 		columnSlot->table = iter->second;
 		columnSlot->columnIndex = iter->second->header.items->findIndex(column);
 	}
@@ -463,16 +493,19 @@ void cDbTablesContent::addCsvRow(const char *source) {
 	}
 }
 
-void cDbTablesContent::substCB(class cSqlDbData *dbData, list<string> *cb_inserts) {
+void cDbTablesContent::substCB(class cSqlDbData *dbData, list<string> *cb_inserts, SqlDb *sqlDb) {
 	for(vector<cDbTableContent*>::iterator iter = tables.begin(); iter != tables.end(); iter++) {
-		(*iter)->substCB(dbData, cb_inserts);
+		(*iter)->substCB(dbData, cb_inserts, sqlDb);
 	}
 }
 
-void cDbTablesContent::substAI(class cSqlDbData *dbData, u_int64_t *ai_id) {
+bool cDbTablesContent::substAI(class cSqlDbData *dbData, u_int64_t *ai_id, SqlDb *sqlDb) {
 	for(vector<cDbTableContent*>::iterator iter = tables.begin(); iter != tables.end(); iter++) {
-		(*iter)->substAI(dbData, ai_id);
+		if(!(*iter)->substAI(dbData, ai_id, sqlDb)) {
+			return(false);
+		}
 	}
+	return(true);
 }
 
 string cDbTablesContent::getMainTable() {
@@ -484,13 +517,16 @@ string cDbTablesContent::getMainTable() {
 
 void cDbTablesContent::insertQuery(list<string> *dst, SqlDb *sqlDb) {
 	for(vector<cDbTableContent*>::iterator iter = tables.begin(); iter != tables.end(); iter++) {
-		dst->push_back((*iter)->insertQuery(sqlDb));
+		string q = (*iter)->insertQuery(sqlDb);
+		if(!q.empty()) {
+			dst->push_back(q);
+		}
 	}
 }
 
 sDbString *cDbTablesContent::findColumn(const char *table, const char *column, unsigned rowIndex, int *columnIndex) {
 	map<string, cDbTableContent*>::iterator iter = tables_map.find(table);
-	if(iter != tables_map.end() && rowIndex < iter->second->rows.size()) {
+	if(iter != tables_map.end() && iter->second->header.items && rowIndex < iter->second->rows.size()) {
 		int _columnIndex = iter->second->header.items->findIndex(column);
 		if(columnIndex) {
 			*columnIndex = _columnIndex;
@@ -508,7 +544,7 @@ sDbString *cDbTablesContent::findColumn(const char *table, const char *column, u
 
 sDbString *cDbTablesContent::findColumn(unsigned table_enum, const char *column, unsigned rowIndex, int *columnIndex) {
 	map<unsigned, cDbTableContent*>::iterator iter = tables_enum_map.find(table_enum);
-	if(iter != tables_enum_map.end() && rowIndex < iter->second->rows.size()) {
+	if(iter != tables_enum_map.end() && iter->second->header.items && rowIndex < iter->second->rows.size()) {
 		int _columnIndex = iter->second->header.items->findIndex(column);
 		if(columnIndex) {
 			*columnIndex = _columnIndex;
@@ -542,7 +578,7 @@ int cDbTablesContent::getCountRows(unsigned table_enum) {
 
 bool cDbTablesContent::existsColumn(unsigned table_enum, const char *column, unsigned rowIndex) {
 	map<unsigned, cDbTableContent*>::iterator iter = tables_enum_map.find(table_enum);
-	if(iter != tables_enum_map.end() && rowIndex < iter->second->rows.size()) {
+	if(iter != tables_enum_map.end() && iter->second->header.items && rowIndex < iter->second->rows.size()) {
 		int _columnIndex = iter->second->header.items->findIndex(column);
 		if(_columnIndex >= 0 && _columnIndex < (int)iter->second->rows[rowIndex].items->size) {
 			return(true);
@@ -553,7 +589,7 @@ bool cDbTablesContent::existsColumn(unsigned table_enum, const char *column, uns
 
 const char *cDbTablesContent::getValue_str(unsigned table_enum, const char *column, bool *null, unsigned rowIndex, int *columnIndex) {
 	map<unsigned, cDbTableContent*>::iterator iter = tables_enum_map.find(table_enum);
-	if(iter != tables_enum_map.end() && rowIndex < iter->second->rows.size()) {
+	if(iter != tables_enum_map.end() && iter->second->header.items && rowIndex < iter->second->rows.size()) {
 		int _columnIndex = iter->second->header.items->findIndex(column);
 		if(columnIndex) {
 			*columnIndex = _columnIndex;
@@ -569,6 +605,9 @@ const char *cDbTablesContent::getValue_str(unsigned table_enum, const char *colu
 			}
 		}
 	} else {
+		if(null) {
+			*null = true;
+		}
 		if(columnIndex) {
 			*columnIndex = -2;
 		}
@@ -625,12 +664,14 @@ double cDbTablesContent::getAvgValue(unsigned table_enum, const char *columns[],
 
 void cDbTablesContent::removeColumn(unsigned table_enum, const char *column) {
 	map<unsigned, cDbTableContent*>::iterator iter = tables_enum_map.find(table_enum);
-	if(iter != tables_enum_map.end()) {
+	if(iter != tables_enum_map.end() && iter->second->header.items) {
 		int columnIndex = iter->second->header.items->findIndex(column);
-		if(columnIndex >= 0) {
+		if(columnIndex >= 0 && columnIndex < (int)iter->second->header.items->size) {
 			iter->second->header.items->strings[columnIndex].begin = NULL;
 			for(unsigned i = 0; i < iter->second->rows.size(); i++) {
-				iter->second->rows[i].items->strings[columnIndex].begin = NULL;
+				if(columnIndex < (int)iter->second->rows[i].items->size) {
+					iter->second->rows[i].items->strings[columnIndex].begin = NULL;
+				}
 			}
 			iter->second->clearColumnValues();
 		}
@@ -639,10 +680,12 @@ void cDbTablesContent::removeColumn(unsigned table_enum, const char *column) {
 
 void cDbTablesContent::removeColumn(unsigned table_enum, unsigned columnIndex) {
 	map<unsigned, cDbTableContent*>::iterator iter = tables_enum_map.find(table_enum);
-	if(iter != tables_enum_map.end()) {
+	if(iter != tables_enum_map.end() && iter->second->header.items && columnIndex < iter->second->header.items->size) {
 		iter->second->header.items->strings[columnIndex].begin = NULL;
 		for(unsigned i = 0; i < iter->second->rows.size(); i++) {
-			iter->second->rows[i].items->strings[columnIndex].begin = NULL;
+			if(columnIndex < iter->second->rows[i].items->size) {
+				iter->second->rows[i].items->strings[columnIndex].begin = NULL;
+			}
 		}
 		iter->second->clearColumnValues();
 	}
@@ -652,13 +695,13 @@ void cDbTablesContent::removeColumn(unsigned table_enum, unsigned columnIndex) {
 int getDbTableEnumIndex(string *table) {
 	if(!strcasecmp(table->c_str(), "cdr")) {
 		return(_t_cdr);
-	} else if(!strncasecmp(table->c_str(), "cdr_next", 7)) {
-		if((*table)[8] == '_') {
-			int ch_index = atof(table->c_str() + 9);
+	} else if(!strncasecmp(table->c_str(), "cdr_next", 8)) {
+		if(table->length() > 8 && (*table)[8] == '_') {
+			int ch_index = atoi(table->c_str() + 9);
 			if(ch_index > 0 && ch_index <= CDR_NEXT_MAX) {
 				return(_t_cdr_next + ch_index);
 			}
-		} else {
+		} else if(table->length() == 8) {
 			return(_t_cdr_next);
 		}
 	}

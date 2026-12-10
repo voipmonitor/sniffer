@@ -62,6 +62,7 @@ struct sSnifferServerOptions {
 				#endif
 		cp_store_simple_connect_response = false;
 		upgrade_cache_max_age_days = 30;
+		rsa_key_rotation_s = 900;
 	}
 	bool isEnable() {
 		return(!host.empty() && port);
@@ -76,6 +77,7 @@ struct sSnifferServerOptions {
 	bool cp_store_simple_connect_response;
 	string upgrade_cache_dir;
 	unsigned upgrade_cache_max_age_days;
+	int rsa_key_rotation_s;
 };
 
 
@@ -262,6 +264,31 @@ public:
 };
 
 
+class cSnifferSharedRsaKey {
+public:
+	cSnifferSharedRsaKey();
+	~cSnifferSharedRsaKey();
+	void stop();
+	bool tryEnter();
+	void assignToEntered(cSocketBlock *sock, unsigned keylen, int rotation_s);
+private:
+	cSnifferSharedRsaKey(const cSnifferSharedRsaKey &);
+	cSnifferSharedRsaKey &operator=(const cSnifferSharedRsaKey &);
+	void lock() {
+		__SYNC_LOCK_USLEEP(_sync_lock, SYNC_LOCK_USLEEP);
+	}
+	void unlock() {
+		__SYNC_UNLOCK(_sync_lock);
+	}
+	volatile int _sync_lock;
+	cRsa current_key;
+	u_int64_t last_rotation_s;
+	bool rotating;
+	volatile bool stopped;
+	unsigned active_callers;
+};
+
+
 class cSnifferServer : public cServer {
 public:
 	cSnifferServer();
@@ -276,30 +303,31 @@ public:
 	}
 	virtual void createConnection(cSocket *socket);
 	void registerConnectionThread(class cSnifferServerConnection *connectionThread);
-	void unregisterConnectionThread(class cSnifferServerConnection *connectionThread);
+	static void unregisterConnection(class cSnifferServerConnection *connectionThread);
 	bool existConnectionThread();
 	void terminateSocketInConnectionThreads();
-	void cancelConnectionThreads();
+	static cSnifferServer *acquireServer(class cSnifferServerConnection *connection);
+	static void releaseServer(cSnifferServer *server);
+	static void assignRsaKey(class cSnifferServerConnection *connection, cSocketBlock *sock, unsigned keylen);
 	bool isTerminate() {
 		return(terminate);
 	}
-	void lock_connection_threads() {
-		__SYNC_LOCK(connection_threads_sync);
-	}
-	void unlock_connection_threads() {
-		__SYNC_UNLOCK(connection_threads_sync);
-	}
+	static void lock_connection_threads();
+	static void unlock_connection_threads();
 private:
 	MySqlStore *sqlStore;
 	volatile bool terminate;
 	map<class cSnifferServerConnection*, bool> connection_threads;
-	volatile int connection_threads_sync;
+	unsigned active_server_ops;
 	volatile size_t sql_queue_size_size[2];
 	volatile u_int64_t sql_queue_size_time_ms[2];
+	cSnifferSharedRsaKey shared_rsa_key_2048;
+	cSnifferSharedRsaKey shared_rsa_key_4096;
 };
 
 
 class cSnifferServerConnection : public cServerConnection {
+	friend class cSnifferServer;
 public:
 	enum eTypeConnection {
 		_tc_na,
@@ -326,6 +354,9 @@ public:
 	}
 	void doTerminate() {
 		terminate = true;
+	}
+	bool isServerTerminate() {
+		return(terminate || (socket && socket->isTerminate()));
 	}
 	void setOrphan() {
 		orphan = true;
