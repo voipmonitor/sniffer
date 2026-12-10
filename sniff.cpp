@@ -11751,7 +11751,7 @@ void *PreProcessPacket::outThreadFunction() {
 						}
 					}
 					this->wait_next_threads_done();
-					if(if_unlikely(sverb.sniffer_threads_ext > 1 && thread_data)) {
+					if(if_unlikely(tm_caplen)) {
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
@@ -11759,7 +11759,7 @@ void *PreProcessPacket::outThreadFunction() {
 				} else {
 					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 						this->prefetch_DETACH_X(batch_detach_x->batch, qring_detach_active_push_item->batch, batch_index, count, 1);
-						if(sverb.sniffer_threads_ext > 1 && thread_data) {
+						if(if_unlikely(tm_caplen)) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 						this->process_DETACH_X_1(batch_detach_x->batch[batch_index], qring_detach_active_push_item->batch[batch_index]);
@@ -11827,7 +11827,7 @@ void *PreProcessPacket::outThreadFunction() {
 					for(unsigned batch_index = 0; batch_index < batch_detach->count; batch_index++) {
 						packet_s_process* p = (packet_s_process*)(batch_detach->batch[batch_index]->p_pointer[0]);
 						if(p) {
-							if(sverb.sniffer_threads_ext > 1 && thread_data) {
+							if(if_unlikely(tm_caplen)) {
 								thread_data->inc_packets_out(tm_caplen[batch_index]);
 							}
 							if(opt_t2_boost_direct_rtp) {
@@ -11841,7 +11841,7 @@ void *PreProcessPacket::outThreadFunction() {
 				} else {
 					for(unsigned batch_index = 0; batch_index < batch_detach->count; batch_index++) {
 						this->prefetch_DETACH_plus(batch_detach->batch, batch_index, batch_detach->count);
-						if(sverb.sniffer_threads_ext > 1 && thread_data) {
+						if(if_unlikely(tm_caplen)) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 						if(opt_t2_boost_direct_rtp) {
@@ -12010,7 +12010,7 @@ void *PreProcessPacket::outThreadFunction() {
 					this->wait_next_threads_done();
 				}
 				for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-					if(sverb.sniffer_threads_ext > 1 && thread_data) {
+					if(if_unlikely(tm_caplen)) {
 						thread_data->inc_packets_out(tm_caplen[batch_index]);
 					}
 					processNextAction(batch->batch[batch_index]);
@@ -12152,7 +12152,7 @@ void *PreProcessPacket::outThreadFunction() {
 						}
 						calltable->unlock_calls_listMAP();
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-							if(sverb.sniffer_threads_ext > 1 && thread_data) {
+							if(if_unlikely(tm_caplen)) {
 								thread_data->inc_packets_out(tm_caplen[batch_index]);
 							}
 							packet_s_process *packetS = batch->batch[batch_index];
@@ -12192,7 +12192,7 @@ void *PreProcessPacket::outThreadFunction() {
 						}
 						this->wait_next_threads_done();
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-							if(sverb.sniffer_threads_ext > 1 && thread_data) {
+							if(if_unlikely(tm_caplen)) {
 								thread_data->inc_packets_out(tm_caplen[batch_index]);
 							}
 							packet_s_process *packetS = batch->batch[batch_index];
@@ -12211,7 +12211,7 @@ void *PreProcessPacket::outThreadFunction() {
 					}
 				} else {
 					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-						if(sverb.sniffer_threads_ext > 1 && thread_data) {
+						if(if_unlikely(tm_caplen)) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 						this->process_FIND_CALL(batch->batch[batch_index]);
@@ -12284,30 +12284,24 @@ void *PreProcessPacket::outThreadFunction() {
 						if(_next_threads_count > 0) {
 							for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 								if(this->items_thread_index[batch_index] == 0) {
-									if(sverb.sniffer_threads_ext > 1 && thread_data) {
-										thread_data->inc_packets_out(tm_caplen[batch_index]);
-									}
 									this->process_PROCESS_CALL(batch->batch[batch_index], 0, false, true);
 								}
 							}
 						} else {
 							for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-								if(sverb.sniffer_threads_ext > 1 && thread_data) {
-									thread_data->inc_packets_out(tm_caplen[batch_index]);
-								}
 								this->process_PROCESS_CALL(batch->batch[batch_index], 0, false, true);
 							}
 						}
 					}
 					this->wait_next_threads_done();
-					if(_process_only_in_next_threads && if_unlikely(sverb.sniffer_threads_ext > 1 && thread_data)) {
+					if(if_unlikely(tm_caplen)) {
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 					}
 				} else {
 					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-						if(sverb.sniffer_threads_ext > 1 && thread_data) {
+						if(if_unlikely(tm_caplen)) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 						this->process_PROCESS_CALL(batch->batch[batch_index], 0, false, true);
@@ -12375,22 +12369,19 @@ void *PreProcessPacket::outThreadFunction() {
 					if(!_process_only_in_next_threads) {
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 							if(this->items_thread_index[batch_index] == 0) {
-								if(sverb.sniffer_threads_ext > 1 && thread_data) {
-									thread_data->inc_packets_out(tm_caplen[batch_index]);
-								}
 								this->process_REGISTER(batch->batch[batch_index]);
 							}
 						}
 					}
 					this->wait_next_threads_done();
-					if(_process_only_in_next_threads && if_unlikely(sverb.sniffer_threads_ext > 1 && thread_data)) {
+					if(if_unlikely(tm_caplen)) {
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 					}
 				} else {
 					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
-						if(sverb.sniffer_threads_ext > 1 && thread_data) {
+						if(if_unlikely(tm_caplen)) {
 							thread_data->inc_packets_out(tm_caplen[batch_index]);
 						}
 						this->process_REGISTER(batch->batch[batch_index]);

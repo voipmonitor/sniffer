@@ -2077,22 +2077,51 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 					headers_alloc[packets_alloc_counter] = header;
 					++packets_alloc_counter;
 				}
-				if((opt_virtualudppacket || forceVirtualUdp) && data && datalen) {
+				if((opt_virtualudppacket || forceVirtualUdp) && packet && data && datalen) {
 					u_int16_t header_ip_offset = 0;
 					u_int16_t protocol = 0;
 					u_int16_t vlan = VLAN_UNSET;
 					if(parseEtherHeader(dlt, (u_char*)packet, header->caplen,
 							    NULL, NULL,
-							    header_ip_offset, protocol, vlan)) {
-						unsigned iphdrSize = ((iphdr2*)(packet + header_ip_offset))->get_hdr_size();
-						unsigned hdrsSize = header_ip_offset +
-								    iphdrSize +
-								    (istcp ? 
-								      ((tcphdr2*)(packet + header_ip_offset + iphdrSize))->doff * 4 : 
-								      sizeof(udphdr2));
-						if(hdrsSize + datalen != header->caplen ||
-						   (forceDatalen && forceDatalen < datalen) ||
-						   forceVirtualUdp == 2) {
+							    header_ip_offset, protocol, vlan) &&
+					   header_ip_offset != 0xFFFF &&
+					   header_ip_offset <= header->caplen) {
+						bool need_virtual_udp = (forceDatalen && forceDatalen < datalen) || forceVirtualUdp == 2;
+						if(!need_virtual_udp) {
+							unsigned ip_rem = header->caplen - header_ip_offset;
+							if(ip_rem < sizeof(iphdr2)) {
+								need_virtual_udp = true;
+							} else {
+								iphdr2 *header_ip = (iphdr2*)(packet + header_ip_offset);
+								if(!header_ip->version_is_ok() ||
+								   (header_ip->version == 6 && ip_rem < sizeof(ip6hdr2))) {
+									need_virtual_udp = true;
+								} else {
+									u_int16_t iphdrSize = header_ip->get_hdr_size(NULL, ip_rem);
+									if(iphdrSize == (u_int16_t)-1 ||
+									   iphdrSize > ip_rem) {
+										need_virtual_udp = true;
+									} else if(istcp) {
+										if(ip_rem - iphdrSize < sizeof(tcphdr2)) {
+											need_virtual_udp = true;
+										} else {
+											unsigned tcpHdrSize = ((tcphdr2*)(packet + header_ip_offset + iphdrSize))->doff * 4;
+											if(tcpHdrSize < sizeof(tcphdr2) ||
+											   tcpHdrSize > ip_rem - iphdrSize ||
+											   (u_int64_t)header_ip_offset + iphdrSize + tcpHdrSize + datalen != header->caplen) {
+												need_virtual_udp = true;
+											}
+										}
+									} else {
+										if(ip_rem - iphdrSize < sizeof(udphdr2) ||
+										   (u_int64_t)header_ip_offset + iphdrSize + sizeof(udphdr2) + datalen != header->caplen) {
+											need_virtual_udp = true;
+										}
+									}
+								}
+							}
+						}
+						if(need_virtual_udp) {
 							unsigned datalen_orig = datalen;
 							if(forceDatalen && forceDatalen < datalen) {
 								datalen = forceDatalen;
@@ -2171,18 +2200,41 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 
 bool PcapDumper::fixSyntheticTcpSeqAck(int dlt, const u_char *packet, pcap_pkthdr *header,
 				       u_char **packet_new, pcap_pkthdr **header_new) {
+	if(!packet || !header) {
+		return(false);
+	}
 	u_int16_t header_ip_offset = 0;
 	u_int16_t protocol = 0;
 	u_int16_t vlan = VLAN_UNSET;
-	if(!parseEtherHeader(dlt, (u_char*)packet, header->caplen, NULL, NULL, header_ip_offset, protocol, vlan)) {
+	if(!parseEtherHeader(dlt, (u_char*)packet, header->caplen, NULL, NULL, header_ip_offset, protocol, vlan) ||
+	   header_ip_offset == 0xFFFF ||
+	   header_ip_offset > header->caplen) {
+		return(false);
+	}
+	unsigned ip_rem = header->caplen - header_ip_offset;
+	if(ip_rem < sizeof(iphdr2)) {
 		return(false);
 	}
 	iphdr2 *header_ip = (iphdr2*)(packet + header_ip_offset);
-	if(header_ip->get_protocol(header->caplen - header_ip_offset) != IPPROTO_TCP) {
+	if(!header_ip->version_is_ok() ||
+	   (header_ip->version == 6 && ip_rem < sizeof(ip6hdr2))) {
 		return(false);
 	}
-	unsigned iphdrSize = header_ip->get_hdr_size();
+	if(header_ip->get_protocol(ip_rem) != IPPROTO_TCP) {
+		return(false);
+	}
+	u_int16_t iphdrSize = header_ip->get_hdr_size(NULL, ip_rem);
+	if(iphdrSize == (u_int16_t)-1 ||
+	   iphdrSize > ip_rem ||
+	   ip_rem - iphdrSize < sizeof(tcphdr2)) {
+		return(false);
+	}
 	tcphdr2 *header_tcp = (tcphdr2*)((u_char*)header_ip + iphdrSize);
+	unsigned tcp_hdr_size = header_tcp->doff * 4;
+	if(tcp_hdr_size < sizeof(tcphdr2) ||
+	   tcp_hdr_size > ip_rem - iphdrSize) {
+		return(false);
+	}
 	if(header_tcp->seq || header_tcp->ack_seq) {
 		return(false);
 	}
@@ -2190,7 +2242,7 @@ bool PcapDumper::fixSyntheticTcpSeqAck(int dlt, const u_char *packet, pcap_pkthd
 			 header_ip->get_daddr(), header_tcp->get_dest());
 	vmIPportLink dir_rev(header_ip->get_daddr(), header_tcp->get_dest(),
 			     header_ip->get_saddr(), header_tcp->get_source());
-	unsigned tcp_data_len = header->caplen - header_ip_offset - iphdrSize - header_tcp->doff * 4;
+	unsigned tcp_data_len = ip_rem - iphdrSize - tcp_hdr_size;
 	*packet_new = new FILE_LINE(0) u_char[header->caplen];
 	*header_new = new FILE_LINE(0) pcap_pkthdr;
 	memcpy(*packet_new, packet, header->caplen);
@@ -6884,10 +6936,16 @@ void createSimpleUdpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 	u_int32_t packet_length = ether_header_length + iphdr_size + sizeof(udphdr2) + datalen;
 	u_int32_t packet_length_hdr = ether_header_length + iphdr_size + sizeof(udphdr2) + hdrs_datalen;
 	*packet = new FILE_LINE(38022) u_char[packet_length];
-	memcpy(*packet, source_packet, ether_header_length);
-	ether_header *header_eth = (ether_header*)*packet;
+	if(ether_header_length) {
+		if(source_packet) {
+			memcpy(*packet, source_packet, ether_header_length);
+		} else {
+			memset(*packet, 0, ether_header_length);
+		}
+	}
+	ether_header *header_eth = ether_header_length >= sizeof(ether_header) ? (ether_header*)*packet : NULL;
 	if(saddr.is_v6()) {
-		if(header_eth->ether_type == htons(ETHERTYPE_IP)) {
+		if(header_eth && header_eth->ether_type == htons(ETHERTYPE_IP)) {
 			header_eth->ether_type = htons(ETHERTYPE_IPV6);
 		}
 		ip6hdr2 iphdr;
@@ -6899,7 +6957,7 @@ void createSimpleUdpDataPacket(u_int ether_header_length, pcap_pkthdr **header, 
 		iphdr.set_tot_len(iphdr_size + sizeof(udphdr2) + hdrs_datalen);
 		memcpy(*packet + ether_header_length, &iphdr, iphdr_size);
 	} else  {
-		if(header_eth->ether_type == htons(ETHERTYPE_IPV6)) {
+		if(header_eth && header_eth->ether_type == htons(ETHERTYPE_IPV6)) {
 			header_eth->ether_type = htons(ETHERTYPE_IP);
 		}
 		iphdr2 iphdr;
@@ -10421,8 +10479,10 @@ string getSystemTimezone(int method) {
 }
 
 
+#if HEAP_ITEM_STACK_TYPE_VOID && HEAP_ITEM_STACK_TLS
 volatile unsigned cHeapItemsPointerStack::slot_id_used = 0;
 volatile int cHeapItemsPointerStack::slot_id_sync = 0;
+#endif
 
 
 cThreadMonitor::cThreadMonitor() {
