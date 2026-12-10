@@ -252,7 +252,13 @@ string cDbStrings::implodeInsertValues(const char *table, cDbStrings *header, Sq
 				rslt += strings[i].str;
 				break;
 			case SqlDb_row::_ift_ip:
-				if(VM_IPV6 && header && i < header->size && sqlDb->isIPv6Column(table, header->strings[i].getStr())) {
+				if(VM_IPV6 && header && i < header->size &&
+				   #ifdef CLOUD_ROUTER_CLIENT
+				   (sqlDb ? sqlDb->isIPv6Column(table, header->strings[i].getStr()) : SqlDb::_isIPv6Column(table, header->strings[i].getStr()))
+				   #else
+				   (sqlDb && sqlDb->isIPv6Column(table, header->strings[i].getStr()))
+				   #endif
+				  ) {
 					rslt += string("inet6_aton('") + strings[i].str + "')";
 				} else {
 					rslt += intToString(str_2_vmIP(strings[i].str).getIPv4());
