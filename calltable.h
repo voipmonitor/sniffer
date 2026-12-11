@@ -326,7 +326,8 @@ struct s_sdp_flags : public s_sdp_flags_base {
 		protocol = sdp_proto_na;
 	}
 	inline int operator != (const s_sdp_flags &other) {
-		return(*(s_sdp_flags_base*)this != other);
+		return(*(s_sdp_flags_base*)this != other ||
+		       this->protocol != other.protocol);
 	}
 	int8_t protocol;
 };
@@ -408,6 +409,37 @@ struct ip_port_call_info {
 		if(srtp_fingerprint) {
 			delete srtp_fingerprint;
 		}
+	}
+	void clear() {
+		addr.clear();
+		type_addr = 0;
+		port.clear();
+		iscaller = 0;
+		sessid.clear();
+		sdp_label.clear();
+		srtp = false;
+		if(srtp_fingerprint) {
+			delete srtp_fingerprint;
+			srtp_fingerprint = NULL;
+		}
+		to.clear();
+		to_uri.clear();
+		domain_to.clear();
+		domain_to_uri.clear();
+		branch.clear();
+		sip_src_addr.clear();
+		leg_index = -1;
+		sdp_flags = s_sdp_flags();
+		ptime = 0;
+		for(int i = 0; i < 2; i++) {
+			rtp[i].saddr.clear();
+			rtp[i].sport.clear();
+			rtp[i].daddr.clear();
+			rtp[i].dport.clear();
+			rtp[i].last_packet_time = 0;
+		}
+		canceled = false;
+		skip_close_check_due_to_reverse_direction = false;
 	}
 	void setSrtp() {
 		srtp = true;
@@ -927,6 +959,12 @@ public:
 	inline void vlan_all_unlock() {
 		__SYNC_UNLOCK(this->_vlan_all_lock);
 	}
+	inline void map_sipcallerdip_lock() {
+		__SYNC_LOCK(this->_map_sipcallerdip_lock);
+	}
+	inline void map_sipcallerdip_unlock() {
+		__SYNC_UNLOCK(this->_map_sipcallerdip_lock);
+	}
 	inline void vlanAllAdd(u_int16_t vlan_add) {
 		vlan_all_lock();
 		if(vlan_all.find(vlan_add) == vlan_all.end()) {
@@ -1104,6 +1142,7 @@ public:
 	vmPort lastsrcport;
 	
 	map<string, sSipcalleRD_IP> map_sipcallerdip;
+	volatile int _map_sipcallerdip_lock;
 	map<string, sCalledInviteBranchItem> called_invite_branch_map;
 
 	string lastSIPresponse;
@@ -1343,7 +1382,7 @@ public:
 	string get_filename(eTypeSpoolFile typeSpoolFile, const char *fileExtension = NULL);
 	string get_pathfilename(eTypeSpoolFile typeSpoolFile, const char *fileExtension = NULL);
 	string dirnamesqlfiles();
-	char *get_fbasename_safe();
+	string get_fbasename_safe();
 	const char *getSpoolDir(eTypeSpoolFile typeSpoolFile) {
 		return(::getSpoolDir(typeSpoolFile, getSpoolIndex()));
 	}
@@ -1486,7 +1525,6 @@ public:
 	int user_data_type;
 	string force_spool_path;
 	char fbasename[MAX_FNAME];
-	char fbasename_safe[MAX_FNAME];
 protected:
 	list<u_int64_t> tarPosSip;
 	list<u_int64_t> tarPosRtp;
@@ -1700,7 +1738,7 @@ public:
 	struct sUdptlDumper {
 		sUdptlDumper() {
 			dumper = NULL;
-			last_seq = 0;
+			last_seq = -1;
 		}
 		~sUdptlDumper() {
 			if(dumper) {
@@ -1708,7 +1746,7 @@ public:
 			}
 		}
 		PcapDumper *dumper;
-		unsigned last_seq;
+		int last_seq;
 	};
 	enum eVoicemail {
 		voicemail_na,
@@ -2408,7 +2446,7 @@ public:
 	/* Audio listening buffers and DSP silence/noise/clipping/IVR detection */
 	struct s_audio {
 		void init() {
-			listening_worker_run = NULL;
+			listening_worker_run = 1;
 			listening_worker_args = NULL;
 			silence_afteranswer_noise_start_us = 0;
 			ivr_voice_reached_us = 0;
@@ -2425,7 +2463,7 @@ public:
 			ivr_ringback_detected = false;
 		}
 		sAudioBufferData buffer_data[2];
-		int *listening_worker_run;
+		volatile int listening_worker_run;
 		pthread_mutex_t listening_worker_run_lock;
 		void *listening_worker_args;
 		u_int64_t silence_afteranswer_noise_start_us;	//!< start of first confirmed noise from called party after connect (0 = not yet)
@@ -3281,6 +3319,7 @@ public:
 	}
 
 	void atFinish();
+	string substCmdVars(const char *cmd, const map<string, string> &vars);
 	
 	bool isPcapsClose() {
 		return(pcap_dump.all.isClose() &&
@@ -3297,18 +3336,25 @@ public:
 		#endif
 		return(true);
 	}
+	void closePcap(PcapDumper *dumper) {
+		if(media.recordstopped) {
+			dumper->remove();
+		} else {
+			dumper->close();
+		}
+	}
 	bool closePcaps() {
 		bool callClose = false;
 		if(!pcap_dump.all.isClose()) {
-			pcap_dump.all.close();
+			closePcap(&pcap_dump.all);
 			callClose = true;
 		}
 		if(!pcap_dump.sip.isClose()) {
-			pcap_dump.sip.close();
+			closePcap(&pcap_dump.sip);
 			callClose = true;
 		}
 		if(!pcap_dump.rtp.isClose()) {
-			pcap_dump.rtp.close();
+			closePcap(&pcap_dump.rtp);
 			callClose = true;
 		}
 		return(callClose);
@@ -3612,8 +3658,10 @@ public:
 		c_branch->sipcallerport[0] = port;
 		if(isSetCallidMergeHeader(true) &&
 		   call_id && *call_id) {
+			c_branch->map_sipcallerdip_lock();
 			c_branch->map_sipcallerdip[call_id].sipcallerip[0] = ip;
 			c_branch->map_sipcallerdip[call_id].sipcallerport[0] = port;
+			c_branch->map_sipcallerdip_unlock();
 		}
 		__SYNC_INC(c_branch->sip_addr_version);
 	}
@@ -3629,6 +3677,7 @@ public:
 		c_branch->sipcalledip_encaps_prot = ip_encaps_prot;
 		if(isSetCallidMergeHeader(true) &&
 		   call_id && *call_id) {
+			c_branch->map_sipcallerdip_lock();
 			if(c_branch->map_sipcallerdip[call_id].sipcalledip[0].isSet()) {
 				c_branch->map_sipcallerdip[call_id].sipcalledip_mod = ip;
 				c_branch->map_sipcallerdip[call_id].sipcalledport_mod = port;
@@ -3636,6 +3685,7 @@ public:
 				c_branch->map_sipcallerdip[call_id].sipcalledip[0] = ip;
 				c_branch->map_sipcallerdip[call_id].sipcalledport[0] = port;
 			}
+			c_branch->map_sipcallerdip_unlock();
 		}
 		__SYNC_INC(c_branch->sip_addr_version);
 	}
@@ -3938,7 +3988,7 @@ public:
 		}
 	}
 	u_int64_t getSeenByeTimeUS(CallBranch *c_branch) {
-		if(isSetCallidMergeHeader(true)) {
+		if(isSetCallidMergeHeader(true) && merge.has_second_merged_leg) {
 			u_int64_t seenbye_time_usec = 0;
 			mergecalls_lock();
 			for(map<string, sMergeLegInfo>::iterator it = merge.calls.begin(); it != merge.calls.end(); ++it) {
@@ -3956,7 +4006,7 @@ public:
 		return(c_branch->seenbye ? c_branch->seenbye_time_usec : 0);
 	}
 	u_int64_t getSeenByeAndOkTimeUS(CallBranch *c_branch) {
-		if(isSetCallidMergeHeader(true)) {
+		if(isSetCallidMergeHeader(true) && merge.has_second_merged_leg) {
 			u_int64_t seenbye_and_ok_time_usec = 0;
 			mergecalls_lock();
 			for(map<string, sMergeLegInfo>::iterator it = merge.calls.begin(); it != merge.calls.end(); ++it) {
@@ -3974,7 +4024,7 @@ public:
 		return(c_branch->seenbye_and_ok ? c_branch->seenbye_and_ok_time_usec : 0);
 	}
 	u_int64_t getSeenCancelTimeUS(CallBranch *c_branch) {
-		if(isSetCallidMergeHeader(true)) {
+		if(isSetCallidMergeHeader(true) && merge.has_second_merged_leg) {
 			u_int64_t seencancel_time_usec = 0;
 			mergecalls_lock();
 			for(map<string, sMergeLegInfo>::iterator it = merge.calls.begin(); it != merge.calls.end(); ++it) {
@@ -3992,7 +4042,7 @@ public:
 		return(c_branch->seencancel ? c_branch->seencancel_time_usec : 0);
 	}
 	u_int64_t getSeenCancelAndOkTimeUS(CallBranch *c_branch) {
-		if(isSetCallidMergeHeader(true)) {
+		if(isSetCallidMergeHeader(true) && merge.has_second_merged_leg) {
 			u_int64_t seencancel_and_ok_time_usec = 0;
 			mergecalls_lock();
 			for(map<string, sMergeLegInfo>::iterator it = merge.calls.begin(); it != merge.calls.end(); ++it) {
@@ -4010,7 +4060,7 @@ public:
 		return(c_branch->seencancel_and_ok ? c_branch->seencancel_and_ok_time_usec : 0);
 	}
 	u_int64_t getSeenAuthFailedTimeUS(CallBranch *c_branch) {
-		if(isSetCallidMergeHeader(true)) {
+		if(isSetCallidMergeHeader(true) && merge.has_second_merged_leg) {
 			u_int64_t seenauthfailed_time_usec = 0;
 			mergecalls_lock();
 			for(map<string, sMergeLegInfo>::iterator it = merge.calls.begin(); it != merge.calls.end(); ++it) {
@@ -5127,7 +5177,7 @@ public:
 		if(mergeMAPIT != calls_mergeMAP.end()) {
 			rslt_call = mergeMAPIT->second;
 			#if not PROCESS_PACKETS_INDIC_MOD_1
-			if(time) {
+			if(time && !rslt_call->proc.stopProcessing) {
 				__SYNC_INC(rslt_call->queue.in_preprocess);
 				#if DEBUG_PREPROCESS_QUEUE
 					cout << " *** ++ in_preprocess_queue_before_process_packet (3) : "

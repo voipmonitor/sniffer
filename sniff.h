@@ -983,12 +983,7 @@ enum packet_s_process_next_action {
 
 struct packet_s_process_0 : public packet_s_stack {
 	void *insert_packets;
-	union {
-		u_int8_t i;
-		struct {
-			bool decrypt_ok : 1;
-		} s;
-	} flags;
+	bool decrypt_ok;
 	volatile int8_t decrypt_sync;
 	#if EXPERIMENTAL_PRECREATION_RTP_HASH_INDEX
 	u_int32_t h[2];
@@ -1032,7 +1027,7 @@ struct packet_s_process_0 : public packet_s_stack {
 		packet_s_stack::init_reuse();
 		if(__type >= _t_packet_s_process_0) {
 			insert_packets = NULL;
-			flags.i = 0;
+			decrypt_ok = false;
 			decrypt_sync = 0;
 		}
 	}

@@ -818,8 +818,8 @@ u_int8_t Register::saveNewStateToDb(RegisterState *state) {
 	   (state->state == rs_Failed ? existsColumns.register_failed_sipcallerdip_encaps : existsColumns.register_state_sipcallerdip_encaps)) {
 		reg.add(sipcallerip_encaps, "sipcallerip_encaps", !sipcallerip_encaps.isSet(), sqlDbSaveRegister, register_table.c_str());
 		reg.add(sipcalledip_encaps, "sipcalledip_encaps", !sipcalledip_encaps.isSet(), sqlDbSaveRegister, register_table.c_str());
-		reg.add(sipcallerip_encaps_prot, "sipcallerip_encaps_prot", sipcallerip_encaps_prot == 0xFF);
-		reg.add(sipcalledip_encaps_prot, "sipcalledip_encaps_prot", sipcalledip_encaps_prot == 0xFF);
+		reg.add(sipcallerip_encaps.isSet() && sipcallerip_encaps_prot != 0xFF ? sipcallerip_encaps_prot : 0, "sipcallerip_encaps_prot", !sipcallerip_encaps.isSet() || sipcallerip_encaps_prot == 0xFF);
+		reg.add(sipcalledip_encaps.isSet() && sipcalledip_encaps_prot != 0xFF ? sipcalledip_encaps_prot : 0, "sipcalledip_encaps_prot", !sipcalledip_encaps.isSet() || sipcalledip_encaps_prot == 0xFF);
 	}
 	string num_from = REG_CONV_STR(state->from_num == EQ_REG ? from_num : state->from_num);
 	string num_to = REG_CONV_STR(to_num);

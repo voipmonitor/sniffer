@@ -371,7 +371,6 @@ Call_abstract::Call_abstract(int call_type, u_int64_t time_us) {
 	first_packet_time_us = time_us;
 	time_shift_ms = time_us > 1000000000ull * 1000000ull ? (int64_t)getTimeMS_rdtsc() - (int64_t)(time_us / 1000) : 0;
 	fbasename[0] = 0;
-	fbasename_safe[0] = 0;
 	fname_register = 0;
 	useSensorId = opt_id_sensor;
 	useDlt = global_pcap_dlink;
@@ -516,11 +515,12 @@ Call_abstract::dirnamesqlfiles() {
 	return(sdirname);
 }
 
-char *
+string
 Call_abstract::get_fbasename_safe() {
+	char fbasename_safe[MAX_FNAME];
 	strcpy_null_term(fbasename_safe, fbasename);
 	prepare_string_to_filename(fbasename_safe);
-	return fbasename_safe;
+	return(fbasename_safe);
 }
 
 void
@@ -652,6 +652,7 @@ CallBranch::CallBranch(Call *call, unsigned branch_id) {
 	
 	vlan_first = VLAN_UNSET;
 	_vlan_all_lock = 0;
+	_map_sipcallerdip_lock = 0;
 	is_sipalg_detected = false;
 	
 	ipport_n = 0;
@@ -1090,8 +1091,8 @@ void Call::setFlagForRemoveRTP(CallBranch *c_branch) {
 	} else {
 		rtp.remove_all = true;
 	}
-	rtp_remove_unlock();
 	rtp.remove_flag = true;
+	rtp_remove_unlock();
 }
 
 void Call::_removeRTP() {
@@ -1135,8 +1136,11 @@ void Call::_removeRTP_branch() {
 	rtp.remove_all = false;
 	rtp.remove_flag = false;
 	rtp_remove_unlock();
+	if(!remove_all && b_branches.empty()) {
+		return;
+	}
 	#if not EXPERIMENTAL_LITE_RTP_MOD
-	if(remove_all || b_branches.empty() ||
+	if(remove_all ||
 	   (flags & (FLAG_SAVEAUDIO | FLAG_SAVEGRAPH | FLAG_SAVEAUDIOGRAPH))) {
 		_removeRTP();
 		return;
@@ -1245,11 +1249,9 @@ Call::~Call(){
 	}
 	
 	// tell listening_worker to stop listening
-	if(audio.listening_worker_run) {
-		*audio.listening_worker_run = 0;
-	}
-	destroyListeningBuffers();
+	audio.listening_worker_run = 0;
 	listening_remove_worker(this);
+	destroyListeningBuffers();
 	pthread_mutex_destroy(&audio.listening_worker_run_lock);
 	
 	if(this->sip.message) {
@@ -1403,6 +1405,7 @@ int Call::add_ip_port(CallBranch *c_branch,
 		return -1;
 	}
 
+	c_branch->ip_port[c_branch->ipport_n].clear();
 	c_branch->ip_port[c_branch->ipport_n].sip_src_addr = sip_src_addr;
 	c_branch->ip_port[c_branch->ipport_n].addr = addr;
 	c_branch->ip_port[c_branch->ipport_n].type_addr = type_addr;
@@ -1445,7 +1448,6 @@ int Call::add_ip_port(CallBranch *c_branch,
 	}
 	c_branch->ip_port[c_branch->ipport_n].canceled = false;
 	c_branch->ip_port[c_branch->ipport_n].skip_close_check_due_to_reverse_direction = skip_close_check_due_to_reverse_direction;
-	nullIpPortInfoRtpStream(c_branch, c_branch->ipport_n);
 	
 	if(!opt_rtpmap_by_callerd || iscaller_is_set(iscaller)) {
 		memcpy(c_branch->rtpmap[opt_rtpmap_by_callerd ? iscaller : c_branch->ipport_n], rtpmap, MAX_RTPMAP * sizeof(RTPMAP));
@@ -1842,21 +1844,26 @@ bool Call::read_rtcp(CallBranch *c_branch, packet_s_process_0 *packetS, int isca
 		}
 	}
 	
-	unsigned datalen_orig = packetS->datalen_();
 	if(srtp_decrypt && opt_srtp_rtcp_decrypt) {
-		u_int32_t datalen = packetS->datalen_();
 		if(srtp_decrypt->need_prepare_decrypt()) {
 			srtp_decrypt->prepare_decrypt(packetS->saddr_(), packetS->daddr_(), packetS->source_(), packetS->dest_(), true, packetS->getTimeUS());
 		}
-		srtp_decrypt->decrypt_rtcp((u_char*)packetS->data_(), &datalen, packetS->getTimeUS());
-		packetS->set_datalen_(datalen);
+		__SYNC_LOCK(packetS->decrypt_sync);
+		if(!packetS->decrypt_ok) {
+			u_int32_t datalen = packetS->datalen_();
+			if(srtp_decrypt->decrypt_rtcp((u_char*)packetS->data_(), &datalen, packetS->getTimeUS())) {
+				packetS->decrypt_ok = true;
+				packetS->set_datalen_(datalen);
+			}
+		}
+		__SYNC_UNLOCK(packetS->decrypt_sync);
 	}
 
 	parse_rtcp((char*)packetS->data_(), packetS->datalen_(), packetS->getTimeval_pt(), c_branch, 
 		   packetS->saddr_(), packetS->source_(), packetS->daddr_(), packetS->dest_());
 	
 	if(enable_save_packet) {
-		save_packet(this, packetS, _t_packet_rtcp, packetS->datalen_() != datalen_orig, 0, __FILE__, __LINE__);
+		save_packet(this, packetS, _t_packet_rtcp, packetS->datalen_() != packetS->datalen_orig_(), 0, __FILE__, __LINE__);
 	}
 	return(true);
 }
@@ -2130,6 +2137,7 @@ Call::eExistingRtpStreamResult Call::_read_rtp_existing_stream(CallBranch *c_bra
 
 	// check if codec did not change (ignore payload 13/19 CNG and TELEVENT)
 	int oldcodec = rtp_i->media.codec;
+	int newcodec = oldcodec;
 	if(if_likely(rtp_i->media.payload2 == curpayload || curpayload == 13 || curpayload == 19 || rtp_i->media.codec == PAYLOAD_TELEVENT)) {
 		goto read;
 	} else if((rtp_i->media.payload2 == 0 && curpayload == 8) || (rtp_i->media.payload2 == 8 && curpayload == 0)) {
@@ -2163,7 +2171,7 @@ Call::eExistingRtpStreamResult Call::_read_rtp_existing_stream(CallBranch *c_bra
 				if(_rtpmap) {
 					for(int j = 0; j < MAX_RTPMAP; j++) {
 						if(_rtpmap[j].is_set() && curpayload == _rtpmap[j].payload) {
-							rtp_i->media.codec = _rtpmap[j].codec;
+							newcodec = _rtpmap[j].codec;
 							found = true;
 						}
 					}
@@ -2174,9 +2182,10 @@ Call::eExistingRtpStreamResult Call::_read_rtp_existing_stream(CallBranch *c_bra
 				return(existing_rtp_handled_false);
 			}
 		} else {
-			rtp_i->media.codec = curpayload;
+			newcodec = curpayload;
 		}
-		if(rtp_i->media.codec == PAYLOAD_TELEVENT) {
+		if(newcodec == PAYLOAD_TELEVENT) {
+			rtp_i->media.codec = newcodec;
 read:
 			if(if_unlikely(srtp.exists)) {
 				_read_rtp_srtp(c_branch, packetS, rtp_i, iscaller, false);
@@ -2198,24 +2207,17 @@ read:
 				}
 			}
 			u_int32_t datalen = pkt_datalen;
-			bool decrypt_ok = packetS->flags.s.decrypt_ok;
 			bool rtp_read_rslt = false;
 			if(rtp_i->read(c_branch,
 				       (u_char*)pkt_data, packetS->header_ip_(), &datalen, packetS->header_pt, packet_saddr, packet_daddr, packet_source, packet_dest,
-				       packetS->sensor_id_(), packetS->sensor_ip, ifname, &decrypt_ok, &packetS->decrypt_sync)) {
+				       packetS->sensor_id_(), packetS->sensor_ip, ifname, &packetS->decrypt_ok, &packetS->decrypt_sync, &packetS->_datalen_set)) {
 				rtp_read_rslt = true;
 				if(if_unlikely(stream_in_multiple_calls)) {
 					rtp_i->link.stream_in_multiple_calls = true;
 				}
-				if(if_unlikely(decrypt_ok != (bool)packetS->flags.s.decrypt_ok)) {
-					packetS->flags.s.decrypt_ok = decrypt_ok;
-				}
 			}
 			if(if_unlikely(rtp_stream_analysis_data)) {
 				rtp_i->rtp_stream_analysis_output();
-			}
-			if(if_unlikely(datalen != pkt_datalen)) {
-				packetS->set_datalen_(datalen);
 			}
 			if(rtp_i->id.iscaller) {
 				if(if_unlikely(rtp.last_caller != rtp_i)) {
@@ -2227,10 +2229,11 @@ read:
 				}
 			}
 			return(rtp_read_rslt ? existing_rtp_handled_true : existing_rtp_handled_false);
-		} else if(oldcodec != rtp_i->media.codec) {
+		} else if(oldcodec != newcodec) {
 			rtp_i->media.changing_codec = true;
 			this->proc.changing_codec_in_stream = true;
-			if((oldcodec == 0 && rtp_i->media.codec == 8) || (oldcodec == 8 && rtp_i->media.codec == 0)) {
+			if((oldcodec == 0 && newcodec == 8) || (oldcodec == 8 && newcodec == 0)) {
+				rtp_i->media.codec = newcodec;
 				goto read;
 			} else {
 				int fixed_count = rtp_size() < MAX_SSRC_PER_CALL_FIX ? rtp_size() : MAX_SSRC_PER_CALL_FIX;
@@ -2632,20 +2635,17 @@ bool Call::_read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int isca
 		}
 		
 		u_int32_t datalen = packetS->datalen_();
-		bool decrypt_ok = packetS->flags.s.decrypt_ok;
 		if(rtp_new->read(c_branch,
 				 (u_char*)packetS->data_(), packetS->header_ip_(), &datalen, packetS->header_pt, packetS->saddr_(), packetS->daddr_(), packetS->source_(), packetS->dest_(),
-				 packetS->sensor_id_(), packetS->sensor_ip, ifname, &decrypt_ok, &packetS->decrypt_sync)) {
+				 packetS->sensor_id_(), packetS->sensor_ip, ifname, &packetS->decrypt_ok, &packetS->decrypt_sync, &packetS->_datalen_set)) {
 			rtp_read_rslt = true;
 			if(stream_in_multiple_calls) {
 				rtp_new->link.stream_in_multiple_calls = true;
 			}
-			packetS->flags.s.decrypt_ok = decrypt_ok;
 		}
 		if(rtp_stream_analysis_data) {
 			rtp_new->rtp_stream_analysis_output();
 		}
-		packetS->set_datalen_(datalen);
 		int port_check_fixed_count = rtp_size() < MAX_SSRC_PER_CALL_FIX ? rtp_size() : MAX_SSRC_PER_CALL_FIX;
 		for(int i = 0; i < rtp_size(); i++) {
 			if(i < port_check_fixed_count && rtp.fix[i].ssrc != curSSRC) {
@@ -2764,11 +2764,13 @@ Call::_save_rtp(packet_s_process_0 *packetS, s_sdp_flags_base sdp_flags, char en
 				enableDump = true;
 				UDPTLFixedHeader *udptl = (UDPTLFixedHeader*)packetS->data_();
 				if(udptl->data_field) {
-					unsigned seq = htons(udptl->sequence);
-					if(seq <= udptlDumper->last_seq) {
+					this->fax.exists_udptl_data = true;
+					int seq = htons(udptl->sequence);
+					if(udptlDumper->last_seq >= 0 && seq <= udptlDumper->last_seq) {
 						enableDump = false;
+					} else {
+						udptlDumper->last_seq = seq;
 					}
-					udptlDumper->last_seq = seq;
 				}
 			}
 			if(enableDump) {
@@ -2820,12 +2822,17 @@ Call::_save_rtp(packet_s_process_0 *packetS, s_sdp_flags_base sdp_flags, char en
 		if(sdp_flags.is_mt_image() && packetS->isUdptlOkDataLen()) {
 			UDPTLFixedHeader *udptl = (UDPTLFixedHeader*)packetS->data_();
 			if(udptl->data_field) {
+				this->fax.exists_udptl_data = true;
 				unsigned seq = htons(udptl->sequence);
 				d_item<vmIPport> last_udptl_seq_index = d_item<vmIPport>(vmIPport(packetS->saddr_(), packetS->source_()), vmIPport(packetS->daddr_(), packetS->dest_()));
-				if(seq <= this->qos.last_udptl_seq[last_udptl_seq_index]) {
+				map<d_item<vmIPport>, unsigned>::iterator iter = this->qos.last_udptl_seq.find(last_udptl_seq_index);
+				if(iter == this->qos.last_udptl_seq.end()) {
+					this->qos.last_udptl_seq[last_udptl_seq_index] = seq;
+				} else if(seq <= iter->second) {
 					enable_save_packet = false;
+				} else {
+					iter->second = seq;
 				}
-				this->qos.last_udptl_seq[last_udptl_seq_index] = seq;
 			}
 		}
 	} else {
@@ -2847,10 +2854,7 @@ Call::_save_rtp(packet_s_process_0 *packetS, s_sdp_flags_base sdp_flags, char en
 				unsigned int caplen_new = min(packetS->header_pt->caplen - (packetS->datalen_() - RTP_FIXED_HEADERLEN),
 							      packetS->dataoffset_() + RTP_FIXED_HEADERLEN);
 				if(caplen_new < packetS->header_pt->caplen) {
-					unsigned int caplen_old = packetS->header_pt->caplen;
-					packetS->header_pt->caplen = caplen_new;
 					save_packet(this, packetS, _t_packet_rtp, forceVirtualUdp, RTP_FIXED_HEADERLEN, __FILE__, __LINE__);
-					packetS->header_pt->caplen = caplen_old;
 				} else {
 					save_packet(this, packetS, _t_packet_rtp, forceVirtualUdp, 0, __FILE__, __LINE__);
 				}
@@ -2868,14 +2872,10 @@ bool Call::is_fax_packet(struct packet_s_process_0 *packetS) {
 }
 
 void Call::stoprecording() {
-	if(media.recordstopped == 0) {
+	if(!__SYNC_TEST_LOCK(this->media.recordstopped)) {
 
 		this->flags = 0;
-		this->pcap_dump.all.remove();
-		this->pcap_dump.sip.remove();
-		this->pcap_dump.rtp.remove();
 
-		this->media.recordstopped = 1;
 		if(verbosity >= 1) {
 			syslog(LOG_ERR,"Call %s was stopped due to dtmf or norecord sip header. ", this->get_pathfilename(tsf_main).c_str());
 		}
@@ -3104,7 +3104,7 @@ public:
 		}
 		bool is_silence_sample(u_int32_t i) {
 			for(unsigned j = 0; j < bytes_per_sample; j++) {
-				if(wav_buffer[i * bytes_per_sample + j]) {
+				if(wav_buffer[(size_t)i * bytes_per_sample + j]) {
 					return(false);
 				}
 			}
@@ -3146,7 +3146,7 @@ public:
 		    unsigned bytes_per_sample = 0, unsigned samplerate = 0);
 	void mixToFile(const char *wavOutFileName, bool withoutEndSilence, bool withoutEndSilenceInRslt);
 	void mixToBuffer(bool withoutEndSilence, bool withoutEndSilenceInRslt);
-	u_char *getMixBuffer(u_int32_t *mix_buffer_length_samples);
+	u_char *getMixBuffer(size_t *mix_buffer_length_samples);
 	unsigned getSampleRate();
 	unsigned getBytesPerSample();
 private:
@@ -3154,7 +3154,7 @@ private:
 	void mix(cWav *wav, bool withoutEndSilence);
 	u_int64_t getMinStartTime();
 	u_int64_t getMaxEndTime(bool withoutEndSilence);
-	u_int32_t getAllSamples(bool withoutEndSilence);
+	size_t getAllSamples(bool withoutEndSilence);
 	cWav *getWavNoMix(bool withoutEndSilence);
 private:
         list<cWav*> wavs;
@@ -3162,7 +3162,7 @@ private:
 	unsigned samplerate;
 	u_int64_t start_time;
 	u_char *mix_buffer;
-	u_int32_t mix_buffer_length_samples;
+	size_t mix_buffer_length_samples;
 };
 
 cWavMix::cWav::cWav(u_int64_t start, unsigned bytes_per_sample, unsigned samplerate) {
@@ -3182,25 +3182,26 @@ cWavMix::cWav::~cWav() {
 }
 
 bool cWavMix::cWav::load(const char *wavFileName, unsigned samplerate_dst) {
-	u_int32_t fileSize = GetFileSize(wavFileName);
-	if(!fileSize) {
+	long long _fileSize = GetFileSize(wavFileName);
+	if(_fileSize <= 0) {
 		return(false);
 	}
+	size_t fileSize = _fileSize;
 	FILE *file = fopen(wavFileName, "r");
 	if(!file) {
 		return(false);
 	}
-	u_int32_t wav_buffer_pos = 0;
+	size_t wav_buffer_pos = 0;
 	unsigned samplerate_orig = samplerate;
 	if(samplerate_dst > samplerate) {
-		u_int32_t wav_buffer_length = (u_int64_t)fileSize * samplerate_dst / samplerate;
+		size_t wav_buffer_length = (u_int64_t)fileSize * samplerate_dst / samplerate;
 		wav_buffer = new FILE_LINE(0) u_char[wav_buffer_length + 100];
 		unsigned read_buffer_length = 16 * 1024;
 		u_char *read_buffer = new FILE_LINE(0) u_char[read_buffer_length];
-		u_int32_t read_pos = 0;
-		u_int32_t readLength;
+		size_t read_pos = 0;
+		size_t readLength;
 		while((readLength = fread(read_buffer, 1, read_buffer_length, file)) > 0) {
-			for(u_int32_t i = 0; i < readLength; i++) {
+			for(size_t i = 0; i < readLength; i++) {
 				wav_buffer[wav_buffer_pos++] = read_buffer[i];
 				if(!((i + 1) % bytes_per_sample)) {
 					while((u_int64_t)(read_pos + i) * samplerate_dst / samplerate > wav_buffer_pos) {
@@ -3222,8 +3223,8 @@ bool cWavMix::cWav::load(const char *wavFileName, unsigned samplerate_dst) {
 		samplerate = samplerate_dst;
 	} else {
 		wav_buffer = new FILE_LINE(0) u_char[fileSize];
-		u_int32_t readLength;
-		while((readLength = fread(wav_buffer + wav_buffer_pos, 1, min(fileSize - wav_buffer_pos, (u_int32_t)1024 * 16), file)) > 0) {
+		size_t readLength;
+		while((readLength = fread(wav_buffer + wav_buffer_pos, 1, min(fileSize - wav_buffer_pos, (size_t)1024 * 16), file)) > 0) {
 			wav_buffer_pos += readLength;
 			if(wav_buffer_pos >= fileSize) {
 				break;
@@ -3239,7 +3240,7 @@ bool cWavMix::cWav::load(const char *wavFileName, unsigned samplerate_dst) {
 		return(false);
 	}
 	while(end_silence_samples < length_samples) {
-		u_int32_t check_pos = (length_samples - end_silence_samples - 1) * bytes_per_sample;
+		size_t check_pos = (size_t)(length_samples - end_silence_samples - 1) * bytes_per_sample;
 		bool silence = true;
 		for(unsigned i = 0; i < bytes_per_sample; i++) {
 			if(wav_buffer[check_pos + i]) {
@@ -3326,12 +3327,16 @@ bool cWavMix::addWav(const char *wavFileName, u_int64_t start,
 
 void cWavMix::mixToFile(const char *wavOutFileName, bool withoutEndSilence, bool withoutEndSilenceInRslt) {
 	mix(withoutEndSilence, withoutEndSilenceInRslt);
-	if(mix_buffer_length_samples) {
+	if(mix_buffer && mix_buffer_length_samples) {
 		FILE *file = fopen(wavOutFileName, "w");
 		if(file) {
-			u_int32_t pos = 0;
-			while(pos < (mix_buffer_length_samples * bytes_per_sample)) {
-				size_t writeLength = fwrite(mix_buffer + pos, 1, min(mix_buffer_length_samples * bytes_per_sample - pos, (u_int32_t)1024 * 16), file);
+			size_t totalBytes = mix_buffer_length_samples * bytes_per_sample;
+			size_t pos = 0;
+			while(pos < totalBytes) {
+				size_t writeLength = fwrite(mix_buffer + pos, 1, min(totalBytes - pos, (size_t)1024 * 16), file);
+				if(!writeLength || ferror(file)) {
+					break;
+				}
 				pos += writeLength;
 			}
 			fclose(file);
@@ -3343,7 +3348,7 @@ void cWavMix::mixToBuffer(bool withoutEndSilence, bool withoutEndSilenceInRslt) 
 	mix(withoutEndSilence, withoutEndSilenceInRslt);
 }
 
-u_char *cWavMix::getMixBuffer(u_int32_t *mix_buffer_length_samples) {
+u_char *cWavMix::getMixBuffer(size_t *mix_buffer_length_samples) {
 	*mix_buffer_length_samples = this->mix_buffer_length_samples;
 	return(mix_buffer);
 }
@@ -3358,11 +3363,14 @@ unsigned cWavMix::getBytesPerSample() {
 
 void cWavMix::mix(bool withoutEndSilence, bool withoutEndSilenceInRslt) {
 	mix_buffer_length_samples = getAllSamples(withoutEndSilenceInRslt);
-	if(!mix_buffer_length_samples) {
+	if(!mix_buffer_length_samples || !bytes_per_sample ||
+	   mix_buffer_length_samples > (size_t)-1 / bytes_per_sample) {
+		mix_buffer_length_samples = 0;
 		return;
 	}
-	mix_buffer = new FILE_LINE(0) u_char[mix_buffer_length_samples * bytes_per_sample];
-	memset(mix_buffer, 0, mix_buffer_length_samples * bytes_per_sample);
+	size_t mix_buffer_size = mix_buffer_length_samples * bytes_per_sample;
+	mix_buffer = new FILE_LINE(0) u_char[mix_buffer_size];
+	memset(mix_buffer, 0, mix_buffer_size);
 	cWav *wav;
 	while((wav = getWavNoMix(withoutEndSilence)) != NULL) {
 		mix(wav, withoutEndSilence);
@@ -3375,15 +3383,18 @@ void cWavMix::mix(cWav *wav, bool withoutEndSilence) {
 		cout << "mix " << wav->silence_samples_intervals.size() << endl;
 	}
 	u_int64_t startTime = getMinStartTime();
-	u_int32_t startSamples = 0;
-	int32_t offsetSamples = 0;
+	u_int64_t startSamples = 0;
+	int64_t offsetSamples = 0;
 	if(startTime > wav->start) {
 		startSamples = (startTime - wav->start) * samplerate / 1000000ull;
-		offsetSamples = -startSamples;
+		offsetSamples = -(int64_t)startSamples;
 	} else if(wav->start > startTime) {
-		offsetSamples = (wav->start - startTime) * samplerate / 1000000ull;
+		offsetSamples = (int64_t)((wav->start - startTime) * samplerate / 1000000ull);
 	}
 	u_int32_t lengthSamples = wav->get_length_samples(withoutEndSilence);
+	if(startSamples >= lengthSamples) {
+		return;
+	}
 	d_u_int32_t silence_interval = wav->is_in_silence_interval(startSamples);
 	if(!silence_interval.isSet()) {
 		silence_interval = wav->get_next_silence_interval(startSamples);
@@ -3392,7 +3403,8 @@ void cWavMix::mix(cWav *wav, bool withoutEndSilence) {
 		 cout << "first si " << silence_interval[0] << " - " << silence_interval[1] << endl;
 	}
 	for(u_int32_t i = startSamples; i < lengthSamples; i++) {
-		if(i + offsetSamples < mix_buffer_length_samples) {
+		size_t dst_sample = (size_t)((int64_t)i + offsetSamples);
+		if(dst_sample < mix_buffer_length_samples) {
 			if(silence_interval.isSet() && silence_interval.isIn(i)) {
 				i = silence_interval[1];
 				silence_interval = wav->get_next_silence_interval(i + 1);
@@ -3401,7 +3413,7 @@ void cWavMix::mix(cWav *wav, bool withoutEndSilence) {
 				}
 			} else {
 				for(unsigned j = 0; j < bytes_per_sample; j++) {
-					mix_buffer[(i + offsetSamples) * bytes_per_sample + j] = wav->wav_buffer[i * bytes_per_sample + j];
+					mix_buffer[dst_sample * bytes_per_sample + j] = wav->wav_buffer[(size_t)i * bytes_per_sample + j];
 				}
 			}
 		}
@@ -3433,7 +3445,7 @@ u_int64_t cWavMix::getMaxEndTime(bool withoutEndSilence) {
 	return(maxEndTime);
 }
 
-u_int32_t cWavMix::getAllSamples(bool withoutEndSilence) {
+size_t cWavMix::getAllSamples(bool withoutEndSilence) {
 	u_int64_t startTime = getMinStartTime();
 	u_int64_t endTime = getMaxEndTime(withoutEndSilence);
 	if(startTime && endTime && startTime < endTime) {
@@ -3573,7 +3585,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 				fclose(pl);
 			}
 		}
-		if(connect_duration_s() * maxsamplerate * 2 > 512 * 1024 * 1024) {
+		if((u_int64_t)connect_duration_s() * maxsamplerate * 2 > 512ull * 1024 * 1024) {
 			useWavMix = false;
 		}
 	}
@@ -3776,7 +3788,8 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 				samplerate = 16000;
 				break;
 		}
-		for(int i = 0; i < (abs(msdiff) / 20) * samplerate / 50; i++) {
+		int64_t silence_samples = (int64_t)(llabs((int64_t)msdiff) / 20) * samplerate / 50;
+		for(int64_t i = 0; i < silence_samples; i++) {
 			fwrite(&zero, 1, 2, wav);
 		}
 		fclose(wav);
@@ -3850,7 +3863,8 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 		*/
 		while(fgets(line, 256, pl)) {
 			line[strlen(line)] = '\0'; // remove '\n' which is last character
-			sscanf(line, "%d:%lu:%d:%d:%ld:%ld", &ssrc_index, &rawiterator, &codec, &frame_size, &tv0.tv_sec, &tv0.tv_usec);
+			bit_rate = 0;
+			sscanf(line, "%d:%lu:%d:%d:%ld:%ld:%d", &ssrc_index, &rawiterator, &codec, &frame_size, &tv0.tv_sec, &tv0.tv_usec, &bit_rate);
 			char raw_extension[1024];
 			snprintf(raw_extension, sizeof(raw_extension), "i%d.%d.%lu.%d.%ld.%ld.raw", i, ssrc_index, rawiterator, codec, tv0.tv_sec, tv0.tv_usec);
 			string raw_pathfilename = this->get_pathfilename(tsf_audio, raw_extension);
@@ -3863,7 +3877,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 					syslog(LOG_NOTICE, "ignoring rtp stream - bad ssrc_index[%i] or bad last_ssrc_index[%i] ssrc_n[%i]; call [%s] stream[%s] ssrc[%x] ssrc/last[%x]", 
 					       ssrc_index, last_ssrc_index, rtp_size(), 
 					       fbasename, raw_pathfilename.c_str(), 
-					       ssrc_index >= rtp_size() ? 0 : rtp_stream_by_index(ssrc_index)->id.ssrc,
+					       (ssrc_index < 0 || ssrc_index >= rtp_size()) ? 0 : rtp_stream_by_index(ssrc_index)->id.ssrc,
 					       last_ssrc_index >= (unsigned)rtp_size() ? 0 : rtp_stream_by_index(last_ssrc_index)->id.ssrc);
 				}
 			} else {
@@ -4022,7 +4036,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 			case PAYLOAD_G722132:
 				codec_decoder_name = "siren";
 				codec_decoder_samplerate = 32000;
-				codec_bit_rate = bit_rate ? bit_rate : 0;
+				codec_bit_rate = rawf->bit_rate ? rawf->bit_rate : 0;
 				samplerate = 32000;
 				break;
 			case PAYLOAD_GSM:
@@ -4039,7 +4053,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 				break;
 			case PAYLOAD_ILBC:
 				codec_decoder_name = "ilbc";
-				codec_decoder_samplerate = frame_size ? frame_size : 30;
+				codec_decoder_samplerate = rawf->frame_size ? rawf->frame_size : 30;
 				samplerate = 8000;
 				break;
 			case PAYLOAD_SPEEX:
@@ -4292,6 +4306,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 		}
 		if(!sverb.noaudiounlink) unlink(rawInfo);
 		
+		bool usedWavMix = wavMix != NULL;
 		if(wavMix) {
 			if(enable_save_audio(this) || enable_audio_transcribe(this)) {
 				wavMix->mixToFile(wav, true, false);
@@ -4300,7 +4315,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 			}
 			if(enable_save_audiograph(this)) {
 				u_char *wav_raw;
-				u_int32_t wav_raw_samples;
+				size_t wav_raw_samples;
 				wav_raw = wavMix->getMixBuffer(&wav_raw_samples);
 				if(wav_raw && wav_raw_samples) {
 					spectrogram[i] = new FILE_LINE(0) cPng;
@@ -4335,7 +4350,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 		}
 		
 		if(opt_mos_lqo) {
-			int _samplerate = wavMix ? maxsamplerate : samplerate;
+			int _samplerate = usedWavMix ? maxsamplerate : samplerate;
 			if(_samplerate == 8000 || _samplerate == 16000) {
 				if(i == 0 && (flags & FLAG_RUNAMOSLQO) && file_exists(wav0)) {
 					media.a_mos_lqo = mos_lqo(wav0, _samplerate);
@@ -4406,13 +4421,11 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 		}
 	}
 
-	if(adir == 1 && bdir == 1) {
-		if(!file_exists(wav0)) {
-			adir = 0;
-		}
-		if(!file_exists(wav1)) {
-			bdir = 0;
-		}
+	if(adir == 1 && !file_exists(wav0)) {
+		adir = 0;
+	}
+	if(bdir == 1 && !file_exists(wav1)) {
+		bdir = 0;
 	}
 	
 	bool _enable_save_audio = enable_save_audio(this);
@@ -4420,7 +4433,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 					(!opt_audio_transcribe_connect_duration_min ||
 					 this->connect_duration_s() >= (unsigned)opt_audio_transcribe_connect_duration_min);
 	
-	if(_enable_save_audio) {
+	if(_enable_save_audio && (adir || bdir)) {
 		double audio_quality = audio_format == cAudioConvert::_format_ogg ? opt_saveaudio_oggquality :
 				       #if HAVE_LIBLAME && HAVE_LIBMPG123
 				       audio_format == cAudioConvert::_format_mp3 ? opt_saveaudio_mp3quality :
@@ -4461,7 +4474,7 @@ Call::convertRawToWav(void **transcribe_call, int thread_index) {
 			SimpleBuffer responseBuffer;
 			s_get_curl_response_params curl_params(s_get_curl_response_params::_rt_json);
 			curl_params.addParam("voipmonitor", "true");
-			curl_params.addParam("stereo", opt_saveaudio_stereo ? "false" : "true");
+			curl_params.addParam("stereo", opt_saveaudio_stereo ? "true" : "false");
 			curl_params.addParam("wav_file_name_with_path", out);
 			curl_params.addParam("call_id", this->id.call_id.c_str());
 			if (!get_curl_response(opt_curl_hook_wav, &responseBuffer, &curl_params)) {
@@ -4540,7 +4553,7 @@ bool Call::selectRtpStreams() {
 					if(owner->get_index_by_ip_port(NULL, B->id.daddr, B->id.dport) >= 0) {
 						//B.daddr is also in SDP now we have to decide if A or B will be removed. Check if we remove B if there will be still B.dst in some other RTP stream 
 						bool test = false;
-						for(int l = 0; l < rtp_size(); i++) { RTP *rtp_l = rtp_stream_by_index(l);
+						for(int l = 0; l < rtp_size(); l++) { RTP *rtp_l = rtp_stream_by_index(l);
 							C = rtp_l;
 							if(C->sdp.skip or C == B or C->media.codec != B->media.codec) continue; 
 							if(B->id.daddr == C->id.daddr){
@@ -4563,7 +4576,7 @@ bool Call::selectRtpStreams() {
 						// B.daddr is not in SDP but A.dst is in SDP - but lets check if removing B will not remove all caller/called streams 
 						int caller_called = B->id.iscaller;
 						bool test = false;
-						for(int l = 0; l < rtp_size(); i++) { RTP *rtp_l = rtp_stream_by_index(l);
+						for(int l = 0; l < rtp_size(); l++) { RTP *rtp_l = rtp_stream_by_index(l);
 							C = rtp_l;
 							if(C == B or C->sdp.skip) continue;
 							if(C->id.iscaller == caller_called) {
@@ -4721,7 +4734,7 @@ void Call::setSkipConcurenceStreams(int caller) {
 					u_int64_t b_length = b_stop - b_start;
 					if(b_start > a_start && b_start < a_stop &&
 					   a_length > 0 && b_length > 0 &&
-					   a_length / b_length > 0.8 && a_length / b_length < 1.25 &&
+					   (double)a_length / b_length > 0.8 && (double)a_length / b_length < 1.25 &&
 					   b_start - a_start < a_length / 10) {
 						rtp_j->sdp.skip = true;
 					}
@@ -4829,7 +4842,9 @@ void Call::removeMergeCalls() {
 		((Calltable*)calltable)->lock_calls_mergeMAP();
 		mergecalls_lock();
 		for(map<string, sMergeLegInfo>::iterator it = merge.calls.begin(); it != merge.calls.end(); ++it) {
-			((Calltable*)calltable)->calls_mergeMAP.erase(it->first);
+			if(it->first != id.call_id) {
+				((Calltable*)calltable)->calls_mergeMAP.erase(it->first);
+			}
 		}
 		mergecalls_unlock();
 		((Calltable*)calltable)->unlock_calls_mergeMAP();
@@ -5850,14 +5865,14 @@ void Call::getChartCacheValue(int type, double *value, string *value_str, bool *
 		if(cdr_store.price_customer > 0) {
 			v = cdr_store.price_customer;
 		} else {
-			setNull = 0;
+			setNull = true;
 		}
 		break;
 	case _chartType_price_operator:
 		if(cdr_store.price_operator > 0) {
 			v = cdr_store.price_operator;
 		} else {
-			setNull = 0;
+			setNull = true;
 		}
 		break;
 	}
@@ -6212,7 +6227,7 @@ void Call::getChartCacheValue(cDbTablesContent *tablesContent,
 			v = tablesContent->getValue_float(_t_cdr, "price_customer_mult100", false, &setNull);
 			if(!setNull && v) v /= 1e2;
 		} else {
-			setNull = 0;
+			setNull = true;
 		}
 		break;
 	case _chartType_price_operator:
@@ -6223,7 +6238,7 @@ void Call::getChartCacheValue(cDbTablesContent *tablesContent,
 			v = tablesContent->getValue_float(_t_cdr, "price_operator_mult100", false, &setNull);
 			if(!setNull && v) v /= 1e2;
 		} else {
-			setNull = 0;
+			setNull = true;
 		}
 		break;
 	}
@@ -6923,7 +6938,7 @@ void Call::selectRtpAB() {
 					}
 				}
 			}
-			if(!pass_rtpab_simple && pass_rtpab == 0) {
+			if(!pass_rtpab_simple && pass_rtpab < 2) {
 				if(rtp.ab[0]) {
 					rtpab_ok[0] = true;
 				}
@@ -7658,18 +7673,17 @@ Call::saveToDb(bool enableBatchIfPossible) {
 	bool rtp_dupl_seq = false;
 	for(int i = 0; i < rtp_size(); i++) {
 		RTP *rtp_i = rtp_stream_by_index(i);
-		if((rtp_i->sdp.find_by_dest && rtp_i->link.index_call_ip_port >= 0) || 
-		   (!rtp_i->sdp.find_by_dest && rtp_i->link.index_call_ip_port_other_side >= 0)) {
+		if((rtp_i->sdp.find_by_dest && rtp_i->link.index_call_ip_port_other_side >= 0) || 
+		   (!rtp_i->sdp.find_by_dest && rtp_i->link.index_call_ip_port >= 0)) {
 			CallBranch *rtp_i_branch = rtp_i->link.c_branch_created ? rtp_i->link.c_branch_created : c_branch;
-			u_int16_t sdp_ptime = rtp_i->sdp.find_by_dest && rtp_i->link.index_call_ip_port_other_side >= 0 ? rtp_i_branch->ip_port[rtp_i->link.index_call_ip_port_other_side].ptime :
-					      !rtp_i->sdp.find_by_dest && rtp_i->link.index_call_ip_port >= 0 ? rtp_i_branch->ip_port[rtp_i->link.index_call_ip_port].ptime : 0;
+			u_int16_t sdp_ptime = rtp_i->sdp.find_by_dest ? rtp_i_branch->ip_port[rtp_i->link.index_call_ip_port_other_side].ptime :
+									rtp_i_branch->ip_port[rtp_i->link.index_call_ip_port].ptime;
 			if(sdp_ptime > 0 && sdp_ptime != rtp_i->sdp.ptime) {
 				rtp_i->sdp.ptime = sdp_ptime;
 			}
 		}
 		if(rtp_i->dupl_check_seq.exists_dupl) {
 			rtp_dupl_seq = true;
-			break;
 		}
 	}
 	if(rtp_dupl_seq) {
@@ -7771,6 +7785,10 @@ Call::saveToDb(bool enableBatchIfPossible) {
 				sdp_s_data.ip_port = vmIPport(0, *iter);
 				sdp_s_data.is_caller = iscaller_inv_index(i);
 				sdp_s_data.ptime = 0;
+				sdp_s_data.leg_index = -1;
+				if(std::find(cdr_store.sdp_rows_list.begin(), cdr_store.sdp_rows_list.end(), sdp_s_data) == cdr_store.sdp_rows_list.end()) {
+					cdr_store.sdp_rows_list.push_back(sdp_s_data);
+				}
 			}
 		}
 	}
@@ -8069,14 +8087,14 @@ Call::saveToDb(bool enableBatchIfPossible) {
 		}
 	}
 	if(srvcc_set) {
-		if(existsColumns.cdr_next_srvcc_call_id) {
+		if(existsColumns.cdr_next_srvcc_flag) {
 			if(merge.srvcc_flag != _srvcc_na) {
 				cdr_store.cdr_next.add(merge.srvcc_flag == _srvcc_post ? "post_srvcc" : "pre_srvcc", "srvcc_flag");
 			}
 		}
-		if(existsColumns.cdr_next_srvcc_flag) {
+		if(existsColumns.cdr_next_srvcc_call_id) {
 			if(merge.srvcc_flag == _srvcc_pre && !merge.srvcc_call_id.empty()) {
-				cdr_store.cdr_next.add(merge.srvcc_call_id, "srvcc_call_id");
+				cdr_store.cdr_next.add(sqlEscapeString_limit(merge.srvcc_call_id, 255), "srvcc_call_id");
 			}
 		}
 	}
@@ -9352,7 +9370,7 @@ Call::saveToDb(bool enableBatchIfPossible) {
 						sdp.add(LIMIT_TINYINT_UNSIGNED(iter->ptime), "ptime", !iter->ptime);
 					}
 					if(existsColumns.cdr_sdp_leg_index) {
-						sdp.add(iter->leg_index, "leg_index", iter->leg_index < 0);
+						sdp.add(iter->leg_index >= 0 ? iter->leg_index : 0, "leg_index", iter->leg_index < 0);
 					}
 					if(existsColumns.cdr_sdp_calldate) {
 						sdp.add_calldate(calltime_us(), "calldate", existsColumns.cdr_child_sdp_calldate_ms);
@@ -9552,7 +9570,7 @@ Call::saveToDb(bool enableBatchIfPossible) {
 				sipresp.setIgnoreCheckExistsField();
 				sipresp.add(MYSQL_VAR_PREFIX + MYSQL_MAIN_INSERT_ID, "cdr_ID");
 				if(useSetId()) {
-					sipresp.add(MYSQL_CODEBOOK_ID(cSqlDbCodebook::_cb_sip_response, iterSiprespUnique->SIPresponse), "SIPresponse_id");
+					sipresp.add_cb_string(iterSiprespUnique->SIPresponse, "SIPresponse_id", cSqlDbCodebook::_cb_sip_response);
 				} else {
 					unsigned _cb_id = dbData->getCbId(cSqlDbCodebook::_cb_sip_response, iterSiprespUnique->SIPresponse.c_str(), false, true);
 					if(_cb_id) {
@@ -9990,7 +10008,7 @@ Call::saveToDb(bool enableBatchIfPossible) {
 						sdp.add(LIMIT_TINYINT_UNSIGNED(iter->ptime), "ptime", !iter->ptime);
 					}
 					if(existsColumns.cdr_sdp_leg_index) {
-						sdp.add(iter->leg_index, "leg_index", iter->leg_index < 0);
+						sdp.add(iter->leg_index >= 0 ? iter->leg_index : 0, "leg_index", iter->leg_index < 0);
 					}
 					if(existsColumns.cdr_sdp_calldate) {
 						sdp.add_calldate(calltime_us(), "calldate", existsColumns.cdr_child_sdp_calldate_ms);
@@ -10052,15 +10070,18 @@ Call::saveToDb(bool enableBatchIfPossible) {
 			}
 		}
 		
-		for(list<Call::sSipResponse>::iterator iterSiprespUnique = SIPresponseUnique.begin(); iterSiprespUnique != SIPresponseUnique.end(); iterSiprespUnique++) {
-			SqlDb_row sipresp;
-			sipresp.add(cdrID, "cdr_ID");
-			sipresp.add(dbData->getCbId(cSqlDbCodebook::_cb_sip_response, iterSiprespUnique->SIPresponse.c_str(), true), "SIPresponse_id");
-			sipresp.add(iterSiprespUnique->SIPresponseNum, "SIPresponseNum");
-			if(existsColumns.cdr_sipresp_calldate) {
-				sipresp.add_calldate(calltime_us(), "calldate", existsColumns.cdr_child_sipresp_calldate_ms);
+		extern bool opt_cdr_sipresp;
+		if(opt_cdr_sipresp) {
+			for(list<Call::sSipResponse>::iterator iterSiprespUnique = SIPresponseUnique.begin(); iterSiprespUnique != SIPresponseUnique.end(); iterSiprespUnique++) {
+				SqlDb_row sipresp;
+				sipresp.add(cdrID, "cdr_ID");
+				sipresp.add(dbData->getCbId(cSqlDbCodebook::_cb_sip_response, iterSiprespUnique->SIPresponse.c_str(), true), "SIPresponse_id");
+				sipresp.add(iterSiprespUnique->SIPresponseNum, "SIPresponseNum");
+				if(existsColumns.cdr_sipresp_calldate) {
+					sipresp.add_calldate(calltime_us(), "calldate", existsColumns.cdr_child_sipresp_calldate_ms);
+				}
+				sqlDbSaveCall->insert("cdr_sipresp", sipresp);
 			}
-			sqlDbSaveCall->insert("cdr_sipresp", sipresp);
 		}
 
 		if(_save_sip_history) {
@@ -10418,7 +10439,7 @@ Call::saveAloneByeToDb(bool enableBatchIfPossible) {
 			select cdr_id \
 			from cdr_next \
 			where calldate > '" + sqlDateTimeString(calltime_s() - 60 * 60) + "' and \
-			      fbasename = '" + fbasename + "' \
+			      fbasename = '" + sqlEscapeString(fbasename) + "' \
 			limit 1)";
 	if(enableBatchIfPossible) {
 		static unsigned int counterSqlStore = 0;
@@ -10985,7 +11006,8 @@ Call::saveMessageToDb(bool enableBatchIfPossible) {
 	msg.add(c_branch->lastSIPresponseNum, "lastSIPresponseNum");
 	
 	if(existsColumns.message_response_time && this->timing.first_message_time_us) {
-		if(this->timing.first_response_200_time_us) {
+		if(this->timing.first_response_200_time_us &&
+		   this->timing.first_response_200_time_us >= this->timing.first_message_time_us) {
 			msg.add(MIN(65535, round((this->timing.first_response_200_time_us - this->timing.first_message_time_us) / 1000.0)), "response_time");
 		}
 	}
@@ -11262,28 +11284,50 @@ void Call::atFinish() {
 	}
 	extern char pcapcommand[4092];
 	if(pcapcommand[0]) {
-		string source(pcapcommand);
-		string find1 = "%pcap%";
-		string find2 = "%basename%";
-		string find3 = "%dirname%";
-		find_and_replace(source, find1, escapeShellArgument(this->get_pathfilename(tsf_sip)));
-		find_and_replace(source, find2, escapeShellArgument(this->fbasename));
-		find_and_replace(source, find3, escapeShellArgument(this->get_pathname(tsf_sip)));
+		map<string, string> vars;
+		vars["%pcap%"] = this->get_pathfilename(tsf_sip);
+		vars["%basename%"] = this->fbasename;
+		vars["%dirname%"] = this->get_pathname(tsf_sip);
+		string source = substCmdVars(pcapcommand, vars);
 		if(verbosity >= 2) printf("command: [%s]\n", source.c_str());
 		calltable->addSystemCommand(source.c_str());
 	};
 	extern char filtercommand[4092];
 	if(filtercommand[0] && this->flags & FLAG_RUNSCRIPT) {
-		string source(filtercommand);
-		find_and_replace(source, string("%callid%"), escapeShellArgument(this->fbasename));
-		find_and_replace(source, string("%dirname%"), escapeShellArgument(this->get_pathname(tsf_sip)));
-		find_and_replace(source, string("%calldate%"), escapeShellArgument(sqlDateTimeString(this->calltime_s())));
-		find_and_replace(source, string("%caller%"), escapeShellArgument(c_branch->caller));
-		find_and_replace(source, string("%called%"), escapeShellArgument(this->get_called(c_branch)));
+		map<string, string> vars;
+		vars["%callid%"] = this->fbasename;
+		vars["%dirname%"] = this->get_pathname(tsf_sip);
+		vars["%calldate%"] = sqlDateTimeString(this->calltime_s());
+		vars["%caller%"] = c_branch->caller;
+		vars["%called%"] = this->get_called(c_branch);
+		string source = substCmdVars(filtercommand, vars);
 		if(verbosity >= 2) printf("command: [%s]\n", source.c_str());
 		calltable->addSystemCommand(source.c_str());
 	}
 	
+}
+
+string Call::substCmdVars(const char *cmd, const map<string, string> &vars) {
+	string rslt;
+	const char *p = cmd;
+	while(*p) {
+		if(*p == '%') {
+			bool matched = false;
+			for(map<string, string>::const_iterator iter = vars.begin(); iter != vars.end(); iter++) {
+				if(!strncmp(p, iter->first.c_str(), iter->first.length())) {
+					rslt += escapeShellArgument(iter->second);
+					p += iter->first.length();
+					matched = true;
+					break;
+				}
+			}
+			if(matched) {
+				continue;
+			}
+		}
+		rslt += *p++;
+	}
+	return(rslt);
 }
 
 u_int32_t 
@@ -12633,6 +12677,10 @@ Calltable::~Calltable() {
 	}
 	hash_modify_queue_apply.clear();
 	
+	if(active_calls_cache) {
+		delete [] active_calls_cache;
+	}
+	
 };
 
 /* add node to hash. collisions are linked list of nodes*/
@@ -13040,8 +13088,11 @@ void Calltable::processCallsInAudioQueue(bool lock) {
 				audioQueueThreads.push_back(NULL);
 			}
 			audioQueueThreads[threadIndex] = audioQueueThread;
-			vm_pthread_create_autodestroy("audio convert",
-						      &audioQueueThread->thread_handle, NULL, this->processAudioQueueThread, audioQueueThread, __FILE__, __LINE__);
+			if(vm_pthread_create_autodestroy("audio convert",
+							 &audioQueueThread->thread_handle, NULL, this->processAudioQueueThread, audioQueueThread, __FILE__, __LINE__) != 0) {
+				audioQueueThreads[threadIndex] = NULL;
+				delete audioQueueThread;
+			}
 		}
 	}
 	if(lock) {
@@ -13054,6 +13105,7 @@ void *Calltable::processAudioQueueThread(void *audioQueueThread) {
 	setpriority(PRIO_PROCESS, ((sAudioQueueThread*)audioQueueThread)->thread_id, 20);
 	int thread_index = ((sAudioQueueThread*)audioQueueThread)->thread_index;
 	u_long last_use_at = getTimeS();
+	bool cleared = false;
 	while(!calltable->audioQueueTerminating) {
 		calltable->lock_calls_audioqueue();
 		Call *call = NULL;
@@ -13062,6 +13114,11 @@ void *Calltable::processAudioQueueThread(void *audioQueueThread) {
 			if(!sverb.test_fftw) {
 				calltable->audio_queue.pop_front();
 			}
+		} else if((getTimeS() - last_use_at) > 5 * 60) {
+			calltable->audioQueueThreads[thread_index] = NULL;
+			cleared = true;
+			calltable->unlock_calls_audioqueue();
+			break;
 		}
 		calltable->unlock_calls_audioqueue();
 		if(call) {
@@ -13087,16 +13144,14 @@ void *Calltable::processAudioQueueThread(void *audioQueueThread) {
 			}
 			last_use_at = getTimeS();
 		} else {
-			if((getTimeS() - last_use_at) > 5 * 60) {
-				break;
-			} else {
-				USLEEP(1000);
-			}
+			USLEEP(1000);
 		}
 	}
-	calltable->lock_calls_audioqueue();
-	calltable->audioQueueThreads[thread_index] = NULL;
-	calltable->unlock_calls_audioqueue();
+	if(!cleared) {
+		calltable->lock_calls_audioqueue();
+		calltable->audioQueueThreads[thread_index] = NULL;
+		calltable->unlock_calls_audioqueue();
+	}
 	delete (sAudioQueueThread*)audioQueueThread;
 	return(NULL);
 }
@@ -13135,15 +13190,27 @@ void Calltable::processCallsInChartsCache_stop() {
 		return;
 	}
 	terminating_charts_cache = 1;
-	pthread_join(chc_threads[0].thread, NULL);
+	if(chc_threads[0].thread) {
+		pthread_join(chc_threads[0].thread, NULL);
+		chc_threads[0].thread = 0;
+	}
 	__SYNC_LOCK(chc_threads_count_sync);
 	for(int i = 1; i < chc_threads_count; i++) {
-		sem_post(&chc_threads[i].sem[0]);
-		pthread_join(chc_threads[i].thread, NULL);
-		for(int j = 0; j < 2; j++) {
-			sem_destroy(&chc_threads[i].sem[j]);
+		if(chc_threads[i].thread) {
+			sem_post(&chc_threads[i].sem[0]);
+			pthread_join(chc_threads[i].thread, NULL);
+			chc_threads[i].thread = 0;
 		}
 	}
+	for(int i = 1; i < opt_charts_cache_max_threads; i++) {
+		if(chc_threads[i].init) {
+			for(int j = 0; j < 2; j++) {
+				sem_destroy(&chc_threads[i].sem[j]);
+			}
+			chc_threads[i].init = false;
+		}
+	}
+	chc_threads_count = 0;
 	__SYNC_UNLOCK(chc_threads_count_sync);
 	if(chc_store_thread) {
 		pthread_join(chc_store_thread, NULL);
@@ -13228,8 +13295,13 @@ void Calltable::processCallsInChartsCache_thread(int threadIndex) {
 				}
 				filters_time_report = sverb.charts_cache_filters_time;
 				if(chc_threads_count_mod < 0) {
+					int stopIndex = chc_threads_count - 1;
 					__SYNC_DEC(chc_threads_count);
 					chc_threads_count_mod = 0;
+					if(chc_threads[stopIndex].thread) {
+						pthread_join(chc_threads[stopIndex].thread, NULL);
+						chc_threads[stopIndex].thread = 0;
+					}
 				}
 			}
 			__SYNC_UNLOCK(chc_threads_count_sync);
@@ -13280,7 +13352,6 @@ void Calltable::processCallsInChartsCache_thread(int threadIndex) {
 		}
 	}
 	chc_threads[threadIndex].tid = 0;
-	chc_threads[threadIndex].thread = 0;
 }
 
 string sChartsCallData::call_id() {
@@ -13465,7 +13536,10 @@ Calltable::destroyCallsIfPcapsClosed() {
 		for(size_t i = 0; i < size;) {
 			Call *call = this->calls_deletequeue[i];
 			if(currTimeS >= call->lifecycle.stopProcessingAt_s + (opt_safe_cleanup_calls == 2 ? 15 : 5)) {
-				if(call->isPcapsClose() && call->isEmptyChunkBuffersCount()) {
+				if(call->isPcapsClose() && call->isEmptyChunkBuffersCount() &&
+				   !(hash_modify_queue_length_ms && call->lifecycle.hash_queue_counter > 0) &&
+				   !call->isRtpPacketsInQueue() &&
+				   !call->lifecycle.useInListCalls) {
 					call->destroyCall();
 					delete call;
 					this->calls_deletequeue.erase(this->calls_deletequeue.begin() + i);
@@ -14199,8 +14273,10 @@ void Calltable::cleanup_calls__begin(sCleanupCallsData *cc_data) {
 	   opt_processing_limitations_active_calls_cache_type == 1) {
 		u_int64_t now_ms = getTimeMS();
 		__SYNC_LOCK(active_calls_cache_sync);
-		if(active_calls_cache && now_ms > active_calls_cache_fill_at_ms &&
-		   now_ms - active_calls_cache_fill_at_ms > processing_limitations.activeCallsCacheTimeout() * 1000) {
+		if(active_calls_cache &&
+		   (cc_data->closeAll ||
+		    (now_ms > active_calls_cache_fill_at_ms &&
+		     now_ms - active_calls_cache_fill_at_ms > processing_limitations.activeCallsCacheTimeout() * 1000))) {
 			for(unsigned i = 0; i < active_calls_cache_count; i++) {
 				__SYNC_DEC(active_calls_cache[i]->lifecycle.useInListCalls);
 			}
@@ -14234,7 +14310,7 @@ void Calltable::cleanup_calls__load_all_calls(sCleanupCallsData *cc_data) {
 		}
 	 
 	}
-	if(calls_by_stream_callid_listMAP.size() && cc_data->allCallsCount < cc_data->allCallsMax - 1) {
+	if(calls_by_stream_callid_listMAP.size() && cc_data->allCallsCount < cc_data->allCallsMax) {
 		for(map<sStreamIds2, Call*>::iterator iter = calls_by_stream_callid_listMAP.begin(); iter != calls_by_stream_callid_listMAP.end(); iter++) {
 			cc_data->allCalls[cc_data->allCallsCount++] = iter->second;
 			if(cc_data->allCallsCount >= cc_data->allCallsMax) break;
@@ -14451,6 +14527,13 @@ void Calltable::cleanup_calls__process_calls(sCleanupCallsData *cc_data) {
 					cout << " *** ok for stop processing" << endl;
 					*/
 				}
+			} else if(cc_data->closeAll && closeCall) {
+				if(!call->proc.stopProcessing) {
+					call->proc.stopProcessing = true;
+				}
+				if(!call->lifecycle.stopProcessingAt_s) {
+					call->lifecycle.stopProcessingAt_s = currTimeS;
+				}
 			}
 		}
 		if(closeCall) {
@@ -14462,9 +14545,7 @@ void Calltable::cleanup_calls__process_calls(sCleanupCallsData *cc_data) {
 			__xmap_cleanup_calls[call->id.call_id] = call;
 			__SYNC_UNLOCK(__xmap_sync);
 			#endif
-			if(call->audio.listening_worker_run) {
-				*call->audio.listening_worker_run = 0;
-			}
+			call->audio.listening_worker_run = 0;
 			cc_data->closeCalls[cc_data->closeCallsCount++] = call;
 			call->setClosed();
 		}
@@ -14541,10 +14622,10 @@ void Calltable::cleanup_calls__close_calls(sCleanupCallsData *cc_data) {
 		}
 		// Close RTP dump file ASAP to save file handles
 		if(cc_data->closeAll && is_terminating()) {
-			call->getPcap()->close();
-			call->getPcapSip()->close();
+			call->closePcap(call->getPcap());
+			call->closePcap(call->getPcapSip());
 		}
-		call->getPcapRtp()->close();
+		call->closePcap(call->getPcapRtp());
 
 		if(cc_data->closeAll) {
 			/* we are saving calls because of terminating SIGTERM and we dont know 
@@ -14797,8 +14878,8 @@ void Calltable::cleanup_registers__close_registers(sCleanupRegistersData *cr_dat
 		}
 		// Close RTP dump file ASAP to save file handles
 		if(cr_data->closeAll && is_terminating()) {
-			reg->getPcap()->close();
-			reg->getPcapSip()->close();
+			reg->closePcap(reg->getPcap());
+			reg->closePcap(reg->getPcapSip());
 		}
 		if(cr_data->closeAll) {
 			/* we are saving calls because of terminating SIGTERM and we dont know 
@@ -14819,8 +14900,8 @@ void Calltable::cleanup_registers__close_registers(sCleanupRegistersData *cr_dat
 			   !opt_register_timeout_disable_save_failed) {
 				registers.add(reg);
 			}
-			reg->getPcap()->close();
-			reg->getPcapSip()->close();
+			reg->closePcap(reg->getPcap());
+			reg->closePcap(reg->getPcapSip());
 		}
 		if(opt_enable_fraud && !cr_data->closeAll) {
 			fraudEndCall(reg, reg->unshiftSystemTime_ms(currTimeMS));
@@ -14958,6 +15039,7 @@ void Calltable::cSrvccCalls::cleanup() {
 			delete post_calls;
 		}
 	}
+	cleanup_last_time_s = actTimeS;
 	__SYNC_UNLOCK(_sync_calls);
 }
 
@@ -14981,8 +15063,8 @@ void Call::saveregister(struct timeval *currtime) {
 	if(opt_enable_diameter) {
 		moveDiameterPacketsToPcap();
 	} else {
-		this->pcap_dump.all.close();
-		this->pcap_dump.sip.close();
+		closePcap(&this->pcap_dump.all);
+		closePcap(&this->pcap_dump.sip);
 	}
 	/* move call to queue for mysql processing */
 	if(enable_register_engine) {
@@ -15169,17 +15251,29 @@ bool Call::check_is_caller_called(CallBranch *c_branch,
 		vmIP *sipcalledip;
 		vmPort *sipcallerport;
 		vmPort *sipcalledport;
+		bool map_locked = false;
 		if(isSetCallidMergeHeader(true)) {
+			c_branch->map_sipcallerdip_lock();
 			if(call_id) {
-				sipcallerip = c_branch->map_sipcallerdip[call_id].sipcallerip;
-				sipcalledip = c_branch->map_sipcallerdip[call_id].sipcalledip;
-				sipcallerport = c_branch->map_sipcallerdip[call_id].sipcallerport;
-				sipcalledport = c_branch->map_sipcallerdip[call_id].sipcalledport;
+				CallBranch::sSipcalleRD_IP &item = c_branch->map_sipcallerdip[call_id];
+				sipcallerip = item.sipcallerip;
+				sipcalledip = item.sipcalledip;
+				sipcallerport = item.sipcallerport;
+				sipcalledport = item.sipcalledport;
+				map_locked = true;
+			} else if(!c_branch->map_sipcallerdip.empty()) {
+				CallBranch::sSipcalleRD_IP &item = c_branch->map_sipcallerdip.begin()->second;
+				sipcallerip = item.sipcallerip;
+				sipcalledip = item.sipcalledip;
+				sipcallerport = item.sipcallerport;
+				sipcalledport = item.sipcalledport;
+				map_locked = true;
 			} else {
-				sipcallerip = c_branch->map_sipcallerdip.begin()->second.sipcallerip;
-				sipcalledip = c_branch->map_sipcallerdip.begin()->second.sipcalledip;
-				sipcallerport = c_branch->map_sipcallerdip.begin()->second.sipcallerport;
-				sipcalledport = c_branch->map_sipcallerdip.begin()->second.sipcalledport;
+				c_branch->map_sipcallerdip_unlock();
+				sipcallerip = c_branch->sipcallerip;
+				sipcalledip = c_branch->sipcalledip;
+				sipcallerport = c_branch->sipcallerport;
+				sipcalledport = c_branch->sipcalledport;
 			}
 			if(!sipcallerip[0].isSet() && !sipcalledip[0].isSet()) {
 				sipcallerip[0] = saddr;
@@ -15285,6 +15379,9 @@ bool Call::check_is_caller_called(CallBranch *c_branch,
 				debug_str_cmp += " / last set";
 			}
 		}
+		if(map_locked) {
+			c_branch->map_sipcallerdip_unlock();
+		}
 	}
 	if(sverb.check_is_caller_called) {
 		cout << "check_is_caller_called: " 
@@ -15316,17 +15413,30 @@ bool Call::is_sipcaller(CallBranch *c_branch, vmIP saddr, vmPort sport, vmIP dad
 	vmIP *sipcalledip;
 	vmPort *sipcallerport;
 	vmPort *sipcalledport;
+	bool map_locked = false;
 	if(isSetCallidMergeHeader(true)) {
-		sipcallerip = c_branch->map_sipcallerdip.begin()->second.sipcallerip;
-		sipcalledip = c_branch->map_sipcallerdip.begin()->second.sipcalledip;
-		sipcallerport = c_branch->map_sipcallerdip.begin()->second.sipcallerport;
-		sipcalledport = c_branch->map_sipcallerdip.begin()->second.sipcalledport;
+		c_branch->map_sipcallerdip_lock();
+		if(!c_branch->map_sipcallerdip.empty()) {
+			CallBranch::sSipcalleRD_IP &item = c_branch->map_sipcallerdip.begin()->second;
+			sipcallerip = item.sipcallerip;
+			sipcalledip = item.sipcalledip;
+			sipcallerport = item.sipcallerport;
+			sipcalledport = item.sipcalledport;
+			map_locked = true;
+		} else {
+			c_branch->map_sipcallerdip_unlock();
+			sipcallerip = c_branch->sipcallerip;
+			sipcalledip = c_branch->sipcalledip;
+			sipcallerport = c_branch->sipcallerport;
+			sipcalledport = c_branch->sipcalledport;
+		}
 	} else {
 		sipcallerip = c_branch->sipcallerip;
 		sipcalledip = c_branch->sipcalledip;
 		sipcallerport = c_branch->sipcallerport;
 		sipcalledport = c_branch->sipcalledport;
 	}
+	bool rslt = false;
 	for(int i = 0; i < MAX_SIPCALLERDIP; i++) {
 		if((use_both_side_for_check_direction() && daddr.isSet() ?
 		     saddr == sipcallerip[i] && daddr == sipcalledip[i] :
@@ -15335,10 +15445,14 @@ bool Call::is_sipcaller(CallBranch *c_branch, vmIP saddr, vmPort sport, vmIP dad
 		    (use_both_side_for_check_direction() && dport.isSet() ?
 		      sport == sipcallerport[i] && dport == sipcalledport[i] :
 		      sport == sipcallerport[i]))) {
-			return(true);
+			rslt = true;
+			break;
 		}
 	}
-	return(false);
+	if(map_locked) {
+		c_branch->map_sipcallerdip_unlock();
+	}
+	return(rslt);
 }
 
 bool Call::is_sipcalled(CallBranch *c_branch, vmIP daddr, vmPort dport, vmIP saddr, vmPort sport) {
@@ -15346,17 +15460,30 @@ bool Call::is_sipcalled(CallBranch *c_branch, vmIP daddr, vmPort dport, vmIP sad
 	vmIP *sipcalledip;
 	vmPort *sipcallerport;
 	vmPort *sipcalledport;
+	bool map_locked = false;
 	if(isSetCallidMergeHeader(true)) {
-		sipcallerip = c_branch->map_sipcallerdip.begin()->second.sipcallerip;
-		sipcalledip = c_branch->map_sipcallerdip.begin()->second.sipcalledip;
-		sipcallerport = c_branch->map_sipcallerdip.begin()->second.sipcallerport;
-		sipcalledport = c_branch->map_sipcallerdip.begin()->second.sipcalledport;
+		c_branch->map_sipcallerdip_lock();
+		if(!c_branch->map_sipcallerdip.empty()) {
+			CallBranch::sSipcalleRD_IP &item = c_branch->map_sipcallerdip.begin()->second;
+			sipcallerip = item.sipcallerip;
+			sipcalledip = item.sipcalledip;
+			sipcallerport = item.sipcallerport;
+			sipcalledport = item.sipcalledport;
+			map_locked = true;
+		} else {
+			c_branch->map_sipcallerdip_unlock();
+			sipcallerip = c_branch->sipcallerip;
+			sipcalledip = c_branch->sipcalledip;
+			sipcallerport = c_branch->sipcallerport;
+			sipcalledport = c_branch->sipcalledport;
+		}
 	} else {
 		sipcallerip = c_branch->sipcallerip;
 		sipcalledip = c_branch->sipcalledip;
 		sipcallerport = c_branch->sipcallerport;
 		sipcalledport = c_branch->sipcalledport;
 	}
+	bool rslt = false;
 	for(int i = 0; i < MAX_SIPCALLERDIP; i++) {
 		if((use_both_side_for_check_direction() && saddr.isSet() ?
 		     daddr == sipcalledip[i] && saddr == sipcallerip[i] :
@@ -15365,10 +15492,14 @@ bool Call::is_sipcalled(CallBranch *c_branch, vmIP daddr, vmPort dport, vmIP sad
 		    (use_both_side_for_check_direction() && sport.isSet() ?
 		      dport == sipcalledport[i] && sport == sipcallerport[i] :
 		      dport == sipcalledport[i]))) {
-			return(true);
+			rslt = true;
+			break;
 		}
 	}
-	return(false);
+	if(map_locked) {
+		c_branch->map_sipcallerdip_unlock();
+	}
+	return(rslt);
 }
 
 Call::eMoMtLegFlag Call::momt_get() {
@@ -15488,10 +15619,12 @@ void Call::dtls_keys_unlock() {
 
 void Call::setDiameterFromSip(const char *from_sip) {
 	extern bool opt_diameter_ignore_domain;
+	string from_sip_str;
 	if(opt_diameter_ignore_domain) {
-		char *pointerToDomainSeparator = (char*)strchr(from_sip, '@');
+		const char *pointerToDomainSeparator = strchr(from_sip, '@');
 		if(pointerToDomainSeparator && pointerToDomainSeparator > from_sip) {
-			*pointerToDomainSeparator = 0;
+			from_sip_str.assign(from_sip, pointerToDomainSeparator - from_sip);
+			from_sip = from_sip_str.c_str();
 		}
 	}
 	extern bool opt_diameter_ignore_prefix;
@@ -15513,10 +15646,12 @@ void Call::setDiameterFromSip(const char *from_sip) {
 
 void Call::setDiameterToSip(const char *to_sip) {
 	extern bool opt_diameter_ignore_domain;
+	string to_sip_str;
 	if(opt_diameter_ignore_domain) {
-		char *pointerToDomainSeparator = (char*)strchr(to_sip, '@');
+		const char *pointerToDomainSeparator = strchr(to_sip, '@');
 		if(pointerToDomainSeparator && pointerToDomainSeparator > to_sip) {
-			*pointerToDomainSeparator = 0;
+			to_sip_str.assign(to_sip, pointerToDomainSeparator - to_sip);
+			to_sip = to_sip_str.c_str();
 		}
 	}
 	extern bool opt_diameter_ignore_prefix;
@@ -15574,10 +15709,11 @@ void Call::clearDiameterFromSip() {
 	calltable->lock_calls_diameter_from_sip_listMAP();
 	for(map<string, bool>::iterator iter = diameter.from_sip.begin(); iter != diameter.from_sip.end(); iter++) {
 		map<string, Call*>::iterator iter_c = calltable->calls_diameter_from_sip_listMAP.find(iter->first);
-		if(iter_c != calltable->calls_diameter_from_sip_listMAP.end()) {
+		if(iter_c != calltable->calls_diameter_from_sip_listMAP.end() && iter_c->second == this) {
 			calltable->calls_diameter_from_sip_listMAP.erase(iter_c);
 		}
 	}
+	diameter.from_sip.clear();
 	calltable->unlock_calls_diameter_from_sip_listMAP();
 }
 
@@ -15585,10 +15721,11 @@ void Call::clearDiameterToSip() {
 	calltable->lock_calls_diameter_to_sip_listMAP();
 	for(map<string, bool>::iterator iter = diameter.to_sip.begin(); iter != diameter.to_sip.end(); iter++) {
 		map<string, Call*>::iterator iter_c = calltable->calls_diameter_to_sip_listMAP.find(iter->first);
-		if(iter_c != calltable->calls_diameter_to_sip_listMAP.end()) {
+		if(iter_c != calltable->calls_diameter_to_sip_listMAP.end() && iter_c->second == this) {
 			calltable->calls_diameter_to_sip_listMAP.erase(iter_c);
 		}
 	}
+	diameter.to_sip.clear();
 	calltable->unlock_calls_diameter_to_sip_listMAP();
 }
 
@@ -15596,10 +15733,11 @@ void Call::clearDiameterCallid() {
 	calltable->lock_calls_diameter_callid_listMAP();
 	for(map<string, bool>::iterator iter = diameter.callid.begin(); iter != diameter.callid.end(); iter++) {
 		map<string, Call*>::iterator iter_c = calltable->calls_diameter_callid_listMAP.find(iter->first);
-		if(iter_c != calltable->calls_diameter_callid_listMAP.end()) {
+		if(iter_c != calltable->calls_diameter_callid_listMAP.end() && iter_c->second == this) {
 			calltable->calls_diameter_callid_listMAP.erase(iter_c);
 		}
 	}
+	diameter.callid.clear();
 	calltable->unlock_calls_diameter_callid_listMAP();
 }
 
@@ -16900,8 +17038,8 @@ NoHashMessageRule::~NoHashMessageRule() {
 }
 
 bool NoHashMessageRule::checkNoHash(Call *call) {
-	if(!this->customHeader_ok &&
-	   !this->content_regexp.size()) {
+	if((this->customHeader_db_id && !this->customHeader_ok) ||
+	   (!this->customHeader_db_id && !this->content_regexp.size())) {
 		return(false);
 	}
 	bool noHashByHeader = false;
@@ -16934,7 +17072,7 @@ bool NoHashMessageRule::checkNoHash(Call *call) {
 			}
 		}
 	}
-	return((!this->customHeader_ok || noHashByHeader) &&
+	return((!this->customHeader_db_id || noHashByHeader) &&
 	       (!this->content_regexp.size() || noHashByContent));
 }
 
@@ -16946,7 +17084,7 @@ void NoHashMessageRule::load(const char *name,
 		this->customHeader_db_id = customHeader_db_id;
 		this->customHeader_name = customHeader_name;
 		extern CustomHeaders *custom_headers_message;
-		this->customHeader_ok = custom_headers_message->getPosForDbId(this->customHeader_db_id, &this->customHeader_pos);
+		this->customHeader_ok = custom_headers_message ? custom_headers_message->getPosForDbId(this->customHeader_db_id, &this->customHeader_pos) : false;
 		
 	} else {
 		this->customHeader_db_id = 0;
@@ -17026,7 +17164,7 @@ void NoHashMessageRules::load(SqlDb *sqlDb, bool lock) {
 		sqlDb->query("SELECT nhr.*, \
 				     ch.name as msg_custom_headers_name \
 			      FROM message_no_hash_rules nhr \
-			      JOIN message_custom_headers ch on (ch.id = nhr.msg_custom_headers_id)");
+			      LEFT JOIN message_custom_headers ch on (ch.id = nhr.msg_custom_headers_id)");
 		SqlDb_rows rows;
 		sqlDb->fetchRows(&rows);
 		SqlDb_row row;
@@ -17147,9 +17285,14 @@ void NoStoreCdrRule::set(const char *pattern) {
 		"lsr"
 	};
 	for(unsigned i = 0; i < sizeof(cond_prefix) / sizeof(cond_prefix[0]); i++) {
-		const char *cond_prefix_pos = strcasestr(pattern, cond_prefix[i]);
-		if(cond_prefix_pos) {
-			const char *cond_data_pos = cond_prefix_pos + strlen(cond_prefix[i]);
+		size_t cond_prefix_len = strlen(cond_prefix[i]);
+		const char *search_pos = pattern;
+		while(const char *cond_prefix_pos = strcasestr(search_pos, cond_prefix[i])) {
+			search_pos = cond_prefix_pos + cond_prefix_len;
+			if(cond_prefix_pos == pattern || !isspace((unsigned char)*(cond_prefix_pos - 1))) {
+				continue;
+			}
+			const char *cond_data_pos = cond_prefix_pos + cond_prefix_len;
 			if(*cond_data_pos == ' ' || *cond_data_pos == ':' || *cond_data_pos == '=') {
 				bool ok_cond_data_sep = false;
 				while(*cond_data_pos == ' ' || *cond_data_pos == ':' || *cond_data_pos == '=') {
@@ -17160,7 +17303,7 @@ void NoStoreCdrRule::set(const char *pattern) {
 				}
 				if(*cond_data_pos && ok_cond_data_sep) {
 					const char *cond_data_pos_end = cond_data_pos;
-					while(*(cond_data_pos_end + 1) && *(cond_data_pos_end + 1) != ' ') {
+					while(*(cond_data_pos_end + 1) && !isspace((unsigned char)*(cond_data_pos_end + 1))) {
 						++cond_data_pos_end;
 					}
 					string cond_data = string(cond_data_pos, cond_data_pos_end - cond_data_pos + 1);
@@ -17201,6 +17344,7 @@ void NoStoreCdrRule::set(const char *pattern) {
 							}
 						}
 					}
+					break;
 				}
 			}
 		}
@@ -17517,7 +17661,7 @@ bool remote_keycheck(string input, string *output, string *error) {
 		unsigned max_pass = 10;
 		for(unsigned pass = 0; pass < max_pass; pass++) {
 			last_error = "";
-			if(pass > max_pass / 2) {
+			if(pass > 0) {
 				if(remote_socket) {
 					delete remote_socket;
 					remote_socket = NULL;
@@ -17589,6 +17733,10 @@ bool remote_keycheck(string input, string *output, string *error) {
 				continue;
 			}
 			break;
+		}
+		if(!last_error.empty() && remote_socket) {
+			delete remote_socket;
+			remote_socket = NULL;
 		}
 		__SYNC_UNLOCK(sync);
 		if(!last_error.empty()) {

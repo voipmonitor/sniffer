@@ -1220,25 +1220,37 @@ void save_packet(Call *call, packet_s_process *packetS, int type, u_int8_t force
 				      true);
 	}
 	pcap_pkthdr *header = packetS->header_pt;
+	pcap_pkthdr header_override;
+	if(if_unlikely(forceDatalen && packetS->datalen_() >= forceDatalen &&
+		       header->caplen > (unsigned)(packetS->datalen_() - forceDatalen))) {
+		unsigned int caplen_new = min(header->caplen - (packetS->datalen_() - forceDatalen),
+					      packetS->dataoffset_() + forceDatalen);
+		if(caplen_new < header->caplen) {
+			header_override = *header;
+			header_override.caplen = caplen_new;
+			header = &header_override;
+		}
+	}
+	pcap_pkthdr *orig_header = header;
 	u_char *packet = (u_char*)packetS->packet;
 	bool allocHeader = false;
 	bool allocPacket = false;
 	unsigned int limitCapLen = 65535;
-	unsigned int packetLen = packetS->header_pt->caplen;
+	unsigned int packetLen = orig_header->caplen;
 	if(type == _t_packet_sip && packetS->typeContentIsSip()) {
 		packetLen = packetS->dataoffset_() + packetS->sipDataLen;
 	}
 	if(packetLen > limitCapLen) {
 		packetLen = limitCapLen;
 	}
-	if(packetLen != packetS->header_pt->caplen) {
+	if(packetLen != orig_header->caplen) {
 		header = new FILE_LINE(26001) pcap_pkthdr;
-		memcpy(header, packetS->header_pt, sizeof(pcap_pkthdr));
+		memcpy(header, orig_header, sizeof(pcap_pkthdr));
 		allocHeader = true;
 		packet = new FILE_LINE(26002) u_char[max(packetLen, header->caplen)];
 		memset(packet, 0, max(packetLen, header->caplen));
 		allocPacket = true;
-		if(packetLen != packetS->header_pt->caplen) {
+		if(packetLen != orig_header->caplen) {
 			if(type == _t_packet_sip && packetS->typeContentIsSip()) {
 				memcpy(packet, packetS->packet, packetS->dataoffset_());
 				memcpy(packet + packetS->dataoffset_(), packetS->data_()+ packetS->sipDataOffset, packetS->sipDataLen);
@@ -1292,7 +1304,7 @@ void save_packet(Call *call, packet_s_process *packetS, int type, u_int8_t force
 			if(header_ip_tot_len != header_ip->get_tot_len()) {
 				header_ip->set_tot_len(header_ip_tot_len);
 			}
-			unsigned int diffLen = packetS->header_pt->caplen - packetLen;
+			unsigned int diffLen = orig_header->caplen - packetLen;
 			header->caplen -= diffLen;
 			header->len -= diffLen;
 		} else {
@@ -1357,7 +1369,7 @@ void save_packet(Call *call, packet_s_process *packetS, int type, u_int8_t force
 		}
 	}
 
-	if(!sverb.disable_save_packet) {
+	if(!sverb.disable_save_packet && !call->media.recordstopped) {
 		int pcap_dump_error = 0;
 		bool save_ok = false;
 		if(enable_pcap_split) {
@@ -4406,8 +4418,8 @@ inline bool init_call_branch(Call *call, CallBranch *c_branch, packet_s_process 
 						if(erased) {
 							call->proc.stopProcessing = true;
 							call->lifecycle.stopProcessingAt_s = getTimeS_rdtsc();
-							call->getPcap()->close();
-							call->getPcapSip()->close();
+							call->closePcap(call->getPcap());
+							call->closePcap(call->getPcapSip());
 							((Calltable*)calltable)->lock_registers_deletequeue();
 							if(!call->lifecycle.push_register_to_registers_queue) {
 								call->lifecycle.push_register_to_registers_queue = 1;
@@ -9038,13 +9050,32 @@ inline Call *process_packet__merge(packet_s_process *packetS, char *callidstr, i
 				// there is no call with the call-id in merge header - this call will be created as new
 			} else {
 				*merged = 1;
+				call->mergecalls_lock();
+				if(call->merge.calls.empty()) {
+					CallBranch *c_branch = call->branch_main();
+					Call::sMergeLegInfo primary_leg;
+					if(c_branch) {
+						primary_leg.seenbye = c_branch->seenbye;
+						primary_leg.seenbye_time_usec = c_branch->seenbye_time_usec;
+						primary_leg.seenokbye = c_branch->seenokbye;
+						primary_leg.seenokbye_time_usec = c_branch->seenokbye_time_usec;
+						primary_leg.seenbye_and_ok = c_branch->seenbye_and_ok;
+						primary_leg.seenbye_and_ok_time_usec = c_branch->seenbye_and_ok_time_usec;
+						primary_leg.seencancel = c_branch->seencancel;
+						primary_leg.seencancel_time_usec = c_branch->seencancel_time_usec;
+						primary_leg.seencancel_and_ok = c_branch->seencancel_and_ok;
+						primary_leg.seencancel_and_ok_time_usec = c_branch->seencancel_and_ok_time_usec;
+						primary_leg.seenauthfailed = c_branch->seenauthfailed;
+						primary_leg.seenauthfailed_time_usec = c_branch->seenauthfailed_time_usec;
+					}
+					call->merge.calls[call->id.call_id] = primary_leg;
+				}
+				call->merge.calls[callidstr] = Call::sMergeLegInfo();
+				call->mergecalls_unlock();
 				calltable->lock_calls_mergeMAP();
 				call->merge.has_second_merged_leg = true;
 				calltable->calls_mergeMAP[callidstr] = call;
 				calltable->unlock_calls_mergeMAP();
-				call->mergecalls_lock();
-				call->merge.calls[callidstr] = Call::sMergeLegInfo();
-				call->mergecalls_unlock();
 			}
 		}
 	} else {

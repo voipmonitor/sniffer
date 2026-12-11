@@ -894,7 +894,7 @@ public:
 	virtual ~FileZipHandler();
 	bool open(eTypeSpoolFile typeSpoolFile, const char *fileName, 
 		  int permission_file = 0, int permission_dir = 0, unsigned uid = 0, unsigned gid = 0);
-	void close();
+	void close(bool removeFile = false);
 	bool write(char *data, int length, bool isHeader = false) {
 		if(enableAsyncWrite && this->useBuffer &&
 		   (!ATOMIC_LOAD(this->buffer) || ATOMIC_LOAD(this->useBufferLength) + length > this->bufferLength)) {
@@ -1152,7 +1152,7 @@ public:
 		  u_char *data = NULL, unsigned int datalen = 0, u_int32_t forceDatalen = 0,
 		  vmIP saddr = 0, vmIP daddr = 0, vmPort source = 0, vmPort dest = 0,
 		  bool istcp = false, u_int8_t forceVirtualUdp = false, timeval *ts = NULL, int *error = NULL);
-	void close(bool updateFilesQueue = true);
+	void close(bool updateFilesQueue = true, bool removeFile = false);
 	void flush();
 	bool flushToTar(volatile bool *donePtr);
 	bool flushToDisk(volatile bool *donePtr);
@@ -1265,7 +1265,7 @@ pcap_dumper_t *__pcap_dump_open(pcap_t *p, eTypeSpoolFile typeSpoolFile, const c
 				int _bufflength = -1 , int _asyncwrite = -1, FileZipHandler::eTypeCompress _typeCompress = FileZipHandler::compress_na,
 				Call_abstract *call = NULL, PcapDumper::eTypePcapDump type = PcapDumper::na);
 void __pcap_dump(u_char *user, const struct pcap_pkthdr *h, const u_char *sp, bool allPackets = false);
-void __pcap_dump_close(pcap_dumper_t *p);
+void __pcap_dump_close(pcap_dumper_t *p, bool removeFile = false);
 void __pcap_dump_flush(pcap_dumper_t *p);
 char *__pcap_geterr(pcap_t *p, pcap_dumper_t *pd = NULL);
 void createSimpleUdpDataPacket(u_int header_ip_offset, pcap_pkthdr **header, u_char **packet,
@@ -1364,20 +1364,26 @@ public:
 		AsyncCloseItem_pcap(pcap_dumper_t *handle, bool updateFilesQueue = false,
 				    Call_abstract *call = NULL, PcapDumper *pcapDumper = NULL, 
 				    eTypeSpoolFile typeSpoolFile = tsf_na, const char *file = NULL,
-				    long long writeBytes = 0)
+				    long long writeBytes = 0, bool removeFile = false)
 		 : AsyncCloseItem(call, pcapDumper, NULL,
 				  typeSpoolFile, file, 
 				  writeBytes) {
 			this->handle = handle;
 			this->updateFilesQueue = updateFilesQueue;
+			this->removeFile = removeFile;
 			extern int opt_pcap_dump_bufflength;
 			if(opt_pcap_dump_bufflength) {
 				this->dataLength = ((FileZipHandler*)handle)->useBufferLength;
 			}
 		}
 		void process() {
-			__pcap_dump_close(handle);
-			if(updateFilesQueue) {
+			__pcap_dump_close(handle, removeFile);
+			if(removeFile) {
+				extern int opt_pcap_dump_bufflength;
+				if(!opt_pcap_dump_bufflength && !file.empty()) {
+					unlink(file.c_str());
+				}
+			} else if(updateFilesQueue) {
 				this->addtofilesqueue();
 			}
 			if(pcapDumper) {
@@ -1388,7 +1394,13 @@ public:
 			return(true);
 		}
 		void processClose() {
-			__pcap_dump_close(handle);
+			__pcap_dump_close(handle, removeFile);
+			if(removeFile) {
+				extern int opt_pcap_dump_bufflength;
+				if(!opt_pcap_dump_bufflength && !file.empty()) {
+					unlink(file.c_str());
+				}
+			}
 		}
 		FileZipHandler *getHandler() {
 			return((FileZipHandler*)handle);
@@ -1396,6 +1408,7 @@ public:
 	private:
 		pcap_dumper_t *handle;
 		bool updateFilesQueue;
+		bool removeFile;
 	};
 	class AsyncWriteItem_pcap : public AsyncCloseItem {
 	public:
@@ -1570,8 +1583,15 @@ public:
 	void add(pcap_dumper_t *handle, bool updateFilesQueue = false,
 		 Call_abstract *call = NULL, PcapDumper *pcapDumper = NULL, 
 		 eTypeSpoolFile typeSpoolFile = tsf_na, const char *file = NULL,
-		 long long writeBytes = 0) {
+		 long long writeBytes = 0, bool removeFile = false) {
 		extern int opt_pcap_dump_bufflength;
+		if(!opt_pcap_dump_bufflength) {
+			add(new FILE_LINE(39009) AsyncCloseItem_pcap(handle, updateFilesQueue, call, pcapDumper,
+								     typeSpoolFile, file,
+								     writeBytes, removeFile),
+			    0, 0);
+			return;
+		}
 		for(int pass = 0; pass < 2; pass++) {
 			int useThreadOper = 0;
 			unsigned int useDataIdx = 0;
@@ -1601,7 +1621,7 @@ public:
 			useDataIdx = ((FileZipHandler*)handle)->userData;
 			bool added = add(new FILE_LINE(39009) AsyncCloseItem_pcap(handle, updateFilesQueue, call, pcapDumper,
 										 typeSpoolFile, file,
-										 writeBytes),
+										 writeBytes, removeFile),
 					 opt_pcap_dump_bufflength ?
 					  useDataIdx - 1 :
 					  0,

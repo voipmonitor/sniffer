@@ -807,7 +807,7 @@ static inline bool rtp_check_packetization_valid(int packetization, int &pinform
 	if(if_unlikely(packetization <= 1)) {
 		if(pinformed == 0) {
 			if(owner) {
-				syslog(LOG_ERR, "call-id[%s] ssrc[%x]: packetization is %i in jitterbuffer function.", owner->get_fbasename_safe(), ssrc, packetization);
+				syslog(LOG_ERR, "call-id[%s] ssrc[%x]: packetization is %i in jitterbuffer function.", owner->get_fbasename_safe().c_str(), ssrc, packetization);
 			} else {
 				syslog(LOG_ERR, "call-id[N/A] ssrc[%x]: packetization is %i in jitterbuffer function.", ssrc, packetization);
 			}
@@ -840,7 +840,7 @@ RTP::jt_tail(struct pcap_pkthdr *header) {
 	if(media.packetization <= 1) {
 		Call *owner = (Call*)id.call_owner;
 		if(owner) {
-			syslog(LOG_ERR, "call-id[%s]: packetization is %i in jitterbuffer function.", owner->get_fbasename_safe(), media.packetization);
+			syslog(LOG_ERR, "call-id[%s]: packetization is %i in jitterbuffer function.", owner->get_fbasename_safe().c_str(), media.packetization);
 		} else {
 			syslog(LOG_ERR, "call-id[N/A]: packetization is %i in jitterbuffer function.", media.packetization);
 		}
@@ -1567,7 +1567,7 @@ void RTP::openRawRecordingFiles(Call *owner, unsigned char *data, iphdr2 *header
 /* read rtp packet */
 bool RTP::read(CallBranch *c_branch,
 	       unsigned char* data, iphdr2 *header_ip, unsigned *len, struct pcap_pkthdr *header, const vmIP &saddr, const vmIP &daddr, vmPort sport, vmPort dport,
-	       int sensor_id, const vmIP &sensor_ip, char *ifname, bool *decrypt_ok, volatile int8_t *decrypt_sync) {
+	       int sensor_id, const vmIP &sensor_ip, char *ifname, bool *decrypt_ok, volatile int8_t *decrypt_sync, u_int32_t *datalen_set) {
  
 	if(if_unlikely(link.stopReadProcessing)) {
 		return(false);
@@ -1767,19 +1767,20 @@ bool RTP::read(CallBranch *c_branch,
 				if(decrypt_sync) {
 					__SYNC_LOCK(*decrypt_sync);
 				}
-				unsigned verify_data_len = *len;
-				unsigned verify_payload_len = pkt.payload_len;
-				if(srtp.decrypt->decrypt_rtp(data, &verify_data_len, pkt.payload_data, &verify_payload_len, pcap_header_us,
-							     saddr, daddr, sport, dport, this)) {
-					srtp.is_srtp = true;
-					srtp.auth_tag_size = srtp.decrypt->tag_size();
-					srtp.tag_verified = true;
+				if(!(decrypt_ok && *decrypt_ok)) {
+					unsigned verify_data_len = *len;
+					unsigned verify_payload_len = pkt.payload_len;
+					if(srtp.decrypt->decrypt_rtp(data, &verify_data_len, pkt.payload_data, &verify_payload_len, pcap_header_us,
+								     saddr, daddr, sport, dport, this)) {
+						srtp.is_srtp = true;
+						srtp.auth_tag_size = srtp.decrypt->tag_size();
+						srtp.tag_verified = true;
+					} else if(!srtp.probably_unencrypted_payload && is_unencrypted_payload(pkt.payload_data, pkt.payload_len)) {
+						srtp.probably_unencrypted_payload = true;
+					}
 				}
 				if(decrypt_sync) {
 					__SYNC_UNLOCK(*decrypt_sync);
-				}
-				if(!srtp.tag_verified && !srtp.probably_unencrypted_payload && is_unencrypted_payload(pkt.payload_data, pkt.payload_len)) {
-					srtp.probably_unencrypted_payload = true;
 				}
 			}
 		} else if(opt_srtp_rtp_decrypt ||
@@ -1806,11 +1807,19 @@ bool RTP::read(CallBranch *c_branch,
 			}
 			if(decrypt_ok && *decrypt_ok) {
 				srtp.probably_unencrypted_payload = true;
+				if(datalen_set && *datalen_set && *datalen_set < *len) {
+					unsigned diff = *len - *datalen_set;
+					*len = *datalen_set;
+					pkt.payload_len = (unsigned)pkt.payload_len > diff ? pkt.payload_len - diff : 0;
+				}
 			} else {
 				if(srtp.decrypt->decrypt_rtp(data, len, pkt.payload_data, (unsigned int*)&pkt.payload_len, pcap_header_us,
 							     saddr, daddr, sport, dport, this)) {
 					if(decrypt_ok) {
 						*decrypt_ok = true;
+					}
+					if(datalen_set && *len) {
+						VM_ATOMIC_STORE_RELEASE(*datalen_set, *len);
 					}
 				} else {
 					if(!srtp.probably_unencrypted_payload && is_unencrypted_payload(pkt.payload_data, pkt.payload_len)) {
@@ -1828,8 +1837,16 @@ bool RTP::read(CallBranch *c_branch,
 		}
 	} else {
 		if(srtp.is_srtp && srtp.auth_tag_size && !srtp.probably_unencrypted_payload &&
-		   stats.received <= (unsigned)opt_srtp_rtp_verify_tag_max_attempts && is_unencrypted_payload(pkt.payload_data, pkt.payload_len)) {
-			srtp.probably_unencrypted_payload = true;
+		   stats.received <= (unsigned)opt_srtp_rtp_verify_tag_max_attempts) {
+			if(decrypt_sync) {
+				__SYNC_LOCK(*decrypt_sync);
+			}
+			if(!(decrypt_ok && *decrypt_ok) && is_unencrypted_payload(pkt.payload_data, pkt.payload_len)) {
+				srtp.probably_unencrypted_payload = true;
+			}
+			if(decrypt_sync) {
+				__SYNC_UNLOCK(*decrypt_sync);
+			}
 		}
 		if(if_unlikely(sverb.dtls && owner && owner->dtls.ctx && ssl_sessionkey_enable())) {
 			if(!owner->dtls.ctx->debug_flags[0]) {
@@ -1844,8 +1861,22 @@ bool RTP::read(CallBranch *c_branch,
 
 	if(if_unlikely(srtp.is_srtp && srtp.auth_tag_size && pkt.payload_len > (int)srtp.auth_tag_size && !srtp.probably_unencrypted_payload &&
 	   (!srtp.decrypt || srtp.decrypt->isVerifyOnly()))) {
-		pkt.payload_len -= srtp.auth_tag_size;
-		pkt.len -= srtp.auth_tag_size;
+		if(if_unlikely(decrypt_ok && VM_ATOMIC_LOAD_ACQUIRE(*decrypt_ok))) {
+			if(decrypt_sync) {
+				__SYNC_LOCK(*decrypt_sync);
+			}
+			if(datalen_set && *datalen_set && *datalen_set < *len) {
+				unsigned diff = *len - *datalen_set;
+				*len = pkt.len = *datalen_set;
+				pkt.payload_len = (unsigned)pkt.payload_len > diff ? pkt.payload_len - diff : 0;
+			}
+			if(decrypt_sync) {
+				__SYNC_UNLOCK(*decrypt_sync);
+			}
+		} else {
+			pkt.payload_len -= srtp.auth_tag_size;
+			pkt.len -= srtp.auth_tag_size;
+		}
 	}
 
 	RTPFixedHeader *hdr = getHeader();

@@ -2402,7 +2402,7 @@ void *moving_cache( void */*dummy*/ ) {
 				SimpleBuffer responseBuffer;
 				s_get_curl_response_params curl_params(s_get_curl_response_params::_rt_json);
 				curl_params.addParam("voipmonitor", "true");
-				curl_params.addParam("stereo", opt_saveaudio_stereo ? "false" : "true");
+				curl_params.addParam("stereo", opt_saveaudio_stereo ? "true" : "false");
 				curl_params.addParam("wav_file_name_with_path", dst_c);
 				if (!get_curl_response(opt_curl_hook_wav, &responseBuffer, &curl_params)) {
 					if(verbosity > 1) syslog(LOG_ERR, "FAIL: Send event to hook[%s], error[%s]\n", opt_curl_hook_wav, curl_params.error.c_str());
@@ -3075,8 +3075,8 @@ void *storing_registers( void */*dummy*/ ) {
 				calltable->unlock_registers_queue();
 				
 				// Close SIP and SIP+RTP dump files ASAP to save file handles
-				call->getPcap()->close();
-				call->getPcapSip()->close();
+				call->closePcap(call->getPcap());
+				call->closePcap(call->getPcapSip());
 				
 				if(call->isReadyForWriteCdr()) {
 				

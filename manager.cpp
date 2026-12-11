@@ -901,6 +901,10 @@ public:
 		lock_map();
 		map<Call*, s_worker*>::iterator iter = workers.find(call);
 		if(iter != workers.end()) {
+			stop(iter->second);
+			while(iter->second->running) {
+				USLEEP(100);
+			}
 			iter->second->call->disableListeningBuffers();
 			delete iter->second;
 			workers.erase(iter);
@@ -914,8 +918,10 @@ public:
 		worker->call->createListeningBuffers();
 		worker->running = true;
 		worker->stop = false;
-		vm_pthread_create_autodestroy("manager - listening worker",
-					      &worker->thread, NULL, worker_thread_function, (void*)worker, __FILE__, __LINE__);
+		if(vm_pthread_create_autodestroy("manager - listening worker",
+						 &worker->thread, NULL, worker_thread_function, (void*)worker, __FILE__, __LINE__) != 0) {
+			worker->running = false;
+		}
 	}
 	void stop(s_worker *worker) {
 		worker->stop = true;
@@ -972,9 +978,6 @@ void* c_listening_workers::worker_thread_function(void *arguments) {
 	alaw_init();
 	ulaw_init();
 
-	// if call is hanged hup it will set listening_worker_run in its destructor to 0
-	int listening_worker_run = 1;
-	call->audio.listening_worker_run = &listening_worker_run;
 	pthread_mutex_lock(&call->audio.listening_worker_run_lock);
 
 	FILE *out = NULL;
@@ -1004,7 +1007,7 @@ void* c_listening_workers::worker_thread_function(void *arguments) {
 	short int r1, r2;
 	char *s16char;
 	
-        while(listening_worker_run && !worker->stop) {
+        while(call->audio.listening_worker_run && !worker->stop) {
 
 		/*
 		while(max(call->audiobuffer1->size_get(), call->audiobuffer2->size_get()) < period_msec * 2) {
@@ -1127,8 +1130,6 @@ void* c_listening_workers::worker_thread_function(void *arguments) {
 
 	delete [] spybufferchunk;
 
-	// reset pointer to NULL as we are leaving the stack here
-	call->audio.listening_worker_run = NULL;
 	pthread_mutex_unlock(&call->audio.listening_worker_run_lock);
 	
 	worker->running = false;

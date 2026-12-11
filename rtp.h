@@ -887,7 +887,7 @@ public:
 	*/
 	bool read(class CallBranch *c_branch,
 		  unsigned char* data, iphdr2 *header_ip, unsigned *len, struct pcap_pkthdr *header, const vmIP &saddr, const vmIP &daddr, vmPort sport, vmPort dport,
-		  int sensor_id, const vmIP &sensor_ip, char *ifname = NULL, bool *decrypt_ok = NULL, volatile int8_t *decrypt_sync = NULL);
+		  int sensor_id, const vmIP &sensor_ip, char *ifname = NULL, bool *decrypt_ok = NULL, volatile int8_t *decrypt_sync = NULL, u_int32_t *datalen_set = NULL);
 
 	inline void prefetchHotState(bool save_graph) {
 		const char *base = (const char*)this;

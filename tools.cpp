@@ -2259,7 +2259,7 @@ bool PcapDumper::fixSyntheticTcpSeqAck(int dlt, const u_char *packet, pcap_pkthd
 	return(true);
 }
 
-void PcapDumper::close(bool updateFilesQueue) {
+void PcapDumper::close(bool updateFilesQueue, bool removeFile) {
 	#if DEBUG_ASYNC_TAR_WRITE
 	if((this->type == sip || this->type == rtp) && call) {
 		call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_dump_close);
@@ -2280,7 +2280,10 @@ void PcapDumper::close(bool updateFilesQueue) {
 				call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_dump_close_not_async);
 			}
 			#endif
-			__pcap_dump_close(closing_handle);
+			__pcap_dump_close(closing_handle, removeFile);
+			if(removeFile && !opt_pcap_dump_bufflength && !this->fileName.empty()) {
+				unlink(this->fileName.c_str());
+			}
 			VM_ATOMIC_STORE_RELEASE(this->state, state_close);
 		} else {
 			#if DEBUG_ASYNC_TAR_WRITE
@@ -2299,14 +2302,15 @@ void PcapDumper::close(bool updateFilesQueue) {
 				if(this->call) {
 					asyncClose->add(closing_handle, updateFilesQueue,
 							this->call, this,
-							this->typeSpoolFile, this->fileName.c_str());
+							this->typeSpoolFile, this->fileName.c_str(),
+							0, removeFile);
 					#if DEBUG_ASYNC_TAR_WRITE
 					if((this->type == sip || this->type == rtp) && call) {
 						call->addPFlag(this->type - 1, Call_abstract::_p_flag_dumper_dump_close_5);
 					}
 					#endif
 				} else {
-					asyncClose->add(closing_handle);
+					asyncClose->add(closing_handle, false, NULL, NULL, tsf_na, this->fileName.c_str(), 0, removeFile);
 				}
 			}
 			#if DEBUG_ASYNC_TAR_WRITE
@@ -2347,8 +2351,7 @@ bool PcapDumper::flushToDisk(volatile bool *donePtr) {
 
 void PcapDumper::remove() {
 	if(this->handle) {
-		this->close(false);
-		unlink(this->fileName.c_str());
+		this->close(false, true);
 	}
 }
 
@@ -6094,13 +6097,25 @@ bool FileZipHandler::open(eTypeSpoolFile typeSpoolFile, const char *fileName,
 	return(true);
 }
 
-void FileZipHandler::close() {
+void FileZipHandler::close(bool removeFile) {
 	if(this->mode == mode_read) {
 		if(this->okHandle()) {
 			::close(this->fh);
 			this->fh = 0;
 		}
 	} else {
+		if(removeFile) {
+			VM_ATOMIC_STORE_RELAXED(this->useBufferLength, 0);
+			this->existsData = false;
+			if(this->tar) {
+				this->_flushTarBuffer();
+			} else if(this->okHandle()) {
+				::close(this->fh);
+				this->fh = 0;
+				unlink(this->fileName.c_str());
+			}
+			return;
+		}
 		if(this->tar) {
 			#if DEBUG_ASYNC_TAR_WRITE
 			if(call) {
@@ -6895,10 +6910,10 @@ void __pcap_dump(u_char *user, const struct pcap_pkthdr *h, const u_char *sp, bo
 	}
 }
 
-void __pcap_dump_close(pcap_dumper_t *p) {
+void __pcap_dump_close(pcap_dumper_t *p, bool removeFile) {
 	if(opt_pcap_dump_bufflength) {
 		FileZipHandler *handler = (FileZipHandler*)p;
-		handler->close();
+		handler->close(removeFile);
 		delete handler;
 	} else {
 		pcap_dump_close(p);
