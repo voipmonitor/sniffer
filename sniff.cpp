@@ -10894,10 +10894,10 @@ void link_packets_queue::cleanup() {
 void link_packets_queue::_cleanup(u_int64_t time_ms) {
 	for(map<s_link_id, s_link*>::iterator iter_link = links.begin(); iter_link != links.end(); ) {
 		s_link *link = iter_link->second;
-		if(link->last_time_ms &&
-		   time_ms >= link->last_time_ms + expiration_link_ms) {
-			for(list<packet_s*>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
-				packet_s_process_0 *packetS = (packet_s_process_0*)*iter;
+		if(link->queue.empty() ||
+		   (link->last_time_ms && time_ms >= link->last_time_ms + expiration_link_ms)) {
+			for(list<s_item>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
+				packet_s_process_0 *packetS = (packet_s_process_0*)iter->packet;
 				packetS->blockstore_addflag(125 /*pb lock flag*/);
 				PACKET_S_PROCESS_DESTROY(&packetS);
 				__SYNC_DEC(packets_counter);
@@ -10908,14 +10908,13 @@ void link_packets_queue::_cleanup(u_int64_t time_ms) {
 			cout << " * clean dtls" << endl;
 			#endif
 		} else {
-			if((link->last_time_ms > link->first_time_ms &&
-			    link->last_time_ms - link->first_time_ms > expiration_link_ms) ||
+			if((link->first_time_ms && time_ms >= link->first_time_ms + expiration_link_ms) ||
 			   link->queue.size() > expiration_link_count) {
 				bool destroy_packet = false;
 				while(link->queue.size() > 0 &&
-				      (time_ms >= ((packet_s_process_0*)link->queue.front())->getTimeUS() / 1000 + expiration_link_ms ||
+				      (time_ms >= link->queue.front().time_ms + expiration_link_ms ||
 				       link->queue.size() > expiration_link_count)) {
-					packet_s_process_0 *packetS = (packet_s_process_0*)link->queue.front();
+					packet_s_process_0 *packetS = (packet_s_process_0*)link->queue.front().packet;
 					packetS->blockstore_addflag(126 /*pb lock flag*/);
 					PACKET_S_PROCESS_DESTROY(&packetS);
 					link->queue.pop_front();
@@ -10924,10 +10923,11 @@ void link_packets_queue::_cleanup(u_int64_t time_ms) {
 				}
 				if(destroy_packet) {
 					if(link->queue.size() > 0) {
-						link->first_time_ms = ((packet_s_process_0*)link->queue.front())->getTimeUS() / 1000;
+						link->first_time_ms = link->queue.front().time_ms;
 					} else {
-						link->first_time_ms = 0;
-						link->last_time_ms = 0;
+						delete link;
+						links.erase(iter_link++);
+						continue;
 					}
 				}
 			}
@@ -10941,9 +10941,9 @@ void link_packets_queue::destroyAll() {
 	lock();
 	for(map<s_link_id, s_link*>::iterator iter_link = links.begin(); iter_link != links.end(); iter_link++) {
 		s_link *link = iter_link->second;
-		for(list<packet_s*>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
-			packet_s_process_0 *packetS = (packet_s_process_0*)*iter;
-			PreProcessPacket::destroy_packet(packetS);
+		for(list<s_item>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
+			packet_s_process_0 *packetS = (packet_s_process_0*)iter->packet;
+			PACKET_S_PROCESS_DESTROY(&packetS, true);
 			__SYNC_DEC(packets_counter);
 		}
 		delete link;
@@ -14209,7 +14209,7 @@ void ProcessRtpPacket::destroy_batch_packets(packet_s_process_0 **packets, unsig
 		packet_s_process_0 *packetS = packets[batch_index];
 		packets[batch_index] = NULL;
 		if(packetS) {
-			PACKET_S_PROCESS_DESTROY(&packetS);
+			PACKET_S_PROCESS_DESTROY(&packetS, true);
 		}
 	}
 }
@@ -14384,7 +14384,7 @@ bool ProcessRtpPacket::_push_packet__new_batch(u_int64_t time_us, packet_s_proce
 		}
 		while(ATOMIC_LOAD(slot->used) != 0) {
 			if(is_terminating() || this->term_processRtp) {
-				PACKET_S_PROCESS_DESTROY(packetS_ref);
+				PACKET_S_PROCESS_DESTROY(packetS_ref, true);
 				return(false);
 			}
 			if(this->type == hash) {
@@ -15979,7 +15979,7 @@ void *checkSizeOfLivepacketTables(void */*arg*/) {
 
 
 void dtls_queue_cleanup() {
-	if(ENABLE_DTLS_QUEUE) {
+	if(ENABLE_DTLS_QUEUE_WITH_LOCK) {
 		dtls_queue.cleanup();
 	}
 }

@@ -5791,15 +5791,6 @@ void terminate_processpacket() {
 		delete tcpReassemblySsl;
 		tcpReassemblySsl = NULL;
 	}
-	if(opt_enable_ssl) {
-		if(opt_enable_ssl == 10) {
-			#if defined(HAVE_SSL_WS)
-			ssl_clean();
-			#endif
-		} else {
-			ssl_dssl_clean();
-		}
-	}
 	if(sslData) {
 		delete sslData;
 		sslData = NULL;
@@ -5894,6 +5885,8 @@ void terminate_processpacket() {
 	}
 	extern link_packets_queue dtls_queue;
 	dtls_queue.destroyAll();
+	extern cDtls dtls_handshake_safe_links;
+	dtls_handshake_safe_links.cleanup(true);
 
 	if(preProcessPacketCallX) {
 		for(int i = 0; i < preProcessPacketCallX_count + 1; i++) {
@@ -6126,6 +6119,15 @@ void main_term_read() {
 	}
 	delete calltable;
 	calltable = NULL;
+	if(opt_enable_ssl) {
+		if(opt_enable_ssl == 10) {
+			#if defined(HAVE_SSL_WS)
+			ssl_clean();
+			#endif
+		} else {
+			ssl_dssl_clean();
+		}
+	}
 	if(pii_mask) {
 		delete pii_mask;
 		pii_mask = NULL;

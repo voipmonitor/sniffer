@@ -687,7 +687,7 @@ RTP::~RTP() {
 	}
 }
 
-const int RTP::get_payload_len() {
+const int RTP::get_payload_len(bool skip_padding) {
 	if(!pkt.data || pkt.len < (int)sizeof(RTPFixedHeader)) {
 		pkt.payload_data = pkt.data;
 		pkt.payload_len = pkt.len - (int)sizeof(RTPFixedHeader);
@@ -695,7 +695,8 @@ const int RTP::get_payload_len() {
 	}
 	pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
 	pkt.payload_len = pkt.len - sizeof(RTPFixedHeader);
-	if(getPadding()) {
+	pkt.padding_len = 0;
+	if(!skip_padding && getPadding()) {
 		/*
 		* If set, this packet contains one or more additional padding
 		* bytes at the end which are not part of the payload. The last
@@ -706,7 +707,7 @@ const int RTP::get_payload_len() {
 		*/
 		if(pkt.payload_len > 0) {
 			u_int8_t padding = ((u_int8_t *)pkt.data)[pkt.len - 1];
-			if(padding > 0 && padding < pkt.payload_len) {
+			if(padding > 0 && padding <= pkt.payload_len) {
 				pkt.payload_len -= padding;
 				pkt.padding_len = padding;
 			}
@@ -717,7 +718,7 @@ const int RTP::get_payload_len() {
 		* The number of CSRC identifiers that follow the fixed header.
 		*/
 		int cc = 4 * getCC();
-		if(cc > 0 && cc < pkt.payload_len) {
+		if(cc > 0 && cc <= pkt.payload_len) {
 			pkt.payload_data += cc;
 			pkt.payload_len -= cc;
 		}
@@ -929,7 +930,7 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 		/* get RTP payload header and datalen */
 		pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
 		pkt.payload_len = mylen - sizeof(RTPFixedHeader);
-		if(getPadding()) {
+		if(getPadding() && (!(srtp.decrypt || srtp.is_srtp) || srtp.last_pkt_decrypted || srtp.probably_unencrypted_payload)) {
 			/*
 			* If set, this packet contains one or more additional padding
 			* bytes at the end which are not part of the payload. The last
@@ -940,7 +941,7 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 			*/
 			if(mylen > (int)sizeof(RTPFixedHeader)) {
 				u_int8_t padding = ((u_int8_t *)pkt.data)[mylen - 1];
-				if(padding > 0 && padding < pkt.payload_len) {
+				if(padding > 0 && padding <= pkt.payload_len) {
 					pkt.payload_len -= padding;
 					pkt.padding_len = padding;
 				}
@@ -951,7 +952,7 @@ RTP::jitterbuffer(struct ast_channel *channel, bool save_audio, bool energylevel
 			* The number of CSRC identifiers that follow the fixed header.
 			*/
 			int cc = 4 * getCC();
-			if(cc > 0 && cc < pkt.payload_len) {
+			if(cc > 0 && cc <= pkt.payload_len) {
 				pkt.payload_data += cc;
 				pkt.payload_len -= cc;
 			}
@@ -1713,7 +1714,8 @@ bool RTP::read(CallBranch *c_branch,
 	}
 	#endif
 
-	pkt.payload_len = get_payload_len_fast();
+	bool skip_padding = srtp.decrypt || srtp.is_srtp;
+	pkt.payload_len = get_payload_len_fast(skip_padding);
 	if(if_unlikely(pkt.payload_len < 0)) {
 		if(owner) {
 			if(!owner->proc.error_negative_payload_length) {
@@ -1749,6 +1751,7 @@ bool RTP::read(CallBranch *c_branch,
 		mos_lqo;
 	#endif
 	
+	bool srtp_decrypted = false;
 	if(if_unlikely(srtp.decrypt)) {
 		if(!srtp.decrypt_rtp_attempt[0]) {
 			if(sverb.dtls && ssl_sessionkey_enable()) {
@@ -1812,9 +1815,11 @@ bool RTP::read(CallBranch *c_branch,
 					*len = *datalen_set;
 					pkt.payload_len = (unsigned)pkt.payload_len > diff ? pkt.payload_len - diff : 0;
 				}
+				srtp_decrypted = true;
 			} else {
 				if(srtp.decrypt->decrypt_rtp(data, len, pkt.payload_data, (unsigned int*)&pkt.payload_len, pcap_header_us,
 							     saddr, daddr, sport, dport, this)) {
+					srtp_decrypted = true;
 					if(decrypt_ok) {
 						*decrypt_ok = true;
 					}
@@ -1870,12 +1875,24 @@ bool RTP::read(CallBranch *c_branch,
 				*len = pkt.len = *datalen_set;
 				pkt.payload_len = (unsigned)pkt.payload_len > diff ? pkt.payload_len - diff : 0;
 			}
+			srtp_decrypted = true;
 			if(decrypt_sync) {
 				__SYNC_UNLOCK(*decrypt_sync);
 			}
 		} else {
 			pkt.payload_len -= srtp.auth_tag_size;
 			pkt.len -= srtp.auth_tag_size;
+		}
+	}
+
+	srtp.last_pkt_decrypted = srtp_decrypted;
+	if(if_unlikely(skip_padding && getPadding() && (srtp_decrypted || srtp.probably_unencrypted_payload))) {
+		if(pkt.payload_len > 0 && pkt.len > (int)sizeof(RTPFixedHeader)) {
+			u_int8_t padding = ((u_int8_t *)pkt.data)[pkt.len - 1];
+			if(padding > 0 && padding <= pkt.payload_len) {
+				pkt.payload_len -= padding;
+				pkt.padding_len = padding;
+			}
 		}
 	}
 
@@ -3480,6 +3497,9 @@ RTPMAP *RTP::get_rtpmap(Call *call, CallBranch *c_branch, bool other_side) {
 }
 
 bool RTP::is_unencrypted_payload(u_char *data, unsigned datalen) {
+	if(!data || !datalen) {
+		return(false);
+	}
 	if(media.codec == PAYLOAD_PCMA) {
 		for(unsigned i = 0; i < min(datalen, 20u); i++) {
 			if(!((data[i] >= 0x50 && data[i] <= 0x5F) || (data[i] >= 0xD0 && data[i] <= 0xDF) || data[i] == 0xFF)) {

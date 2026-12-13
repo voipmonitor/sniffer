@@ -363,8 +363,8 @@ struct sll2_header {
 #define IS_STUN(data, datalen) ((datalen) >= 2 && (htons(*(u_int16_t*)(data)) & 0xC000) == 0x0 && \
 				(*(u_int16_t*)(data) == 0x0100 || *(u_int16_t*)(data) == 0x0101 || *(u_int16_t*)(data) == 0x1101 || \
 				 *(u_int16_t*)(data) == 0x0200 || *(u_int16_t*)(data) == 0x0201 || *(u_int16_t*)(data) == 0x1201))
-#define IS_DTLS(data, datalen) ((datalen) >= 1 && *(u_char*)(data) >= 0x14 && *(u_char*)(data) <= 0x19)
-#define IS_DTLS_HANDSHAKE(data, datalen) ((datalen) >= 1 && *(u_char*)(data) == 0x16)
+#define IS_DTLS(data, datalen) ((datalen) >= 13 && ((u_char*)(data))[0] >= 0x14 && ((u_char*)(data))[0] <= 0x19 && ((u_char*)(data))[1] == 0xfe && (((u_char*)(data))[2] == 0xff || ((u_char*)(data))[2] == 0xfd))
+#define IS_DTLS_HANDSHAKE(data, datalen) ((datalen) >= 13 && ((u_char*)(data))[0] == 0x16 && ((u_char*)(data))[1] == 0xfe && (((u_char*)(data))[2] == 0xff || ((u_char*)(data))[2] == 0xfd))
 #define IS_MRCP(data, datalen) ((datalen) >= 4 && ((char*)(data))[0] == 'M' && ((char*)(data))[1] == 'R' && ((char*)(data))[2] == 'C' && ((char*)(data))[3] == 'P')
 #define IS_BFCP(data, datalen) ((datalen) >= 12 && (((u_char*)(data))[0] == 0x20 || (((u_char*)(data))[0] & 0xE7) == 0x40) && ((u_char*)(data))[1] >= 1 && ((u_char*)(data))[1] <= 17)
 
@@ -1346,10 +1346,15 @@ class link_packets_queue {
 private:
 	struct s_link_id : public d_item<vmIPport> {
 	};
+	struct s_item {
+		s_item(packet_s *packet, u_int64_t time_ms) : packet(packet), time_ms(time_ms) {}
+		packet_s *packet;
+		u_int64_t time_ms;
+	};
 	struct s_link {
 		u_int64_t first_time_ms;
 		u_int64_t last_time_ms;
-		list<packet_s*> queue;
+		list<s_item> queue;
 	};
 public:
 	link_packets_queue() {
@@ -1386,7 +1391,7 @@ public:
 			links[id] = link;
 			link->first_time_ms = time_ms;
 		}
-		link->queue.push_back(packetS);
+		link->queue.push_back(s_item(packetS, time_ms));
 		__SYNC_INC(packets_counter);
 		link->last_time_ms = time_ms;
 		if(!link->first_time_ms) {
@@ -1414,17 +1419,17 @@ public:
 			#if DEBUG_DTLS_QUEUE
 			cout << " * INSERT DTLS: " << link->queue.size() << endl;
 			#endif
-			for(list<packet_s*>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
-				packetS->insert_packet((packet_s_process_0*)(*iter));
+			for(list<s_item>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
+				packetS->insert_packet((packet_s_process_0*)iter->packet);
 				if(keep) {
-					((packet_s_process_0*)(*iter))->set_reuse_counter();
+					((packet_s_process_0*)iter->packet)->set_reuse_counter();
 				} else {
 					__SYNC_DEC(packets_counter);
 				}
-				((packet_s_process_0*)(*iter))->blockstore_addflag(122 /*pb lock flag*/);
+				((packet_s_process_0*)iter->packet)->blockstore_addflag(122 /*pb lock flag*/);
 				#if DEBUG_DTLS_QUEUE
 				static unsigned _c = 0;
-				cout << " * insert dtls " << (++_c) << " rc:" << ((int)((packet_s_process_0*)(*iter))->reuse_counter) << endl;
+				cout << " * insert dtls " << (++_c) << " rc:" << ((int)((packet_s_process_0*)iter->packet)->reuse_counter) << endl;
 				#endif
 			}
 			if(!keep) {

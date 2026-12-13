@@ -657,6 +657,7 @@ CallBranch::CallBranch(Call *call, unsigned branch_id) {
 	
 	ipport_n = 0;
 	logged_max_ip_per_call = false;
+	srtp_crypto_config_version = 0;
 	
 	end_call_rtp = 0;
 	end_call_hash_removed = 0;
@@ -1405,7 +1406,7 @@ int Call::add_ip_port(CallBranch *c_branch,
 		return -1;
 	}
 
-	c_branch->ip_port[c_branch->ipport_n].clear();
+	bool srtp_config_changed = c_branch->ip_port[c_branch->ipport_n].clear();
 	c_branch->ip_port[c_branch->ipport_n].sip_src_addr = sip_src_addr;
 	c_branch->ip_port[c_branch->ipport_n].addr = addr;
 	c_branch->ip_port[c_branch->ipport_n].type_addr = type_addr;
@@ -1424,7 +1425,9 @@ int Call::add_ip_port(CallBranch *c_branch,
 		this->srtp.exists = true;
 	}
 	if(srtp_crypto_config_list && srtp_crypto_config_list->size()) {
-		c_branch->ip_port[c_branch->ipport_n].setSrtpCryptoConfig(srtp_crypto_config_list, getTimeUS(ts));
+		if(c_branch->ip_port[c_branch->ipport_n].setSrtpCryptoConfig(srtp_crypto_config_list, getTimeUS(ts))) {
+			srtp_config_changed = true;
+		}
 		this->srtp.exists_crypto_config = true;
 	}
 	if(srtp_fingerprint) {
@@ -1455,6 +1458,9 @@ int Call::add_ip_port(CallBranch *c_branch,
 	}
 	
 	c_branch->ipport_n++;
+	if(srtp_config_changed) {
+		__SYNC_INC(c_branch->srtp_crypto_config_version);
+	}
 	return 0;
 }
 
@@ -1525,7 +1531,9 @@ bool Call::refresh_data_ip_port(CallBranch *c_branch,
 				this->srtp.exists = true;
 			}
 			if(srtp_crypto_config_list && srtp_crypto_config_list->size()) {
-				c_branch->ip_port[i].setSrtpCryptoConfig(srtp_crypto_config_list, getTimeUS(ts));
+				if(c_branch->ip_port[i].setSrtpCryptoConfig(srtp_crypto_config_list, getTimeUS(ts))) {
+					__SYNC_INC(c_branch->srtp_crypto_config_version);
+				}
 				this->srtp.exists_crypto_config = true;
 			}
 			if(srtp_fingerprint) {
@@ -1851,7 +1859,8 @@ bool Call::read_rtcp(CallBranch *c_branch, packet_s_process_0 *packetS, int isca
 		__SYNC_LOCK(packetS->decrypt_sync);
 		if(!packetS->decrypt_ok) {
 			u_int32_t datalen = packetS->datalen_();
-			if(srtp_decrypt->decrypt_rtcp((u_char*)packetS->data_(), &datalen, packetS->getTimeUS())) {
+			if(srtp_decrypt->decrypt_rtcp((u_char*)packetS->data_(), &datalen, packetS->getTimeUS(),
+						      packetS->saddr_(), packetS->daddr_(), packetS->source_(), packetS->dest_())) {
 				packetS->decrypt_ok = true;
 				packetS->set_datalen_(datalen);
 			}
@@ -2048,11 +2057,23 @@ void Call::_read_rtp_srtp(CallBranch *c_branch, packet_s_process_0 *packetS, RTP
 		int index_call_ip_port_by_src = get_index_by_ip_port_by_src(c_branch, packetS->saddr_(), packetS->source_(), iscaller);
 		CallBranch *rtp_branch = rtp->link.c_branch_created ? rtp->link.c_branch_created : c_branch;
 		if(opt_srtp_rtp_local_instances) {
-			if((index_call_ip_port_by_src >= 0 && c_branch->ip_port[index_call_ip_port_by_src].srtp) ||
-			   (rtp->link.index_call_ip_port >= 0 && rtp_branch->ip_port[rtp->link.index_call_ip_port].srtp) ||
-			   (rtp->link.index_call_ip_port_other_side >= 0 && rtp_branch->ip_port[rtp->link.index_call_ip_port_other_side].srtp)) {
+			int rtp_src_index_ip_port = rtp->sdp.find_by_dest ? rtp->link.index_call_ip_port_other_side : rtp->link.index_call_ip_port;
+			int rtp_dst_index_ip_port = rtp->sdp.find_by_dest ? rtp->link.index_call_ip_port : rtp->link.index_call_ip_port_other_side;
+			int srtp_index_ip_port = -1;
+			CallBranch *srtp_branch = NULL;
+			if(index_call_ip_port_by_src >= 0 && c_branch->ip_port[index_call_ip_port_by_src].srtp) {
+				srtp_index_ip_port = index_call_ip_port_by_src;
+				srtp_branch = c_branch;
+			} else if(rtp_src_index_ip_port >= 0 && rtp_branch->ip_port[rtp_src_index_ip_port].srtp) {
+				srtp_index_ip_port = rtp_src_index_ip_port;
+				srtp_branch = rtp_branch;
+			} else if(rtp_dst_index_ip_port >= 0 && rtp_branch->ip_port[rtp_dst_index_ip_port].srtp) {
+				srtp_index_ip_port = -1;
+				srtp_branch = rtp_branch;
+			}
+			if(srtp_branch) {
 				RTPsecure *rtp_secure = new FILE_LINE(0) RTPsecure(opt_use_libsrtp ? RTPsecure::mode_libsrtp : RTPsecure::mode_native,
-										   this, c_branch, index_call_ip_port_by_src, true, !srtp_decrypt_full);
+										   this, srtp_branch, srtp_index_ip_port, true, !srtp_decrypt_full);
 				rtp->setSRtpDecrypt(rtp_secure, -1, true);
 			}
 		} else {
@@ -2094,15 +2115,19 @@ void Call::_read_rtp_srtp(CallBranch *c_branch, packet_s_process_0 *packetS, RTP
 		}
 		if(srtp_index_ip_port >= 0) {
 			rtp->srtp.is_srtp = true;
-			list<srtp_crypto_config> *srtp_crypto_config_list = srtp_index_branch->ip_port[srtp_index_ip_port].srtp_crypto_config_list;
-			if(srtp_crypto_config_list && srtp_crypto_config_list->size()) {
-				for(list<srtp_crypto_config>::iterator iter = srtp_crypto_config_list->begin(); iter != srtp_crypto_config_list->end(); iter++) {
-					int tag_size = RTPsecure::getTagSize(iter->suite.c_str());
-					if(tag_size > 0) {
-						rtp->srtp.auth_tag_size = tag_size;
-						break;
+			if(VM_ATOMIC_LOAD_ACQUIRE(srtp_index_branch->ip_port[srtp_index_ip_port].srtp_crypto_config_count)) {
+				srtp_index_branch->ip_port[srtp_index_ip_port].srtp_crypto_config_lock();
+				list<srtp_crypto_config> *srtp_crypto_config_list = srtp_index_branch->ip_port[srtp_index_ip_port].srtp_crypto_config_list;
+				if(srtp_crypto_config_list && srtp_crypto_config_list->size()) {
+					for(list<srtp_crypto_config>::iterator iter = srtp_crypto_config_list->begin(); iter != srtp_crypto_config_list->end(); iter++) {
+						int tag_size = RTPsecure::getTagSize(iter->suite.c_str());
+						if(tag_size > 0) {
+							rtp->srtp.auth_tag_size = tag_size;
+							break;
+						}
 					}
 				}
+				srtp_index_branch->ip_port[srtp_index_ip_port].srtp_crypto_config_unlock();
 			}
 		}
 	}

@@ -8,7 +8,7 @@
 #include "ip.h"
 #include "tools_global.h"
 
-#if defined(HAVE_OPENSSL101) and defined(HAVE_LIBGCRYPT)
+#if defined(HAVE_OPENSSL101)
 #include <openssl/ssl.h>
 #else
     #ifndef SSL3_MASTER_SECRET_SIZE
@@ -135,6 +135,7 @@ public:
 	} __attribute__((packed));
 	struct sHeaderHandshakeDefragmenter {
 		u_int8_t handshake_type;
+		u_int16_t message_sequence;
 		unsigned length;
 		map<unsigned, SimpleBuffer> fragments;
 		bool empty() {
@@ -183,20 +184,34 @@ public:
 		sHandshakeData() {
 			client_random_at_us = 0;
 			server_random_at_us = 0;
+			dtls_version = 0;
+			tls_cipher_suite = 0;
 		}
 		void init() {
 			client_random_at_us = 0;
 			server_random_at_us = 0;
+			dtls_version = 0;
+			tls_cipher_suite = 0;
 			cipher_types.clear();
 		}
 		bool isComplete() {
 			return(client_random_at_us && server_random_at_us &&
 			       cipher_types.size() > 0);
 		}
+		void addCipherType(eCipherType ct) {
+			for(list<eCipherType>::iterator iter = cipher_types.begin(); iter != cipher_types.end(); iter++) {
+				if(*iter == ct) {
+					return;
+				}
+			}
+			cipher_types.push_back(ct);
+		}
 		u_char client_random[DTLS_RANDOM_SIZE];
 		u_int64_t client_random_at_us;
 		u_char server_random[DTLS_RANDOM_SIZE];
 		u_int64_t server_random_at_us;
+		u_int16_t dtls_version;
+		u_int16_t tls_cipher_suite;
 		list<eCipherType> cipher_types;
 	};
 public:
@@ -255,7 +270,7 @@ private:
 	u_int16_t keys_block_attempts;
 	u_int16_t max_keys_block_attempts;
 	sHeaderHandshakeDefragmenter defragmenter;
-	u_int64_t last_time_us;
+	u_int32_t last_time_s;
 friend class cDtls;
 };
 
@@ -277,7 +292,7 @@ public:
 	bool getHandshakeData(vmIP server_ip, vmPort server_port,
 			      vmIP client_ip, vmPort client_port,
 			      cDtlsLink::sHandshakeData *handshake_data);
-	void cleanup();
+	void cleanup(bool all = false);
 	u_int64_t getLastClientRandomAt_us() {
 		return(last_client_random_at_us);
 	}

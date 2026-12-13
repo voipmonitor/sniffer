@@ -1022,7 +1022,7 @@ bool cSslDsslSessions::keySet(const char *data, unsigned data_length) {
 			client_random += data[offset];
 			++offset;
 		}
-		if(client_random.length() == SSL3_RANDOM_SIZE * 2 && data[offset] == ' ') {
+		if(client_random.length() == SSL3_RANDOM_SIZE * 2 && offset < data_length && data[offset] == ' ') {
 			++offset;
 			while(offset < data_length && isalnum(data[offset])) {
 				key += data[offset];

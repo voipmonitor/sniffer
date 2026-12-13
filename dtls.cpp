@@ -5,7 +5,8 @@
 #include "calltable.h"
 
 
-static bool dtls_srtp_keys_block(SimpleBuffer *secret, const char *usage, SimpleBuffer* rnd1, SimpleBuffer* rnd2, SimpleBuffer* out, unsigned out_len);
+static bool dtls_srtp_keys_block(SimpleBuffer *secret, const char *usage, SimpleBuffer* rnd1, SimpleBuffer* rnd2, SimpleBuffer* out, unsigned out_len,
+				 u_int16_t dtls_version, u_int16_t tls_cipher_suite);
 
 
 extern int opt_ssl_dtls_handshake_safe;
@@ -22,27 +23,35 @@ cDtlsLink::cDtlsLink(vmIP server_ip, vmPort server_port,
 }
 
 cDtlsLink::~cDtlsLink() {
-	if(handshake_data.client_random_at_us) {
-		erase_client_random(handshake_data.client_random);
-	}
 }
 
 void cDtlsLink::processHandshake(sHeaderHandshake *handshake, u_int64_t time_us) {
+	last_time_s = getTimeS_rdtsc();
 	sHeaderHandshake *defragmented_handshake= NULL;
 	if((handshake->handshake_type == DTLS_HANDSHAKE_TYPE_CLIENT_HELLO ||
 	    handshake->handshake_type == DTLS_HANDSHAKE_TYPE_SERVER_HELLO) &&
 	   handshake->fragment_length_() &&
 	   handshake->fragment_length_() < handshake->length_()) {
+		if(handshake->length_() > 65536) {
+			return;
+		}
 		if(defragmenter.empty() ||
 		   defragmenter.handshake_type != handshake->handshake_type ||
+		   defragmenter.message_sequence != handshake->message_sequence ||
 		   defragmenter.length != handshake->length_()) {
 			defragmenter.clear();
 			defragmenter.handshake_type = handshake->handshake_type;
+			defragmenter.message_sequence = handshake->message_sequence;
 			defragmenter.length = handshake->length_();
+		}
+		if(defragmenter.fragments.size() >= 64 &&
+		   defragmenter.fragments.find(handshake->fragment_offset_()) == defragmenter.fragments.end()) {
+			return;
 		}
 		defragmenter.fragments[handshake->fragment_offset_()].set(handshake, sizeof(cDtlsLink::sHeaderHandshake) + handshake->fragment_length_());
 		if(defragmenter.isComplete()) {
 			defragmented_handshake = (sHeaderHandshake*)defragmenter.complete();
+			defragmenter.clear();
 			handshake = defragmented_handshake;
 		} else {
 			return;
@@ -63,6 +72,10 @@ void cDtlsLink::processHandshake(sHeaderHandshake *handshake, u_int64_t time_us)
 				offset += 1 + *(u_int8_t*)((u_char*)handshake + offset);
 				break;
 			case 2: // cipher suite length
+				if(len - offset < 2) {
+					offset = len;
+					break;
+				}
 				offset += 2 + ntohs(*(u_int16_t*)((u_char*)handshake + offset));
 				break;
 			case 3: // compression method length
@@ -74,36 +87,42 @@ void cDtlsLink::processHandshake(sHeaderHandshake *handshake, u_int64_t time_us)
 			}
 			++i;
 		}
-		if(i == 3) {
+		if(i == 3 && offset + 2 <= len) {
 			unsigned ext_len = ntohs(*(u_int16_t*)((u_char*)handshake + offset));
-			if(ext_len) {
+			if(ext_len > len - offset - 2) {
+				ext_len = len - offset - 2;
+			}
+			if(ext_len >= 4) {
 				u_char *ext = (u_char*)handshake + offset + 2;
 				unsigned ext_offset = 0;
-				while(offset + 2 + ext_offset < len - 4 &&
-				      ext_offset < ext_len - 4) {
+				while(ext_offset <= ext_len - 4) {
 					u_int16_t e_type = ntohs(*(u_int16_t*)(ext + ext_offset));
 					u_int16_t e_len = ntohs(*(u_int16_t*)(ext + ext_offset + 2));
-					if(e_type == 14) { // use_srtp
+					if(e_len > ext_len - ext_offset - 4) {
+						break;
+					}
+					if(e_type == 14 && e_len >= 2) { // use_srtp
 						u_int16_t prot_prof_len = ntohs(*(u_int16_t*)(ext + ext_offset + 4));
+						if(prot_prof_len > e_len - 2) {
+							prot_prof_len = 0;
+						}
 						u_int16_t prot_prof = _ct_na;
 						if(prot_prof_len == 1) {
 							prot_prof = *(u_int8_t*)(ext + ext_offset + 6);
 							if(cipherIsSupported(prot_prof)) {
-								handshake_data.cipher_types.push_back((eCipherType)prot_prof);
+								handshake_data.addCipherType((eCipherType)prot_prof);
 							}
 						} else if(prot_prof_len == 2) {
 							prot_prof = ntohs(*(u_int16_t*)(ext + ext_offset + 6));
 							if(cipherIsSupported(prot_prof)) {
-								handshake_data.cipher_types.push_back((eCipherType)prot_prof);
+								handshake_data.addCipherType((eCipherType)prot_prof);
 							}
 						} else if(prot_prof_len > 2) {
 							u_int16_t _offset = 0;
 							while(_offset <= prot_prof_len - 2) {
 								u_int16_t prot_prof = ntohs(*(u_int16_t*)(ext + ext_offset + 6 + _offset));
 								if(cipherIsSupported(prot_prof)) {
-									if(cipherIsSupported(prot_prof)) {
-										handshake_data.cipher_types.push_back((eCipherType)prot_prof);
-									}
+									handshake_data.addCipherType((eCipherType)prot_prof);
 								}
 								_offset += 2;
 							}
@@ -117,6 +136,15 @@ void cDtlsLink::processHandshake(sHeaderHandshake *handshake, u_int64_t time_us)
 	} else if(handshake->handshake_type == DTLS_HANDSHAKE_TYPE_SERVER_HELLO) {
 		cDtlsLink::sHeaderHandshakeHello *handshake_hello = (cDtlsLink::sHeaderHandshakeHello*)handshake;
 		setServerRandom(handshake_hello->random, time_us);
+		handshake_data.dtls_version = ntohs(handshake_hello->version);
+		unsigned len = handshake->length_() + sizeof(cDtlsLink::sHeaderHandshake);
+		unsigned offset = sizeof(sHeaderHandshakeHello);
+		if(offset < len) {
+			offset += 1 + *(u_int8_t*)((u_char*)handshake + offset);
+			if(offset + 2 <= len) {
+				handshake_data.tls_cipher_suite = ntohs(*(u_int16_t*)((u_char*)handshake + offset));
+			}
+		}
 	}
 	if(sverb.dtls && ssl_sessionkey_enable()) {
 		if((handshake->handshake_type == DTLS_HANDSHAKE_TYPE_CLIENT_HELLO && handshake_data.client_random_at_us) ||
@@ -137,7 +165,6 @@ void cDtlsLink::processHandshake(sHeaderHandshake *handshake, u_int64_t time_us)
 	if(defragmented_handshake) {
 		delete [] ((u_char*)defragmented_handshake);
 	}
-	last_time_us = time_us;
 }
 
 bool cDtlsLink::findSrtpKeys(list<sSrtpKeys*> *keys, Call *call, 
@@ -229,12 +256,13 @@ bool cDtlsLink::findSrtpKeys(list<sSrtpKeys*> *keys, Call *call,
 	SimpleBuffer rnd2;
 	rnd2.set(handshake_data.server_random, DTLS_RANDOM_SIZE);
 	SimpleBuffer out;
-	++keys_block_attempts;
 	for(list<eCipherType>::iterator iter_cipher_type = handshake_data.cipher_types.begin(); iter_cipher_type != handshake_data.cipher_types.end(); iter_cipher_type++) {
 		eCipherType cipher_type = *iter_cipher_type;
 		unsigned srtp_key_len = cipherSrtpKeyLen(cipher_type);
 		unsigned srtp_salt_len = cipherSrtpSaltLen(cipher_type);
-		if(!dtls_srtp_keys_block(&secret, "EXTRACTOR-dtls_srtp", &rnd1, &rnd2, &out, srtp_key_len * 2 + srtp_salt_len * 2)) {
+		if(!dtls_srtp_keys_block(&secret, "EXTRACTOR-dtls_srtp", &rnd1, &rnd2, &out, srtp_key_len * 2 + srtp_salt_len * 2,
+					 handshake_data.dtls_version, handshake_data.tls_cipher_suite)) {
+			++keys_block_attempts;
 			if(sverb.dtls && ssl_sessionkey_enable()) {
 				log_str += "; dtls_srtp_keys_block failed";
 				ssl_sessionkey_log(log_str);
@@ -289,7 +317,7 @@ void cDtlsLink::init() {
 	master_secret_length = 0;
 	keys_block_attempts = 0;
 	max_keys_block_attempts = 20;
-	last_time_us = 0;
+	last_time_s = 0;
 }
 
 void cDtlsLink::setClientRandom(u_char *client_random, u_int64_t time_us) {
@@ -299,7 +327,14 @@ void cDtlsLink::setClientRandom(u_char *client_random, u_int64_t time_us) {
 	} else if(memcmp(handshake_data.client_random, client_random, DTLS_RANDOM_SIZE)) {
 		memcpy(handshake_data.client_random, client_random, DTLS_RANDOM_SIZE);
 		handshake_data.client_random_at_us = time_us;
+		if(handshake_data.server_random_at_us < time_us) {
+			handshake_data.server_random_at_us = 0;
+			handshake_data.dtls_version = 0;
+			handshake_data.tls_cipher_suite = 0;
+		}
+		handshake_data.cipher_types.clear();
 		master_secret_length = 0;
+		keys_block_attempts = 0;
 	}
 }
 
@@ -311,6 +346,7 @@ void cDtlsLink::setServerRandom(u_char *server_random, u_int64_t time_us) {
 		memcpy(handshake_data.server_random, server_random, DTLS_RANDOM_SIZE);
 		handshake_data.server_random_at_us = time_us;
 		master_secret_length = 0;
+		keys_block_attempts = 0;
 	}
 }
 
@@ -333,11 +369,14 @@ cDtls::cDtls() {
 	_sync = 0;
 	last_cleanup_at_s = 0;
 	cleanup_interval_s = 120;
-	link_expiration_s = 30;
+	link_expiration_s = 60;
 }
 
 cDtls::~cDtls() {
 	for(list<cDtlsLink*>::iterator iter = links.begin(); iter != links.end(); iter++) {
+		if(!need_lock && (*iter)->handshake_data.client_random_at_us) {
+			erase_client_random((*iter)->handshake_data.client_random);
+		}
 		delete *iter;
 	}
 }
@@ -350,28 +389,28 @@ bool cDtls::processHandshake(vmIP src_ip, vmPort src_port,
 			     vmIP dst_ip, vmPort dst_port,
 			     u_char *data, unsigned data_len,
 			     u_int64_t time_us) {
-	if(data[0] != DTLS_CONTENT_TYPE_HANDSHAKE) {
-		return(false);
-	}
-	if(data_len < sizeof(cDtlsLink::sHeader)) {
+	if(!data || data_len < sizeof(cDtlsLink::sHeader) || data[0] != DTLS_CONTENT_TYPE_HANDSHAKE) {
 		return(false);
 	}
 	unsigned offset = 0;
 	while(offset < data_len - sizeof(cDtlsLink::sHeader)) {
 		cDtlsLink::sHeader *header = (cDtlsLink::sHeader*)(data + offset);
-		if(!header->length_() || header->length_() > data_len - offset) {
+		if(!header->length_() || header->length_() > data_len - offset - sizeof(cDtlsLink::sHeader)) {
 			return(false);
 		}
-		if(header->content_type == DTLS_CONTENT_TYPE_HANDSHAKE && header->length_() >= sizeof(cDtlsLink::sHeaderHandshake)) {
+		if(header->content_type == DTLS_CONTENT_TYPE_HANDSHAKE && header->epoch == 0 && header->length_() >= sizeof(cDtlsLink::sHeaderHandshake)) {
 			u_char *hs_begin = data + offset + sizeof(cDtlsLink::sHeader);
 			unsigned hs_len = header->length_();
 			unsigned hs_offset = 0;
 			while(hs_offset < hs_len - sizeof(cDtlsLink::sHeaderHandshake)) {
 				cDtlsLink::sHeaderHandshake *hs_header = (cDtlsLink::sHeaderHandshake*)(hs_begin + hs_offset);
-				if(hs_header->content_length() > hs_len - hs_offset) {
+				if(hs_header->content_length() > hs_len - hs_offset - sizeof(cDtlsLink::sHeaderHandshake) ||
+				   hs_header->fragment_length_() > hs_header->length_() ||
+				   hs_header->fragment_offset_() > hs_header->length_() - hs_header->fragment_length_()) {
 					return(false);
 				}
-				if(hs_header->handshake_type == DTLS_HANDSHAKE_TYPE_CLIENT_HELLO) {
+				if(hs_header->handshake_type == DTLS_HANDSHAKE_TYPE_CLIENT_HELLO &&
+				   hs_header->length_() + sizeof(cDtlsLink::sHeaderHandshake) >= sizeof(cDtlsLink::sHeaderHandshakeHello)) {
 					lock();
 					cDtlsLink *link = NULL;
 					cDtlsLink::sDtlsLinkId linkId(dst_ip, dst_port, src_ip, src_port);
@@ -380,9 +419,9 @@ bool cDtls::processHandshake(vmIP src_ip, vmPort src_port,
 					map<cDtlsLink::sDtlsLinkId, cDtlsLink*>::iterator link_iter = links_by_link_id.find(linkId);
 					if(link_iter != links_by_link_id.end()) {
 						link = link_iter->second;
-					} else {
+					} else if(opt_ssl_dtls_find_by_server_side) {
 						map<cDtlsLink::sDtlsServerId, cDtlsLink*>::iterator link_iter = links_by_server_id.find(serverId);
-						if(link_iter != links_by_server_id.end()) {
+						if(link_iter != links_by_server_id.end() && !link_iter->second->handshake_data.client_random_at_us) {
 							link = link_iter->second;
 						} 
 					}
@@ -398,7 +437,8 @@ bool cDtls::processHandshake(vmIP src_ip, vmPort src_port,
 						last_client_random_at_us = link->handshake_data.client_random_at_us;
 					}
 					unlock();
-				} else if(hs_header->handshake_type == DTLS_HANDSHAKE_TYPE_SERVER_HELLO) {
+				} else if(hs_header->handshake_type == DTLS_HANDSHAKE_TYPE_SERVER_HELLO &&
+					  hs_header->length_() + sizeof(cDtlsLink::sHeaderHandshake) >= sizeof(cDtlsLink::sHeaderHandshakeHello)) {
 					lock();
 					cDtlsLink *link = NULL;
 					cDtlsLink::sDtlsLinkId linkId(src_ip, src_port, dst_ip, dst_port);
@@ -407,9 +447,9 @@ bool cDtls::processHandshake(vmIP src_ip, vmPort src_port,
 					map<cDtlsLink::sDtlsLinkId, cDtlsLink*>::iterator link_iter = links_by_link_id.find(linkId);
 					if(link_iter != links_by_link_id.end()) {
 						link = link_iter->second;
-					} else {
+					} else if(opt_ssl_dtls_find_by_server_side) {
 						map<cDtlsLink::sDtlsServerId, cDtlsLink*>::iterator link_iter = links_by_server_id.find(serverId);
-						if(link_iter != links_by_server_id.end()) {
+						if(link_iter != links_by_server_id.end() && !link_iter->second->handshake_data.server_random_at_us) {
 							link = link_iter->second;
 						}
 					}
@@ -552,14 +592,14 @@ bool cDtls::getHandshakeData(vmIP server_ip, vmPort server_port,
 	return(rslt);
 }
 
-void cDtls::cleanup() {
+void cDtls::cleanup(bool all) {
 	u_int32_t time_s = getTimeS_rdtsc();
-	if(last_cleanup_at_s + cleanup_interval_s < time_s) {
+	if(!all && last_cleanup_at_s + cleanup_interval_s > time_s) {
 		return;
 	}
 	lock();
 	for(list<cDtlsLink*>::iterator iter = links.begin(); iter != links.end(); ) {
-		if((*iter)->last_time_us + link_expiration_s < time_s) {
+		if(all || (*iter)->last_time_s + link_expiration_s < time_s) {
 			cDtlsLink *link = *iter;
 			cDtlsLink::sDtlsLinkId linkId(link);
 			cDtlsLink::sDtlsServerId serverId(link);
@@ -582,7 +622,10 @@ void cDtls::cleanup() {
 			iter++;
 		}
 	}
-	last_cleanup_at_s = time_s;
+	last_cleanup_at_s = all ? 0 : time_s;
+	if(all) {
+		last_client_random_at_us = 0;
+	}
 	unlock();
 }
 
@@ -599,25 +642,14 @@ void cDtls::unlock() {
 }
 
 
-#if defined(HAVE_OPENSSL101) and defined(HAVE_LIBGCRYPT)
+#if defined(HAVE_OPENSSL101)
 
-#include <gcrypt.h>
-
-#define DIGEST_MAX_SIZE 48
-
-
-static bool gcry_read(gcry_md_hd_t* md, u_char *data, unsigned *datalen) {
-	int algo = gcry_md_get_algo (*(md));
-	unsigned len  = gcry_md_get_algo_dlen(algo);
-	if(len > *datalen) {
-		return(false);
-	}
-	memcpy(data, gcry_md_read(*(md), algo), len);
-	*datalen = len;
-	return(true);
+#include <openssl/hmac.h>
+extern "C" {
+#include "dssl/ciphersuites.h"
 }
 
-static bool tls_hash(SimpleBuffer *secret, SimpleBuffer *seed, int md, SimpleBuffer *out, unsigned out_len) {
+static bool tls_hash(SimpleBuffer *secret, SimpleBuffer *seed, const EVP_MD *md, SimpleBuffer *out, unsigned out_len) {
 	/* RFC 2246 5. HMAC and the pseudorandom function
 	 * '+' denotes concatenation.
 	 * P_hash(secret, seed) = HMAC_hash(secret, A(1) + seed) +
@@ -625,54 +657,31 @@ static bool tls_hash(SimpleBuffer *secret, SimpleBuffer *seed, int md, SimpleBuf
 	 * A(0) = seed
 	 * A(i) = HMAC_hash(secret, A(i - 1))
 	 */
-	u_char *ptr;
-	unsigned left, tocpy;
-	u_char *A;
-	u_char _A[DIGEST_MAX_SIZE], tmp[DIGEST_MAX_SIZE];
-	unsigned A_l, tmp_l;
-	gcry_md_hd_t  hm;
-
-	ptr  = out->data();
-	left = out_len;
-
-	//ssl_print_string("tls_hash: hash secret", secret);
-	//ssl_print_string("tls_hash: hash seed", seed);
-	/* A(0) = seed */
-	A = seed->data();
-	A_l = seed->data_capacity();
+	u_char *ptr = out->data();
+	unsigned left = out_len;
+	unsigned seed_len = seed->data_capacity();
+	u_char *A = seed->data();
+	unsigned A_l = seed_len;
+	u_char _A[EVP_MAX_MD_SIZE], tmp[EVP_MAX_MD_SIZE];
+	unsigned tmp_l;
+	SimpleBuffer a_seed;
+	a_seed.set_data_capacity(EVP_MAX_MD_SIZE + seed_len);
 
 	while (left) {
 		/* A(i) = HMAC_hash(secret, A(i-1)) */
-		
-		if(gcry_md_open(&hm, md, GCRY_MD_FLAG_HMAC)) {
-			return(false);
-		}
-		gcry_md_setkey(hm, secret->data(), secret->data_len());
-		gcry_md_write(hm, A, A_l);
-		A_l = sizeof(_A); /* upper bound len for hash output */
-		bool read_rslt = gcry_read(&hm, _A, &A_l);
-		gcry_md_close(hm);
-		if(!read_rslt) {
+		if(!HMAC(md, secret->data(), secret->data_len(), A, A_l, _A, &A_l)) {
 			return(false);
 		}
 		A = _A;
 
 		/* HMAC_hash(secret, A(i) + seed) */
-		if(gcry_md_open(&hm, md, GCRY_MD_FLAG_HMAC)) {
-			return(false);
-		}
-		gcry_md_setkey(hm, secret->data(), secret->data_len());
-		gcry_md_write(hm, A, A_l);
-		gcry_md_write(hm, seed->data(), seed->data_capacity());
-		tmp_l = sizeof(tmp); /* upper bound len for hash output */
-		read_rslt = gcry_read(&hm, tmp, &tmp_l);
-		gcry_md_close(hm);
-		if(!read_rslt) {
+		memcpy(a_seed.data(), A, A_l);
+		memcpy(a_seed.data() + A_l, seed->data(), seed_len);
+		if(!HMAC(md, secret->data(), secret->data_len(), a_seed.data(), A_l + seed_len, tmp, &tmp_l)) {
 			return(false);
 		}
 
-		/* ssl_hmac_final puts the actual digest output size in tmp_l */
-		tocpy = min(left, tmp_l);
+		unsigned tocpy = min(left, tmp_l);
 		memcpy(ptr, tmp, tocpy);
 		ptr += tocpy;
 		left -= tocpy;
@@ -680,10 +689,11 @@ static bool tls_hash(SimpleBuffer *secret, SimpleBuffer *seed, int md, SimpleBuf
 	return(true);
 }
 
-#endif //defined(HAVE_OPENSSL101) and defined(HAVE_LIBGCRYPT)
+#endif //defined(HAVE_OPENSSL101)
 
-static bool dtls_srtp_keys_block(SimpleBuffer *secret, const char *label, SimpleBuffer* rnd1, SimpleBuffer* rnd2, SimpleBuffer* out, unsigned out_len) {
-	#if defined(HAVE_OPENSSL101) and defined(HAVE_LIBGCRYPT)
+static bool dtls_srtp_keys_block(SimpleBuffer *secret, const char *label, SimpleBuffer* rnd1, SimpleBuffer* rnd2, SimpleBuffer* out, unsigned out_len,
+				 u_int16_t dtls_version, u_int16_t tls_cipher_suite) {
+	#if defined(HAVE_OPENSSL101)
 	out->set_data_capacity(out_len);
 	size_t label_len = strlen(label);
 	SimpleBuffer label_seed;
@@ -699,7 +709,30 @@ static bool dtls_srtp_keys_block(SimpleBuffer *secret, const char *label, Simple
 		log_str += hexdump_to_string(label_seed.data(), label_seed.data_capacity());
 		ssl_sessionkey_log(log_str);
 	}
-	return(tls_hash(secret, &label_seed, GCRY_MD_SHA256, out, out_len));
+	if(dtls_version == 0xFEFF || dtls_version == 0x0100) {
+		unsigned s_l = secret->data_len() / 2 + secret->data_len() % 2;
+		SimpleBuffer s1, s2, md5_out, sha_out;
+		s1.set(secret->data(), s_l);
+		s2.set(secret->data() + (secret->data_len() - s_l), s_l);
+		md5_out.set_data_capacity(out_len);
+		sha_out.set_data_capacity(out_len);
+		if(!tls_hash(&s1, &label_seed, EVP_md5(), &md5_out, out_len) ||
+		   !tls_hash(&s2, &label_seed, EVP_sha1(), &sha_out, out_len)) {
+			return(false);
+		}
+		for(unsigned i = 0; i < out_len; i++) {
+			out->data()[i] = md5_out.data()[i] ^ sha_out.data()[i];
+		}
+		return(true);
+	}
+	const EVP_MD *md = EVP_sha256();
+	if(tls_cipher_suite) {
+		DSSL_CipherSuite *cs = DSSL_GetSSL3CipherSuite(tls_cipher_suite);
+		if(cs && cs->digest && !strcmp(cs->digest, LN_sha384)) {
+			md = EVP_sha384();
+		}
+	}
+	return(tls_hash(secret, &label_seed, md, out, out_len));
 	#else
 	return(false);
 	#endif

@@ -397,6 +397,8 @@ struct ip_port_call_info {
 	ip_port_call_info() {
 		srtp = false;
 		srtp_crypto_config_list = NULL;
+		srtp_crypto_config_count = 0;
+		_srtp_crypto_config_sync = 0;
 		srtp_fingerprint = NULL;
 		canceled = false;
 		skip_close_check_due_to_reverse_direction = false;
@@ -410,7 +412,7 @@ struct ip_port_call_info {
 			delete srtp_fingerprint;
 		}
 	}
-	void clear() {
+	bool clear() {
 		addr.clear();
 		type_addr = 0;
 		port.clear();
@@ -418,10 +420,20 @@ struct ip_port_call_info {
 		sessid.clear();
 		sdp_label.clear();
 		srtp = false;
-		if(srtp_fingerprint) {
-			delete srtp_fingerprint;
-			srtp_fingerprint = NULL;
+		srtp_crypto_config_lock();
+		bool cleared_srtp_crypto_config = false;
+		if(srtp_crypto_config_list) {
+			delete srtp_crypto_config_list;
+			srtp_crypto_config_list = NULL;
+			cleared_srtp_crypto_config = true;
 		}
+		VM_ATOMIC_STORE_RELEASE(srtp_crypto_config_count, 0);
+		if(srtp_fingerprint) {
+			string *tmp_fingerprint = srtp_fingerprint;
+			srtp_fingerprint = NULL;
+			delete tmp_fingerprint;
+		}
+		srtp_crypto_config_unlock();
 		to.clear();
 		to_uri.clear();
 		domain_to.clear();
@@ -440,18 +452,23 @@ struct ip_port_call_info {
 		}
 		canceled = false;
 		skip_close_check_due_to_reverse_direction = false;
+		return(cleared_srtp_crypto_config);
 	}
 	void setSrtp() {
 		srtp = true;
 	}
-	void setSrtpCryptoConfig(list<srtp_crypto_config> *srtp_crypto_config_list, u_int64_t from_time_us) {
+	bool setSrtpCryptoConfig(list<srtp_crypto_config> *srtp_crypto_config_list, u_int64_t from_time_us) {
+		bool added = false;
 		if(srtp_crypto_config_list && srtp_crypto_config_list->size()) {
+			srtp_crypto_config_lock();
 			if(!this->srtp_crypto_config_list) {
-				this->srtp_crypto_config_list = new FILE_LINE(0) list<srtp_crypto_config>;
+				list<srtp_crypto_config> *new_list = new FILE_LINE(0) list<srtp_crypto_config>;
 				for(list<srtp_crypto_config>::iterator iter = srtp_crypto_config_list->begin(); iter != srtp_crypto_config_list->end(); iter++) {
 					iter->from_time_us = from_time_us;
-					this->srtp_crypto_config_list->push_back(*iter);
+					new_list->push_back(*iter);
 				}
+				VM_ATOMIC_STORE_RELEASE(this->srtp_crypto_config_list, new_list);
+				added = true;
 			} else {
 				for(list<srtp_crypto_config>::iterator iter = srtp_crypto_config_list->begin(); iter != srtp_crypto_config_list->end(); iter++) {
 					bool exists = false;
@@ -464,10 +481,20 @@ struct ip_port_call_info {
 					if(!exists) {
 						iter->from_time_us = from_time_us;
 						this->srtp_crypto_config_list->push_back(*iter);
+						added = true;
 					}
 				}
 			}
+			VM_ATOMIC_STORE_RELEASE(this->srtp_crypto_config_count, (unsigned)this->srtp_crypto_config_list->size());
+			srtp_crypto_config_unlock();
 		}
+		return(added);
+	}
+	void srtp_crypto_config_lock() {
+		__SYNC_LOCK(_srtp_crypto_config_sync);
+	}
+	void srtp_crypto_config_unlock() {
+		__SYNC_UNLOCK(_srtp_crypto_config_sync);
 	}
 	void setSrtpFingerprint(string *srtp_fingerprint) {
 		if(srtp_fingerprint) {
@@ -491,6 +518,8 @@ struct ip_port_call_info {
 	string sdp_label;
 	bool srtp;
 	list<srtp_crypto_config> *srtp_crypto_config_list;
+	volatile unsigned srtp_crypto_config_count;
+	volatile int _srtp_crypto_config_sync;
 	string *srtp_fingerprint;
 	string to;
 	string to_uri;
@@ -1186,6 +1215,7 @@ public:
 	ip_port_call_info ip_port[MAX_IP_PER_CALL];
 	int ipport_n;
 	bool logged_max_ip_per_call;
+	volatile unsigned srtp_crypto_config_version;
 
 	volatile int end_call_hash_removed;
 	

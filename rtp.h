@@ -573,6 +573,7 @@ private:
 			probably_unencrypted_payload = false;
 			decrypt_local = false;
 			tag_verified = false;
+			last_pkt_decrypted = false;
 			decrypt_index_call_ip_port = -1;
 			decrypt_rtp_attempt[0] = 0;
 			decrypt_rtp_attempt[1] = 0;
@@ -585,6 +586,7 @@ private:
 		bool probably_unencrypted_payload;
 		bool decrypt_local;
 		bool tag_verified;
+		bool last_pkt_decrypted;
 		int decrypt_index_call_ip_port;
 		unsigned decrypt_rtp_attempt[2];
 		unsigned decrypt_ok;
@@ -1041,14 +1043,15 @@ public:
 	 *
 	 * @return number of bytes of payload
 	*/
-	const int get_payload_len();
-	inline const int get_payload_len_fast() {
+	const int get_payload_len(bool skip_padding = false);
+	inline const int get_payload_len_fast(bool skip_padding = false) {
 		if(if_likely(pkt.data[0] == 0x80)) {
 			pkt.payload_data = pkt.data + sizeof(RTPFixedHeader);
 			pkt.payload_len = pkt.len - sizeof(RTPFixedHeader);
+			pkt.padding_len = 0;
 			return pkt.payload_len;
 		}
-		return get_payload_len();
+		return get_payload_len(skip_padding);
 	}
 
 	 /**

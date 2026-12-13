@@ -593,7 +593,7 @@ public:
 		~batch_packet_s_process() {
 			for(unsigned i = 0; i < count; i++) {
 				if(batch[i]) {
-					PreProcessPacket::destroy_packet(batch[i]);
+					PreProcessPacket::packetS_destroy(batch[i], true);
 					batch[i] = NULL;
 				}
 			}
@@ -621,7 +621,7 @@ public:
 		inline ~batch_packet_s_time() {
 			for(unsigned i = count_processed; i < count; i++) {
 				if(batch[i]) {
-					PreProcessPacket::destroy_packet(batch[i]);
+					PreProcessPacket::packetS_destroy(batch[i], true);
 					batch[i] = NULL;
 				}
 			}
@@ -1428,46 +1428,7 @@ public:
 		++allocCountersPerThread[alloc_slot].alloc;
 		return(packetS);
 	}
-	static inline void destroy_packet(packet_s *p) {
-		if(!p) {
-			return;
-		}
-		if(p->__type >= _t_packet_s_process_0) {
-			packet_s_process_0 *p0 = (packet_s_process_0*)p;
-			if(p0->insert_packets) {
-				list<packet_s_process_0*> *insert_packets = (list<packet_s_process_0*>*)p0->insert_packets;
-				for(list<packet_s_process_0*>::iterator iter = insert_packets->begin(); iter != insert_packets->end(); iter++) {
-					destroy_packet(*iter);
-				}
-			}
-			if(p0->is_use_reuse_counter()) {
-				bool enable = false;
-				p0->reuse_counter_lock();
-				p0->reuse_counter_dec();
-				enable = p0->reuse_counter_c == 0;
-				if(enable) {
-					p0->use_reuse_counter = 0;
-				}
-				p0->reuse_counter_unlock();
-				if(!enable) {
-					return;
-				}
-			}
-		}
-		p->blockstore_unlock();
-		p->packetdelete();
-		if(p->__type == _t_packet_s_process) {
-			((packet_s_process*)p)->term();
-			delete (packet_s_process*)p;
-		} else if(p->__type == _t_packet_s_process_0) {
-			((packet_s_process_0*)p)->term();
-			packet_s_process_0::free((packet_s_process_0*)p);
-		} else if(p->__type == _t_packet_s_stack) {
-			((packet_s_stack*)p)->term();
-			delete (packet_s_stack*)p;
-		}
-	}
-	inline bool check_enable_destroy(packet_s_process_0 *packetS) {
+	static inline bool check_enable_destroy(packet_s_process_0 *packetS) {
 		if(packetS->is_use_reuse_counter()) {
 			bool enable = false;
 			packetS->reuse_counter_lock();
@@ -1484,17 +1445,22 @@ public:
 	inline bool check_enable_push_to_stack(packet_s_process_0 *packetS) {
 		return(check_enable_destroy(packetS));
 	}
-	inline void packetS_destroy(packet_s *packetS) {
-		extern PreProcessPacket *preProcessPacket[PreProcessPacket::ppt_end_base];
+	static inline void packetS_destroy(packet_s *packetS, bool with_insert_packets = false) {
+		if(!packetS) {
+			return;
+		}
 		if(packetS->__type == _t_packet_s_process) {
-			preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_process**)&packetS);
+			packetS_destroy((packet_s_process**)&packetS, with_insert_packets);
 		} else if(packetS->__type == _t_packet_s_process_0) {
-			preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_process_0**)&packetS);
+			packetS_destroy((packet_s_process_0**)&packetS, with_insert_packets);
 		} else if(packetS->__type == _t_packet_s_stack) {
-			preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_stack**)&packetS);
+			packetS_destroy((packet_s_stack**)&packetS);
 		}
 	}
-	inline void packetS_destroy(packet_s_process **packetS) {
+	static inline void packetS_destroy(packet_s_process **packetS, bool with_insert_packets = false) {
+		if(with_insert_packets) {
+			destroy_insert_packets(*packetS);
+		}
 		if(!check_enable_destroy(*packetS)) {
 			return;
 		}
@@ -1504,7 +1470,10 @@ public:
 		delete *packetS;
 		*packetS = NULL;
 	}
-	inline void packetS_destroy(packet_s_process_0 **packetS) {
+	static inline void packetS_destroy(packet_s_process_0 **packetS, bool with_insert_packets = false) {
+		if(with_insert_packets) {
+			destroy_insert_packets(*packetS);
+		}
 		if(!check_enable_destroy(*packetS)) {
 			return;
 		}
@@ -1519,7 +1488,7 @@ public:
 		}
 		*packetS = NULL;
 	}
-	inline void packetS_destroy(packet_s_stack **packetS) {
+	static inline void packetS_destroy(packet_s_stack **packetS) {
 		(*packetS)->blockstore_unlock();
 		(*packetS)->packetdelete();
 		(*packetS)->term();
@@ -1527,6 +1496,14 @@ public:
 		*packetS = NULL;
 	}
 	void _packetS_destroy(packet_s_process_0 *packetS);
+	static inline void destroy_insert_packets(packet_s_process_0 *packetS) {
+		if(packetS->insert_packets) {
+			list<packet_s_process_0*> *insert_packets = (list<packet_s_process_0*>*)packetS->insert_packets;
+			for(list<packet_s_process_0*>::iterator iter = insert_packets->begin(); iter != insert_packets->end(); iter++) {
+				packetS_destroy((packet_s*)*iter, true);
+			}
+		}
+	}
 	inline void packetS_push_to_stack(packet_s_process **packetS, u_int16_t queue_index, sBatchBlockUnlock *batch_unlock = NULL) {
 		if(!opt_preprocess_packet_stack) {
 			this->packetS_destroy(packetS);
@@ -2315,36 +2292,33 @@ inline packet_s_stack *PACKET_S_PROCESS_OTHER_POP_FROM_STACK() {
 	return(preProcessPacket[PreProcessPacket::ppt_detach]->packetS_other_pop_from_stack(0));
 }
 
-inline void PACKET_S_PROCESS_DESTROY(packet_s_process_0 **packet) {
-	extern PreProcessPacket *preProcessPacket[PreProcessPacket::ppt_end_base];
+inline void PACKET_S_PROCESS_DESTROY(packet_s_process_0 **packet, bool with_insert_packets = false) {
 	if((*packet)->__type == _t_packet_s_process_0) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy(packet);
+		PreProcessPacket::packetS_destroy(packet, with_insert_packets);
 	} else if((*packet)->__type == _t_packet_s_process) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_process**)packet);
+		PreProcessPacket::packetS_destroy((packet_s_process**)packet, with_insert_packets);
 	} else if((*packet)->__type == _t_packet_s_stack) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_stack**)packet);
+		PreProcessPacket::packetS_destroy((packet_s_stack**)packet);
 	}
 }
 
-inline void PACKET_S_PROCESS_DESTROY(packet_s_process **packet) {
-	extern PreProcessPacket *preProcessPacket[PreProcessPacket::ppt_end_base];
+inline void PACKET_S_PROCESS_DESTROY(packet_s_process **packet, bool with_insert_packets = false) {
 	if((*packet)->__type == _t_packet_s_process) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy(packet);
+		PreProcessPacket::packetS_destroy(packet, with_insert_packets);
 	} else if((*packet)->__type == _t_packet_s_process_0) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_process_0**)packet);
+		PreProcessPacket::packetS_destroy((packet_s_process_0**)packet, with_insert_packets);
 	} else if((*packet)->__type == _t_packet_s_stack) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_stack**)packet);
+		PreProcessPacket::packetS_destroy((packet_s_stack**)packet);
 	}
 }
 
 inline void PACKET_S_PROCESS_DESTROY(packet_s_stack **packet) {
-	extern PreProcessPacket *preProcessPacket[PreProcessPacket::ppt_end_base];
 	if((*packet)->__type == _t_packet_s_stack) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy(packet);
+		PreProcessPacket::packetS_destroy(packet);
 	} else if((*packet)->__type == _t_packet_s_process) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_process**)packet);
+		PreProcessPacket::packetS_destroy((packet_s_process**)packet);
 	} else if((*packet)->__type == _t_packet_s_process_0) {
-		preProcessPacket[PreProcessPacket::ppt_detach]->packetS_destroy((packet_s_process_0**)packet);
+		PreProcessPacket::packetS_destroy((packet_s_process_0**)packet);
 	}
 }
 
@@ -2401,7 +2375,7 @@ public:
 		~batch_packet_s_process() {
 			for(unsigned i = 0; i < count; i++) {
 				if(batch[i]) {
-					PreProcessPacket::destroy_packet(batch[i]);
+					PreProcessPacket::packetS_destroy(batch[i], true);
 					batch[i] = NULL;
 				}
 			}
@@ -2476,7 +2450,9 @@ public:
 		}
 		#endif
 		if(is_terminating() || this->term_processRtp) {
-			PACKET_S_PROCESS_DESTROY(&packetS);
+			if(packetS) {
+				PACKET_S_PROCESS_DESTROY(&packetS, true);
+			}
 			return;
 		}
 		if(!packetS) {
