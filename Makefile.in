@@ -83,7 +83,9 @@ GLIBLIBSTATIC =$(shell pkg-config --libs --static glib-2.0)
 GLIBLIBPATH =$(shell pkg-config --libs-only-L glib-2.0)
 CURLCFLAGS =@CURLCFLAGS@
 CURLLIB =@CURLLIB@
-CURLLIBSTATIC =@CURLLIBSTATIC@
+CURLLIBSTATIC_BASE =@CURLLIBSTATIC@
+CURLLIBSTATIC_GNUTLS =$(shell pkg-config --libs --static gnutls 2>/dev/null)
+CURLLIBSTATIC =$(CURLLIBSTATIC_BASE) $(if $(findstring -lgnutls,$(CURLLIBSTATIC_BASE)),$(CURLLIBSTATIC_GNUTLS) $(CURLLIBSTATIC_GNUTLS))
 PCAPLIBSTATIC =$(shell pkg-config --libs --static libpcap)
 
 LIBLAME=@LIBLAME@
