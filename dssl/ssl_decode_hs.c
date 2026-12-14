@@ -79,8 +79,9 @@ static int ssl3_decode_client_hello( DSSL_Session* sess, u_char* data, uint32_t 
 	int t_len = 0;
 
 	/* record the handshake start time */
-	sess->handshake_start = sess->last_packet->pcap_header.ts;
+	if( sess->last_packet ) sess->handshake_start = sess->last_packet->pcap_header.ts;
 
+	if( len < 2 ) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 	if( data[0] != 3 || data[1] > 3) return NM_ERROR( DSSL_E_SSL_UNKNOWN_VERSION );
 
 	/* 2 bytes client version */
@@ -97,7 +98,7 @@ static int ssl3_decode_client_hello( DSSL_Session* sess, u_char* data, uint32_t 
 	data+= 32;
 	DEBUG_TRACE_BUF("client_random", sess->client_random, 32);
 	
-	if( !sess->ssl_si->pkeys && sess->get_keys_fce )
+	if( (!sess->ssl_si || !sess->ssl_si->pkeys) && sess->get_keys_fce )
 	{
 		sess->get_keys_fce(sess->client_random, NULL, 0, &sess->get_keys_rslt_data, sess);
 		if(sess->get_keys_rslt_data.set && sess->version != TLS1_3_VERSION && isSetKey(&sess->get_keys_rslt_data.client_random)) 
@@ -107,14 +108,16 @@ static int ssl3_decode_client_hello( DSSL_Session* sess, u_char* data, uint32_t 
 	}
 
 	/* check session ID length */
+	if( data >= org_data + len ) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 	if( data[0] > 32 ) return NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
 
 	if( data[0] > 0 )
 	{
 		/* Session ID set */
-		if( data + data[0] > org_data + len ) 
+		if( data + data[0] + 1 > org_data + len ) 
 			return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 
+		memset( sess->session_id, 0, sizeof( sess->session_id ) );
 		memcpy( sess->session_id, data+1, data[0] );
 		sess->flags |= SSF_CLIENT_SESSION_ID_SET;
 
@@ -128,8 +131,9 @@ static int ssl3_decode_client_hello( DSSL_Session* sess, u_char* data, uint32_t 
 	}
 
 	/* Cypher Suites */
-	if(data + 1 >= org_data + len) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+	if(data + 2 > org_data + len) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 	t_len = MAKE_UINT16(data[0], data[1]) + 2; /* cypher suites + cypher sute length size */
+	if(data + t_len > org_data + len) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 
 	data += t_len; /* skip cypher suites */
 
@@ -151,11 +155,13 @@ static int ssl3_decode_client_hello( DSSL_Session* sess, u_char* data, uint32_t 
 	t_len = MAKE_UINT16(data[0], data[1]);
 
 	data += 2; /* positon at the beginning of the first extension record, if any*/
+	if(data + t_len > org_data + len) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 
 	while(t_len >= 4)
 	{
 		int ext_type = MAKE_UINT16(data[0], data[1]); /* extension type */
 		int ext_len = MAKE_UINT16(data[2], data[3]);
+		if(ext_len + 4 > t_len) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 		#ifdef NM_TRACE_SSL_HANDSHAKE
 			DEBUG_TRACE2( "\nSSL extension: %s len: %d", SSL3_ExtensionTypeToString( ext_type ), ext_len );
 		#endif
@@ -166,9 +172,15 @@ static int ssl3_decode_client_hello( DSSL_Session* sess, u_char* data, uint32_t 
 			/* non empty ticket passed, store it */
 			if(ext_len > 0)
 			{
-				sess->flags |= SSF_TLS_SESSION_TICKET_SET;
+				if(sess->session_ticket)
+				{
+					free(sess->session_ticket);
+					sess->session_ticket = NULL;
+					sess->session_ticket_len = 0;
+				}
 				sess->session_ticket = (u_char*) malloc(ext_len);
 				if(sess->session_ticket == NULL) return NM_ERROR(DSSL_E_OUT_OF_MEMORY);
+				sess->flags |= SSF_TLS_SESSION_TICKET_SET;
 				memcpy(sess->session_ticket, data+4, ext_len);
 				sess->session_ticket_len = ext_len;
 			}
@@ -178,12 +190,11 @@ static int ssl3_decode_client_hello( DSSL_Session* sess, u_char* data, uint32_t 
 		}
 
 		data += ext_len + 4;
-		if(data > org_data + len) return NM_ERROR(DSSL_E_SSL_INVALID_RECORD_LENGTH);
 		t_len -= ext_len + 4;
 	}
 	
 	if( !sess->get_keys_rslt_data.set && 
-	    !sess->ssl_si->pkeys && sess->get_keys_fce && 
+	    (!sess->ssl_si || !sess->ssl_si->pkeys) && sess->get_keys_fce && 
 	    sess->session_ticket && sess->session_ticket_len)
 	{
 		sess->get_keys_fce(NULL, sess->session_ticket, sess->session_ticket_len, &sess->get_keys_rslt_data, sess);
@@ -204,8 +215,8 @@ static int ssl3_decode_server_hello( dssl_decoder_stack* stack, DSSL_Session* se
 	uint16_t session_id_len = 0;
 	int session_id_match = 0;
 
-	if( data[0] != 3 || data[1] > 3) return NM_ERROR( DSSL_E_SSL_UNKNOWN_VERSION );
 	if( len < SSL3_SERVER_HELLO_MIN_LEN ) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+	if( data[0] != 3 || data[1] > 3) return NM_ERROR( DSSL_E_SSL_UNKNOWN_VERSION );
 
 	/* Server Version */
 	server_version = MAKE_UINT16( data[0], data[1] );
@@ -237,18 +248,28 @@ static int ssl3_decode_server_hello( dssl_decoder_stack* stack, DSSL_Session* se
 			return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 		}
 
-		if( sess->flags & SSF_CLIENT_SESSION_ID_SET 
-			&& memcmp( sess->session_id, data, session_id_len ) == 0 )
 		{
-			session_id_match = 1;
-		}
-		else
-		{
-			sess->flags &= ~SSF_CLIENT_SESSION_ID_SET;
-			memcpy( sess->session_id, data, session_id_len );
+			u_char srv_sid[DSSL_SESSION_ID_SIZE];
+			memset( srv_sid, 0, sizeof( srv_sid ) );
+			memcpy( srv_sid, data, session_id_len );
+			if( (sess->flags & SSF_CLIENT_SESSION_ID_SET)
+				&& memcmp( sess->session_id, srv_sid, sizeof( sess->session_id ) ) == 0 )
+			{
+				session_id_match = 1;
+			}
+			else
+			{
+				sess->flags &= ~SSF_CLIENT_SESSION_ID_SET;
+				memcpy( sess->session_id, srv_sid, sizeof( sess->session_id ) );
+			}
 		}
 
 		data += session_id_len;
+	}
+	else
+	{
+		sess->flags &= ~SSF_CLIENT_SESSION_ID_SET;
+		memset( sess->session_id, 0, sizeof( sess->session_id ) );
 	}
 
 	/* Cipher Suite and Compression */
@@ -261,7 +282,7 @@ static int ssl3_decode_server_hello( dssl_decoder_stack* stack, DSSL_Session* se
 	sess->compression_method = data[2];
 
 	data += 3;
-	sess->flags &= ~SSF_TLS_SERVER_SESSION_TICKET; /* clear server side TLS Session Ticket flag */
+	sess->flags &= ~(SSF_TLS_SERVER_SESSION_TICKET | SSF_TLS_SERVER_EXTENDED_MASTER_SECRET); /* clear server side TLS Session Ticket / EMS flags */
 	/* Process SSL Extensions, if present */
 	if(IS_ENOUGH_LENGTH( org_data, len, data, 2 )) 
 	{
@@ -275,6 +296,7 @@ static int ssl3_decode_server_hello( dssl_decoder_stack* stack, DSSL_Session* se
 		{
 			int ext_type = MAKE_UINT16(data[0], data[1]); /* extension type */
 			int ext_len = MAKE_UINT16(data[2], data[3]);
+			if(ext_len + 4 > t_len) return NM_ERROR(DSSL_E_SSL_INVALID_RECORD_LENGTH);
 			#ifdef NM_TRACE_SSL_HANDSHAKE
 				DEBUG_TRACE2( "\nSSL extension: %s len: %d", SSL3_ExtensionTypeToString( ext_type ), ext_len );
 			#endif
@@ -298,9 +320,13 @@ static int ssl3_decode_server_hello( dssl_decoder_stack* stack, DSSL_Session* se
 				sess->flags |= SSF_ENCRYPT_THEN_MAC;
 			}
 			data += ext_len + 4;
-			if(data > org_data + len) return NM_ERROR(DSSL_E_SSL_INVALID_RECORD_LENGTH);
 			t_len -= ext_len + 4;
 		}
+	}
+
+	if( sess->handshake_data && !(sess->flags & SSF_TLS_SERVER_EXTENDED_MASTER_SECRET) )
+	{
+		ssls_handshake_data_free( sess );
 	}
 
 	if( session_id_match )
@@ -374,7 +400,7 @@ int ssl_decode_first_client_hello( DSSL_Session* sess, u_char* data, uint32_t le
 	int rc = DSSL_RC_OK;
 	
 	#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
-	if( data[0] & 0x80 && len >= 3 && data[2] == SSL2_MT_CLIENT_HELLO )
+	if( len >= 3 && (data[0] & 0x80) && data[2] == SSL2_MT_CLIENT_HELLO )
 	{
 		int hdrLen = SSL20_CLIENT_HELLO_HDR_LEN;
 		uint32_t recLen = len - hdrLen;
@@ -394,19 +420,33 @@ int ssl_decode_first_client_hello( DSSL_Session* sess, u_char* data, uint32_t le
 	}
 	else 
 	#endif //(OPENSSL_VERSION_NUMBER < 0x10100000L)
-	if( data[0] == SSL3_RT_HANDSHAKE && len > 6 && 
+	if( len >= SSL3_HEADER_LEN + SSL3_HANDSHAKE_HEADER_LEN &&
+		data[0] == SSL3_RT_HANDSHAKE &&
 		data[1] == SSL3_VERSION_MAJOR && data[5] == SSL3_MT_CLIENT_HELLO )
 	{
+		uint32_t tlsRecLen = MAKE_UINT16( data[3], data[4] );
 		uint32_t recLen = 0;
 		u_char* org_data;
 
+		if( tlsRecLen < SSL3_HANDSHAKE_HEADER_LEN )
+		{
+			return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+		}
+		if( len < SSL3_HEADER_LEN + tlsRecLen )
+		{
+			return DSSL_RC_WOULD_BLOCK;
+		}
+
 		data += SSL3_HEADER_LEN;
-		recLen = (((int32_t)data[1]) << 16) | (((int32_t)data[2]) << 8) | data[3];
+		recLen = (((uint32_t)data[1]) << 16) | (((uint32_t)data[2]) << 8) | data[3];
+		if( recLen > tlsRecLen - SSL3_HANDSHAKE_HEADER_LEN )
+		{
+			return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+		}
 		org_data = data;
 
 		data += SSL3_HANDSHAKE_HEADER_LEN;
-		len -= SSL3_HANDSHAKE_HEADER_LEN;
-		
+
 		rc = ssl3_decode_client_hello( sess, data, recLen );
 		if( rc == DSSL_RC_OK )
 		{
@@ -432,11 +472,11 @@ int ssl_detect_client_hello_version( u_char* data, uint32_t len, uint16_t* ver )
 	_ASSERT( data != NULL );
 
 	/* SSL v2 header can be sent even by never clients */
-	if( data[0] & 0x80 && len >= 3 && data[2] == SSL2_MT_CLIENT_HELLO )
+	if( len >= 5 && (data[0] & 0x80) && data[2] == SSL2_MT_CLIENT_HELLO )
 	{
 		*ver = MAKE_UINT16( data[3], data[4] );
 	}
-	else if ( data[0] == SSL3_RT_HANDSHAKE && len > 11 && 
+	else if ( len > 11 && data[0] == SSL3_RT_HANDSHAKE && 
 		data[1] == SSL3_VERSION_MAJOR && data[5] == SSL3_MT_CLIENT_HELLO )
 	{
 		uint16_t client_hello_ver = MAKE_UINT16( data[9], data[10] );
@@ -461,21 +501,22 @@ int ssl_detect_server_hello_version( u_char* data, uint32_t len, uint16_t* ver )
 	_ASSERT( data != NULL );
 	
 	#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
-	if( data[0] & 0x80 && len >= SSL20_SERVER_HELLO_MIN_LEN && data[2] == SSL2_MT_SERVER_HELLO )
+	if( len >= SSL20_SERVER_HELLO_MIN_LEN && (data[0] & 0x80) && data[2] == SSL2_MT_SERVER_HELLO )
 	{
 		*ver = MAKE_UINT16( data[5], data[6] );
 	}
 	else 
 	#endif //(OPENSSL_VERSION_NUMBER < 0x10100000L)
-	if( data[0] == SSL3_RT_HANDSHAKE && len > 11 && 
+	if( len > 11 && data[0] == SSL3_RT_HANDSHAKE && 
 		data[1] == SSL3_VERSION_MAJOR && data[5] == SSL3_MT_SERVER_HELLO )
 	{
+		uint16_t record_ver = MAKE_UINT16( data[1], data[2] );
 		uint16_t sever_hello_ver = MAKE_UINT16( data[9], data[10] );
-		*ver = MAKE_UINT16( data[1], data[2] );
+		*ver = sever_hello_ver;
 
-		if( *ver > sever_hello_ver ) rc = NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
+		if( record_ver > sever_hello_ver ) rc = NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
 	}
-	else if( data[0] == SSL3_RT_ALERT && len == 7 && data[1] == SSL3_VERSION_MAJOR &&
+	else if( len == 7 && data[0] == SSL3_RT_ALERT && data[1] == SSL3_VERSION_MAJOR &&
 			MAKE_UINT16( data[3], data[4] ) == 2 )
 	{
 		/* this is an SSL3 Alert message - the server didn't like this session */
@@ -537,9 +578,9 @@ int ssl3_decode_client_key_exchange( DSSL_Session* sess, u_char* data, uint32_t 
 		}
 	}
 	
-	if( sess->ssl_si->pkeys && !isSetMasterSecret(sess->master_secret) )
+	if( (!sess->ssl_si || sess->ssl_si->pkeys) && !isSetMasterSecret(sess->master_secret) )
 	{
-		if( sess->ssl_si->pkeys && sess->ssl_si->pkeys_index_ok > 0 && sess->ssl_si->pkeys_index_ok <= sess->ssl_si->pkeys_count)
+		if( sess->ssl_si && sess->ssl_si->pkeys && sess->ssl_si->pkeys_index_ok > 0 && sess->ssl_si->pkeys_index_ok <= sess->ssl_si->pkeys_count)
 		{
 			pk = sess->ssl_si->pkeys[ sess->ssl_si->pkeys_index_ok - 1 ];
 		}
@@ -559,7 +600,7 @@ int ssl3_decode_client_key_exchange( DSSL_Session* sess, u_char* data, uint32_t 
 					if( ssls_register_ssl_key( sess, pk ) == DSSL_RC_OK)
 					{
 						/* ssls_register_ssl_key clones the key, query the key back */
-						if( sess->ssl_si->pkeys )
+						if( sess->ssl_si && sess->ssl_si->pkeys )
 						{
 							if( sess->ssl_si->pkeys_index_ok > 0 && sess->ssl_si->pkeys_index_ok <= sess->ssl_si->pkeys_count)
 							{
@@ -590,7 +631,27 @@ int ssl3_decode_client_key_exchange( DSSL_Session* sess, u_char* data, uint32_t 
 
 		if(EVP_PKEY_id( pk ) != EVP_PKEY_RSA) return NM_ERROR( DSSL_E_SSL_CANNOT_DECRYPT_NON_RSA );
 
-		pms_len = RSA_private_decrypt( len, data, sess->PMS, EVP_PKEY_get0_RSA( pk ), RSA_PKCS1_PADDING );
+		{
+			RSA *rsa = (RSA*)EVP_PKEY_get0_RSA( pk );
+			int rsa_size = rsa ? EVP_PKEY_size( pk ) : 0;
+			u_char *pms_buf = NULL;
+			if( rsa_size <= 0 || len > (uint32_t)rsa_size )
+			{
+				return NM_ERROR( DSSL_E_SSL_CORRUPTED_PMS );
+			}
+			pms_buf = (u_char*)malloc( rsa_size );
+			if( !pms_buf )
+			{
+				return NM_ERROR( DSSL_E_OUT_OF_MEMORY );
+			}
+			pms_len = RSA_private_decrypt( (int)len, data, pms_buf, rsa, RSA_PKCS1_PADDING );
+			if( pms_len == SSL_MAX_MASTER_KEY_LENGTH )
+			{
+				memcpy( sess->PMS, pms_buf, SSL_MAX_MASTER_KEY_LENGTH );
+			}
+			OPENSSL_cleanse( pms_buf, rsa_size );
+			free( pms_buf );
+		}
 
 		if( pms_len != SSL_MAX_MASTER_KEY_LENGTH )
 		{
@@ -599,6 +660,7 @@ int ssl3_decode_client_key_exchange( DSSL_Session* sess, u_char* data, uint32_t 
 
 		if( MAKE_UINT16( sess->PMS[0], sess->PMS[1] ) != sess->client_version )
 		{
+			OPENSSL_cleanse( sess->PMS, sizeof(sess->PMS) );
 			return NM_ERROR( DSSL_E_SSL_PMS_VERSION_ROLLBACK );
 		}
 
@@ -643,7 +705,7 @@ static int ssl3_decode_server_certificate( DSSL_Session* sess, u_char* data, uin
 	/* TBD: skip server certificate check if SSL key has not yet been mapped for this server */
 	if( !sess->ssl_si ) return DSSL_RC_OK;
 
-	if( !sess->ssl_si->pkeys && !sess->master_secret[0]) return NM_ERROR( DSSL_E_UNINITIALIZED_ARGUMENT );
+	if( !sess->ssl_si->pkeys && !isSetMasterSecret(sess->master_secret) ) return NM_ERROR( DSSL_E_UNINITIALIZED_ARGUMENT );
 
 	if( len < 3 ) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 	
@@ -653,9 +715,9 @@ static int ssl3_decode_server_certificate( DSSL_Session* sess, u_char* data, uin
 
 	llen = MAKE_UINT24( data[0], data[1], data[2] );
 	data+=3;
-	if( llen > len ) return NM_ERROR( DSSL_E_SSL_INVALID_CERTIFICATE_LENGTH );
+	if( llen > len - 6 ) return NM_ERROR( DSSL_E_SSL_INVALID_CERTIFICATE_LENGTH );
 
-	if( sess->ssl_si->pkeys && !sess->master_secret[0] )
+	if( sess->ssl_si->pkeys && !isSetMasterSecret(sess->master_secret) )
 	{
 		x = d2i_X509( NULL, (const u_char**)&data, llen );
 		if( !x ) 
@@ -726,7 +788,7 @@ int ssl3_init_handshake_digests( DSSL_Session* sess )
 		}
 		digest = (EVP_MD*)EVP_get_digestbyname( suite->digest );
 		/* 'sha256' is the default for TLS 1.2 */
-		if ( !digest )
+		if ( !digest || EVP_MD_size( digest ) < EVP_MD_size( EVP_sha256() ) )
 			digest = (EVP_MD*)EVP_sha256();
 
 		if ( digest )
@@ -776,20 +838,37 @@ int ssl3_update_handshake_digests( DSSL_Session* sess, u_char* data, uint32_t le
 		/* 'sha256' is the default for TLS 1.2, and can be replaced with a different (but stronger) hash */
 		if ( !digest ) 
 		{
+			size_t queued_len = 0;
+			unsigned queued_count = 0;
+			DSSL_handshake_buffer *tail = sess->handshake_queue;
+			while (tail != NULL)
+			{
+				queued_len += tail->len;
+				++queued_count;
+				if (tail->next == NULL) break;
+				tail = tail->next;
+			}
+			if (len > (256 * 1024) || queued_len > (256 * 1024) - len || queued_count >= 128)
+			{
+				return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+			}
 			q = (DSSL_handshake_buffer*) malloc( sizeof(DSSL_handshake_buffer) );
+			if ( !q ) return NM_ERROR( DSSL_E_OUT_OF_MEMORY );
 			q->next = NULL;
 			q->data = (u_char*) malloc( len );
+			if ( !q->data ) { free( q ); return NM_ERROR( DSSL_E_OUT_OF_MEMORY ); }
 			memcpy(q->data, data, len);
 			q->len = len;
 			
 			if (NULL == sess->handshake_queue)
 				sess->handshake_queue = q;
 			else
-				sess->handshake_queue->next = q;
+				tail->next = q;
 			
 			DEBUG_TRACE3( "Queue handshake packet %p (%u @ %p)", q, q->len, q->data );
 		}
-		else if ( digest != EVP_MD_CTX_md( sess->handshake_digest ) && EVP_MD_size( digest ) >= EVP_MD_size( EVP_MD_CTX_md( sess->handshake_digest ) ) ) 
+		else if ( !EVP_MD_CTX_md( sess->handshake_digest ) ||
+			  (digest != EVP_MD_CTX_md( sess->handshake_digest ) && EVP_MD_size( digest ) >= EVP_MD_size( EVP_MD_CTX_md( sess->handshake_digest ) )) ) 
 		{
 			/* specified digest is different than the default.
 			 * re-init and re-hash all queued packets.
@@ -845,10 +924,10 @@ int ssl3_decode_handshake_record( dssl_decoder_stack* stack, NM_PacketDir dir,
 		return ssl_decode_first_client_hello( sess, data, len, processed );
 	}
 
-	if( len < SSL3_HANDSHAKE_HEADER_LEN ) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+	if( len < SSL3_HANDSHAKE_HEADER_LEN ) return DSSL_RC_WOULD_BLOCK;
 
 	DEBUG_TRACE_BUF("handshake", data, len);
-	recLen = (((int32_t)data[1]) << 16) | (((int32_t)data[2]) << 8) | data[3];
+	recLen = (((uint32_t)data[1]) << 16) | (((uint32_t)data[2]) << 8) | data[3];
 	hs_type = data[0];
 	
 	if(!recLen && !hs_type) {
@@ -856,10 +935,12 @@ int ssl3_decode_handshake_record( dssl_decoder_stack* stack, NM_PacketDir dir,
 		return DSSL_RC_OK;
 	}
 
+	if( recLen > DSSL_DECODER_MAX_BUFFER_LEN - SSL3_HANDSHAKE_HEADER_LEN ) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+
 	data += SSL3_HANDSHAKE_HEADER_LEN;
 	len -= SSL3_HANDSHAKE_HEADER_LEN;
 
-	if( len < recLen )return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+	if( len < recLen ) return DSSL_RC_WOULD_BLOCK;
 
 #ifdef NM_TRACE_SSL_HANDSHAKE
 	DEBUG_TRACE2( "===>Decoding SSL v3 handshake: %s len: %d...", SSL3_HandshakeTypeToString( hs_type ), (int) recLen );
@@ -867,7 +948,8 @@ int ssl3_decode_handshake_record( dssl_decoder_stack* stack, NM_PacketDir dir,
 
 	if(stack->sess->handshake_data && 
 	   (stack->sess->flags & (SSF_TLS_CLIENT_EXTENDED_MASTER_SECRET|SSF_TLS_SERVER_EXTENDED_MASTER_SECRET)) &&
-	   hs_type != SSL3_MT_CERTIFICATE_VERIFY)
+	   hs_type != SSL3_MT_CERTIFICATE_VERIFY &&
+	   hs_type != SSL3_MT_HELLO_REQUEST)
 	{
 		ssls_handshake_data_append(sess, data - SSL3_HANDSHAKE_HEADER_LEN, recLen + SSL3_HANDSHAKE_HEADER_LEN);
 	}
@@ -922,6 +1004,11 @@ int ssl3_decode_handshake_record( dssl_decoder_stack* stack, NM_PacketDir dir,
 		break;
 
 	case SSL3_MT_FINISHED:
+		if( (!stack->cipher && !stack->md) || !sess->decode_finished_proc )
+		{
+			rc = NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
+			break;
+		}
 		rc = (*sess->decode_finished_proc)( sess, dir, data, recLen );
 		if( rc == DSSL_RC_OK ) {
 			stack->state = SS_Established;
@@ -1011,7 +1098,7 @@ void ssls_handshake_done( DSSL_Session* sess )
 		}
 	}
 
-	if( sess->event_callback && sess->c_dec.state == SS_Established && sess->s_dec.state == SS_Established )
+	if( sess->event_callback && sess->last_packet && sess->c_dec.state == SS_Established && sess->s_dec.state == SS_Established )
 	{
 		struct timeval t = sess->last_packet->pcap_header.ts;
 
@@ -1033,30 +1120,4 @@ void ssls_handshake_done( DSSL_Session* sess )
 	{
 		ssls_handshake_data_free(sess);
 	}
-}
-
-u_int8_t ssl3_handshake_record_is_ok_plain( u_char* data, uint32_t len )
-{
-	if( len < 4 )
-	{
-		return 0;
-	}
- 
-	uint32_t recLen = 0;
-	u_char hs_type = 0;
-	recLen = (((int32_t)data[1]) << 16) | (((int32_t)data[2]) << 8) | data[3];
-	hs_type = data[0];
-
-	if(!recLen && !hs_type)
-	{
-		return 0;
-	}
-	
-	len -= SSL3_HANDSHAKE_HEADER_LEN;
-	if( len < recLen )
-	{
-		return 0;
-	}
-	
-	return 1;
 }

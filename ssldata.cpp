@@ -14,13 +14,8 @@
 
 using namespace std;
 
-extern int opt_enable_ssl;
 extern bool opt_ssl_enable_redirection_unencrypted_sip_content;
 extern unsigned int opt_ssl_link_timeout;
-
-#if defined(HAVE_SSL_WS)
-extern void decrypt_ssl(vector<string> *rslt_decrypt, char *data, unsigned int datalen, unsigned int saddr, unsigned int daddr, int sport, int dport);
-#endif
 
 extern map<vmIPport, string> ssl_ipport;
 extern map<vmIPmask_port, string> ssl_netport;
@@ -124,7 +119,7 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				}
 			}
 		}
-		if(reassemblyLink->checkDuplicitySeq(dataItem->getSeq())) {
+		if(reassemblyLink->checkDuplicitySeq(dataItem->getDirection(), dataItem->getSeq())) {
 			if(debugStream) {
 				(*debugStream) << "SKIP SEQ " << dataItem->getSeq() << endl;
 			}
@@ -169,19 +164,24 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 		u_char *ssl_data = NULL;
 		u_int32_t ssl_datalen;
 		bool alloc_ssl_data = false;
+		u_int32_t last_chunk_ack = dataItem->getAck();
+		u_int32_t last_chunk_seq = dataItem->getSeq();
+		u_int32_t last_chunk_datalen = dataItem->getDatalen();
 		bool exists_remain_data = reassemblyLink->existsRemainData(dataItem->getDirection());
 		bool ignore_remain_data = false;
 		if(exists_remain_data) {
 			reassemblyLink->cleanupRemainData(dataItem->getDirection(), dataItem->getTime().tv_sec);
 			exists_remain_data = reassemblyLink->existsRemainData(dataItem->getDirection());
-			SslHeader header(dataItem->getData(), dataItem->getDatalen());
-			if(header.isComplete(dataItem->getDatalen())) {
-				ok_first_ssl_header = true;
-				ignore_remain_data = true;
-				ssl_data = dataItem->getData();
-				ssl_datalen = dataItem->getDatalen();
-				if(debugStream) {
-					(*debugStream) << "SKIP REMAIN DATA" << endl;
+			if(exists_remain_data) {
+				SslHeader header(dataItem->getData(), dataItem->getDatalen());
+				if(header.isComplete(dataItem->getDatalen())) {
+					ok_first_ssl_header = true;
+					ignore_remain_data = true;
+					ssl_data = dataItem->getData();
+					ssl_datalen = dataItem->getDatalen();
+					if(debugStream) {
+						(*debugStream) << "SKIP REMAIN DATA" << endl;
+					}
 				}
 			}
 		}
@@ -204,7 +204,8 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				}
 				u_int32_t remain_data_length = reassemblyLink->getRemainDataLength(dataItem->getDirection(), skip_first_remain_data_items);
 				ssl_datalen = remain_data_length + dataItem->getDatalen();
-				ssl_data = reassemblyLink->completeRemainData(dataItem->getDirection(), &ssl_datalen, dataItem->getAck(), dataItem->getSeq(), dataItem->getData(), dataItem->getDatalen(), skip_first_remain_data_items);
+				ssl_data = reassemblyLink->completeRemainData(dataItem->getDirection(), &ssl_datalen, dataItem->getAck(), dataItem->getSeq(), dataItem->getData(), dataItem->getDatalen(), skip_first_remain_data_items,
+									      &last_chunk_ack, &last_chunk_seq, &last_chunk_datalen);
 				alloc_ssl_data = true;
 				SslHeader header(ssl_data, ssl_datalen);
 				if(header.isComplete(ssl_datalen)) {
@@ -223,6 +224,9 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 			}
 			ssl_data = dataItem->getData();
 			ssl_datalen = dataItem->getDatalen();
+			last_chunk_ack = dataItem->getAck();
+			last_chunk_seq = dataItem->getSeq();
+			last_chunk_datalen = dataItem->getDatalen();
 			SslHeader header(ssl_data, ssl_datalen);
 			if(header.isComplete(ssl_datalen)) {
 				ok_first_ssl_header = true;
@@ -247,13 +251,7 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 							<< endl;
 					}
 					vector<string> rslt_decrypt_part;
-					if(opt_enable_ssl == 10) {
-						#if defined(HAVE_SSL_WS)
-						decrypt_ssl(&rslt_decrypt_part, (char*)(ssl_data + ssl_data_offset), header.length + header.getDataOffsetLength(), htonl(_ip_src), htonl(_ip_dst), _port_src, _port_dst);
-						#endif
-					} else {
-						decrypt_ssl_dssl(&rslt_decrypt_part, (char*)(ssl_data + ssl_data_offset), header.length + header.getDataOffsetLength(), _ip_src, _ip_dst, _port_src, _port_dst, dataItem->getTime(), ignore_remain_data);
-					}
+					decrypt_ssl_dssl(&rslt_decrypt_part, (char*)(ssl_data + ssl_data_offset), header.length + header.getDataOffsetLength(), _ip_src, _ip_dst, _port_src, _port_dst, dataItem->getTime(), ignore_remain_data);
 					if(rslt_decrypt_part.size()) {
 						for(size_t i = 0; i < rslt_decrypt_part.size(); i++) {
 							rslt_decrypt.push_back(rslt_decrypt_part[i]);
@@ -271,9 +269,16 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				}
 			}
 			if(ssl_data_offset < ssl_datalen) {
-				reassemblyLink->addRemainData(dataItem->getDirection(), dataItem->getAck(), dataItem->getSeq(), ssl_data + ssl_data_offset, ssl_datalen - ssl_data_offset, dataItem->getTime().tv_sec);
+				u_int32_t remain_len = ssl_datalen - ssl_data_offset;
+				u_int32_t remain_ack = 0;
+				u_int32_t remain_seq = 0;
+				if(remain_len <= last_chunk_datalen) {
+					remain_ack = last_chunk_ack;
+					remain_seq = last_chunk_seq ? (u_int32_t)(last_chunk_seq + last_chunk_datalen - remain_len) : 0;
+				}
+				reassemblyLink->addRemainData(dataItem->getDirection(), remain_ack, remain_seq, ssl_data + ssl_data_offset, remain_len, dataItem->getTime().tv_sec);
 				if(debugStream) {
-					(*debugStream) << "SET REMAIN DATA: " << (ssl_datalen - ssl_data_offset) << endl;
+					(*debugStream) << "SET REMAIN DATA: " << remain_len << endl;
 				}
 			}
 		} else {
@@ -395,7 +400,12 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				(*debugStream) << "DECRYPT DATA " << this->counterDecryptData << " : " << rslt_decrypt[i] << endl;
 			}
 			if(!ethHeader || !ethHeaderLength) {
-				continue;
+				if(dlt == DLT_RAW) {
+					ethHeader = NULL;
+					ethHeaderLength = 0;
+				} else {
+					continue;
+				}
 			}
 			string dataComb;
 			int dataCombUse = 0;
@@ -436,6 +446,30 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				print_websocket_check((char*)data, dataLength);
 			}
 			*/
+			list<ReassemblyBuffer::sDataRslt> dataRslt;
+			reassemblyBuffer.cleanup(dataItem->getTime(), &dataRslt);
+			if(dataRslt.size()) {
+				for(list<ReassemblyBuffer::sDataRslt>::iterator iter = dataRslt.begin(); iter != dataRslt.end(); iter++) {
+					processPacket(&(*iter));
+				}
+				dataRslt.clear();
+			}
+			u_int32_t ws_offset = 0;
+			if(!reassemblyBuffer.existsStream(_ip_src, _port_src, _ip_dst, _port_dst)) {
+				ws_offset = processWebSocketFrames(ethHeader, ethHeaderLength,
+								   data, dataLength,
+								   _ip_src, _ip_dst, _port_src, _port_dst,
+								   dataItem->getTime(), dataItem->getAck(), dataItem->getSeq(),
+								   handle_index, dlt, sensor_id, sensor_ip, pid);
+				if(ws_offset > 0) {
+					if(ws_offset == dataLength ||
+					   (dataLength - ws_offset <= 1 && !check_websocket_first_byte(data + ws_offset, dataLength - ws_offset, true))) {
+						continue;
+					}
+					data += ws_offset;
+					dataLength -= ws_offset;
+				}
+			}
 			if(check_websocket(data, dataLength, cWebSocketHeader::_chdst_ge_limit, true)) {
 				dataType = ReassemblyBuffer::_websocket;
 			} else if(check_websocket(data, dataLength, cWebSocketHeader::_chdst_na, true) || 
@@ -448,8 +482,6 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 					dataType = ReassemblyBuffer::_sip_incomplete;
 				}
 			}
-			list<ReassemblyBuffer::sDataRslt> dataRslt;
-			reassemblyBuffer.cleanup(dataItem->getTime(), &dataRslt);
 			bool doProcessPacket = false;
 			bool createStream = false;
 			if(reassemblyBuffer.existsStream(_ip_src, _port_src, _ip_dst, _port_dst)) {
@@ -466,12 +498,37 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				reassemblyBuffer.processPacket(ethHeader, ethHeaderLength,
 							       _ip_src, _port_src, _ip_dst, _port_dst,
 							       dataType, data, dataLength, createStream, 
-							       dataItem->getTime(), dataItem->getAck(), dataItem->getSeq(),
+							       dataItem->getTime(), dataItem->getAck(), dataItem->getSeq() + ws_offset,
 							       handle_index, dlt, sensor_id, sensor_ip, pid,
 							       &dataRslt);
 			}
 			if(dataRslt.size()) {
 				for(list<ReassemblyBuffer::sDataRslt>::iterator iter = dataRslt.begin(); iter != dataRslt.end(); iter++) {
+					if(iter->type == ReassemblyBuffer::_websocket && iter->data && iter->dataLength) {
+						u_int32_t rslt_ws_offset = processWebSocketFrames(iter->ethHeader, iter->ethHeaderLength,
+												  iter->data, iter->dataLength,
+												  iter->saddr, iter->daddr, iter->sport, iter->dport,
+												  iter->time, iter->ack, iter->seq,
+												  iter->handle_index, iter->dlt, iter->sensor_id, iter->sensor_ip, iter->pid);
+						if(rslt_ws_offset > 0) {
+							u_int32_t rem = iter->dataLength - rslt_ws_offset;
+							u_char *rem_ptr = iter->data + rslt_ws_offset;
+							if(rem > 0 &&
+							   (check_websocket(rem_ptr, rem, cWebSocketHeader::_chdst_na, true) ||
+							    (rem < websocket_header_length((char*)rem_ptr, rem) && check_websocket_first_byte(rem_ptr, rem, true)))) {
+								list<ReassemblyBuffer::sDataRslt> tmpRslt;
+								reassemblyBuffer.processPacket(iter->ethHeader, iter->ethHeaderLength,
+											       iter->saddr, iter->sport, iter->daddr, iter->dport,
+											       ReassemblyBuffer::_websocket_incomplete, rem_ptr, rem, true,
+											       dataItem->getTime(), iter->ack, iter->seq + rslt_ws_offset,
+											       iter->handle_index, iter->dlt, iter->sensor_id, iter->sensor_ip, iter->pid,
+											       &tmpRslt);
+							}
+							if(iter->ethHeaderAlloc) delete [] iter->ethHeader;
+							if(iter->dataAlloc) delete [] iter->data;
+							continue;
+						}
+					}
 					processPacket(&(*iter));
 				}
 			}
@@ -479,7 +536,7 @@ void SslData::processData(vmIP ip_src, vmIP ip_dst,
 				processPacket(ethHeader, ethHeaderLength, false,
 					      data, dataLength, dataType, false,
 					      _ip_src, _ip_dst, _port_src, _port_dst,
-					      dataItem->getTime(), dataItem->getAck(), dataItem->getSeq(),
+					      dataItem->getTime(), dataItem->getAck(), dataItem->getSeq() + ws_offset,
 					      handle_index, dlt, sensor_id, sensor_ip, pid);
 			}
 		}
@@ -491,8 +548,27 @@ void SslData::printContentSummary() {
 }
 
 void SslData::destroyWebSocketInflate(vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst) {
+	if(!is_terminating() &&
+	   preProcessPacket[opt_t2_boost_direct_rtp ? PreProcessPacket::ppt_sip : PreProcessPacket::ppt_detach]) {
+		list<ReassemblyBuffer::sDataRslt> dataRslt;
+		reassemblyBuffer.cleanupStream(ip_src, port_src, ip_dst, port_dst, &dataRslt);
+		reassemblyBuffer.cleanupStream(ip_dst, port_dst, ip_src, port_src, &dataRslt);
+		if(dataRslt.size()) {
+			for(list<ReassemblyBuffer::sDataRslt>::iterator iter = dataRslt.begin(); iter != dataRslt.end(); iter++) {
+				processPacket(&(*iter));
+			}
+			flushBatch();
+		}
+	} else {
+		reassemblyBuffer.cleanupStream(ip_src, port_src, ip_dst, port_dst);
+		reassemblyBuffer.cleanupStream(ip_dst, port_dst, ip_src, port_src);
+	}
 	TcpReassemblyProcessData::destroyWebSocketInflate(ip_src, ip_dst, port_src, port_dst);
 	clearUnencryptedSipState(ip_src, port_src, ip_dst, port_dst);
+	if(!incomplete_prev_rslt_decrypt.empty()) {
+		incomplete_prev_rslt_decrypt.erase(sStreamId(ip_src, port_src, ip_dst, port_dst));
+		incomplete_prev_rslt_decrypt.erase(sStreamId(ip_dst, port_dst, ip_src, port_src));
+	}
 }
 
 void SslData::flushBatch() {
@@ -624,6 +700,38 @@ static bool isWebSocketControlFrame(u_char *data, u_int32_t datalen, u_int32_t *
 		*frame_len = len;
 	}
 	return(true);
+}
+
+u_int32_t SslData::processWebSocketFrames(u_char *ethHeader, unsigned ethHeaderLength,
+					  u_char *data, unsigned dataLength,
+					  vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
+					  timeval time, u_int32_t ack, u_int32_t seq,
+					  u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid) {
+	u_int32_t ws_offset = 0;
+	while(ws_offset < dataLength) {
+		u_char *cur = data + ws_offset;
+		u_int32_t cur_len = dataLength - ws_offset;
+		u_int32_t ctrl_len = 0;
+		if(check_websocket(cur, cur_len, cWebSocketHeader::_chdst_ge_unlimited, true)) {
+			cWebSocketHeader ws(cur, cur_len);
+			u_int64_t frame_len = ws.getHeaderLength() + ws.getDataLength();
+			if(!frame_len || frame_len > cur_len) {
+				break;
+			}
+			processPacket(ethHeader, ethHeaderLength, false,
+				      cur, (unsigned)frame_len, ReassemblyBuffer::_websocket, false,
+				      ip_src, ip_dst, port_src, port_dst,
+				      time, ack, seq + ws_offset,
+				      handle_index, dlt, sensor_id, sensor_ip, pid);
+			ws_offset += (u_int32_t)frame_len;
+		} else if(isWebSocketControlFrame(cur, cur_len, &ctrl_len) &&
+			  (ws_offset > 0 || (ctrl_len < cur_len && is_websocket_candidate_byte(cur[ctrl_len])))) {
+			ws_offset += ctrl_len;
+		} else {
+			break;
+		}
+	}
+	return(ws_offset);
 }
 
 static bool isWebSocketCrlfKeepalive(u_char *data, u_int32_t frame_len) {
@@ -1414,7 +1522,8 @@ int isSslIpPort(vmIP sip, vmPort sport, vmIP dip, vmPort dport) {
 					ssl_ipport_unlock();
 					return(1);
 				}
-			} else if(sport == iter->first.port) {
+			}
+			if(sport == iter->first.port) {
 				if(check_ip(sip, iter->first.ip_mask) ||
 				   (opt_ssl_ipport_reverse_enable && check_ip(dip, iter->first.ip_mask))) {
 					ssl_ipport_unlock();
@@ -1467,24 +1576,28 @@ string sslIpPort_get_keyfile(vmIP sip, vmPort sport, vmIP dip, vmPort dport) {
 	if(ssl_ipport.size()) {
 		map<vmIPport, string>::iterator iter = ssl_ipport.find(vmIPport(dip, dport));
 		if(iter != ssl_ipport.end()) {
+			string rslt = iter->second;
 			ssl_ipport_unlock();
-			return(iter->second);
+			return(rslt);
 		}
 		iter = ssl_ipport.find(vmIPport(sip, sport));
 		if(iter != ssl_ipport.end()) {
+			string rslt = iter->second;
 			ssl_ipport_unlock();
-			return(iter->second);
+			return(rslt);
 		}
 		if(opt_ssl_ipport_reverse_enable) {
 			iter = ssl_ipport.find(vmIPport(sip, dport));
 			if(iter != ssl_ipport.end()) {
+				string rslt = iter->second;
 				ssl_ipport_unlock();
-				return(iter->second);
+				return(rslt);
 			}
 			iter = ssl_ipport.find(vmIPport(dip, sport));
 			if(iter != ssl_ipport.end()) {
+				string rslt = iter->second;
 				ssl_ipport_unlock();
-				return(iter->second);
+				return(rslt);
 			}
 		}
 	}
@@ -1493,14 +1606,17 @@ string sslIpPort_get_keyfile(vmIP sip, vmPort sport, vmIP dip, vmPort dport) {
 			if(dport == iter->first.port) {
 				if(check_ip(dip, iter->first.ip_mask) ||
 				   (opt_ssl_ipport_reverse_enable && check_ip(sip, iter->first.ip_mask))) {
+					string rslt = iter->second;
 					ssl_ipport_unlock();
-					return(iter->second);
+					return(rslt);
 				}
-			} else if(sport == iter->first.port) {
+			}
+			if(sport == iter->first.port) {
 				if(check_ip(sip, iter->first.ip_mask) ||
 				   (opt_ssl_ipport_reverse_enable && check_ip(dip, iter->first.ip_mask))) {
+					string rslt = iter->second;
 					ssl_ipport_unlock();
-					return(iter->second);
+					return(rslt);
 				}
 			}
 		}
@@ -1543,17 +1659,17 @@ string ssl_ipport_list() {
 }
 
 bool ssl_ipport_set(const char *set) {
-	ssl_ipport_lock();
-	ssl_ipport.clear();
-	ssl_netport.clear();
-	ssl_ipport_unlock();
-	return(ssl_ipport_add(set));
+	return(ssl_ipport_add(set, true));
 }
 
-bool ssl_ipport_add(const char *add) {
+bool ssl_ipport_add(const char *add, bool clear) {
 	unsigned counter_ok = 0;
-	ssl_ipport_lock();
 	vector<string> add_list = split(add, split(",|;|\n", "|"), true);
+	ssl_ipport_lock();
+	if(clear) {
+		ssl_ipport.clear();
+		ssl_netport.clear();
+	}
 	for(unsigned i = 0; i < add_list.size(); i++) {
 		vmIP ip;
 		u_int16_t mask = 0;
@@ -1571,17 +1687,17 @@ bool ssl_ipport_add(const char *add) {
 			}
 		}
 	}
-	ssl_ipport_unlock();
-	if(counter_ok > 0) {
-		fill_ssl_portmatrix();
+	if(clear || counter_ok > 0) {
+		fill_ssl_portmatrix(false);
 	}
+	ssl_ipport_unlock();
 	return(counter_ok > 0);
 }
 
 bool ssl_ipport_del(const char *del) {
 	unsigned counter_ok = 0;
-	ssl_ipport_lock();
 	vector<string> add_list = split(del, split(",|;|\n", "|"), true);
+	ssl_ipport_lock();
 	for(unsigned i = 0; i < add_list.size(); i++) {
 		vmIP ip;
 		u_int16_t mask = 0;
@@ -1605,16 +1721,18 @@ bool ssl_ipport_del(const char *del) {
 			}
 		}
 	}
-	ssl_ipport_unlock();
 	if(counter_ok > 0) {
-		fill_ssl_portmatrix();
+		fill_ssl_portmatrix(false);
 	}
+	ssl_ipport_unlock();
 	return(counter_ok > 0);
 }
 
-void fill_ssl_portmatrix() {
+void fill_ssl_portmatrix(bool lock) {
 	map<unsigned, bool> ssl_ports;
-	ssl_ipport_lock();
+	if(lock) {
+		ssl_ipport_lock();
+	}
 	if(ssl_ipport.size()) {
 		for(map<vmIPport, string>::iterator iter = ssl_ipport.begin(); iter != ssl_ipport.end(); iter++) {
 			ssl_ports[iter->first.port] = true;
@@ -1628,5 +1746,7 @@ void fill_ssl_portmatrix() {
 	for(unsigned port = 0; port < 65536; port++) {
 		ssl_portmatrix[port] = ssl_ports.find(port) != ssl_ports.end() && ssl_ports[port];
 	}
-	ssl_ipport_unlock();
+	if(lock) {
+		ssl_ipport_unlock();
+	}
 }

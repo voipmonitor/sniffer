@@ -162,6 +162,32 @@ public:
 	bool isVerifyOnly() {
 		return(verify_only);
 	}
+	void setVerifyOnly(bool verify_only) {
+		if(this->verify_only != verify_only && mode == mode_libsrtp) {
+			term();
+		}
+		if(this->verify_only && !verify_only) {
+			if(!(local && rtp_seq_init && mode == mode_native)) {
+				rtp_seq_init = false;
+				rtp_seq = 0;
+				rtp_roc = 0;
+			}
+			rtp_roc_ok.clear();
+			rtp_find_roc_attempts.clear();
+		}
+		this->verify_only = verify_only;
+	}
+	inline void trackRtpSeq(uint16_t seq) {
+		if(local && rtp_seq_init && mode == mode_native) {
+			uint16_t delta = (uint16_t)(seq - rtp_seq);
+			if(delta > 0 && delta < 3000) {
+				if(seq < rtp_seq) {
+					++rtp_roc;
+				}
+				rtp_seq = seq;
+			}
+		}
+	}
 	bool isOK_decrypt_rtp(unsigned failed_tolerance = 0) {
 		return(decrypt_rtp_ok > 0 || decrypt_rtp_failed <= failed_tolerance);
 	}
@@ -264,6 +290,7 @@ private:
 	unsigned decrypt_rtcp_ok;
 	unsigned decrypt_rtcp_failed;
 	u_int64_t last_client_random_at_us;
+	unsigned last_client_random_attempts;
 friend class RTP;
 friend class Call;
 };

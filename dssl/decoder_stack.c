@@ -69,14 +69,19 @@ void dssl_decoder_stack_deinit( dssl_decoder_stack* stack )
 	if( stack->compression_method != 0 )
 	{
 		dssl_compr_deinit( stack->compression_method, stack->compression_data );
+		stack->compression_method = 0;
+		stack->compression_data = NULL;
 	}
 
 	if( stack->compression_method_new != 0 )
 	{
 		dssl_compr_deinit( stack->compression_method_new, stack->compression_data_new );
+		stack->compression_method_new = 0;
+		stack->compression_data_new = NULL;
 	}
 
 	stack->md = stack->md_new = NULL;
+	stack->tls_session_active = 0;
 }
 
 
@@ -99,6 +104,11 @@ int dssl_decoder_stack_set( dssl_decoder_stack* d, DSSL_Session* sess, uint16_t 
 	case TLS1_VERSION:
 	case TLS1_1_VERSION:
 	case TLS1_2_VERSION:
+		dssl_decoder_deinit( &d->drecord );
+		dssl_decoder_deinit( &d->dhandshake );
+		dssl_decoder_deinit( &d->dcss );
+		dssl_decoder_deinit( &d->dappdata );
+		dssl_decoder_deinit( &d->dalert );
 		dssl_decoder_init( &d->drecord, ssl3_record_layer_decoder, d );
 		dssl_decoder_init( &d->dhandshake, (sslc_decode_proc)ssl3_decode_handshake_record, d );
 		dssl_decoder_init( &d->dcss, ssl3_change_cipher_spec_decoder, d );
@@ -108,6 +118,11 @@ int dssl_decoder_stack_set( dssl_decoder_stack* d, DSSL_Session* sess, uint16_t 
 
 	#if (OPENSSL_VERSION_NUMBER < 0x10100000L)
 	case SSL2_VERSION:
+		dssl_decoder_deinit( &d->drecord );
+		dssl_decoder_deinit( &d->dhandshake );
+		dssl_decoder_deinit( &d->dcss );
+		dssl_decoder_deinit( &d->dappdata );
+		dssl_decoder_deinit( &d->dalert );
 		dssl_decoder_init( &d->drecord, ssl2_record_layer_decoder, d );
 		dssl_decoder_init( &d->dhandshake, (sslc_decode_proc)ssl2_handshake_record_decode_wrapper, d );
 		dssl_decoder_init( &d->dappdata, ssl_application_data_decoder, d );
@@ -165,6 +180,11 @@ int dssl_decoder_stack_flip_cipher( dssl_decoder_stack* stack )
 
 	stack->cipher_new = NULL;
 	stack->md_new = NULL;
+	stack->seq_num = 0;
+	if( stack->sess && stack->sess->tls_session )
+	{
+		stack->tls_session_active = 1;
+	}
 
 	return DSSL_RC_OK;
 }

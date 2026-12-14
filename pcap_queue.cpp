@@ -2690,13 +2690,6 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 					lapTimeDescr.push_back("tssl");
 				}
 			}
-#if defined(HAVE_SSL_WS)
-			stat_data.ssl_ws.load();
-			if(sverb.log_profiler) {
-				lapTime.push_back(getTimeMS_rdtsc());
-				lapTimeDescr.push_back("ssl stat");
-			}
-#endif
 			stat_data.dtls.load();
 			if(stat_data.dtls.valid && sverb.log_profiler) {
 				lapTime.push_back(getTimeMS_rdtsc());
@@ -10647,19 +10640,19 @@ bool PcapQueue_readFromFifo::processPacket_push(sHeaderPacketPQout *hp) {
 	if(hp->header_ip_protocol == IPPROTO_TCP && hp->pflags.get_tcp() != 2) {
 		if(opt_enable_http && (httpportmatrix[hp->sport] || httpportmatrix[hp->dport]) && 
 		   tcpReassemblyHttp->check_ip(header_ip->get_saddr(), header_ip->get_daddr())) {
-			tcpReassemblyHttp->push_tcp(header, header_ip, hp->packet, !hp->block_store,
+			tcpReassemblyHttp->push_tcp(header, header_ip, hp->packet, hp->block_store ? _t_packet_alloc_na : _t_packet_alloc_header_plus,
 						    hp->block_store, hp->block_store_index, hp->block_store_locked,
 						    this->getPcapHandleIndex(hp->dlt), hp->dlt, hp->sensor_id, hp->sensor_ip, hp->header->pid);
 			return(true);
 		} else if(opt_enable_webrtc && (webrtcportmatrix[hp->sport] || webrtcportmatrix[hp->dport]) &&
 			  tcpReassemblyWebrtc->check_ip(header_ip->get_saddr(), header_ip->get_daddr())) {
-			tcpReassemblyWebrtc->push_tcp(header, header_ip, hp->packet, !hp->block_store,
+			tcpReassemblyWebrtc->push_tcp(header, header_ip, hp->packet, hp->block_store ? _t_packet_alloc_na : _t_packet_alloc_header_plus,
 						      hp->block_store, hp->block_store_index, hp->block_store_locked,
 						      this->getPcapHandleIndex(hp->dlt), hp->dlt, hp->sensor_id, hp->sensor_ip, hp->header->pid);
 			return(true);
 		} else if(opt_enable_ssl && 
 			  isSslIpPort(header_ip->get_saddr(), hp->sport, header_ip->get_daddr(), hp->dport)) {
-			tcpReassemblySsl->push_tcp(header, header_ip, hp->packet, !hp->block_store,
+			tcpReassemblySsl->push_tcp(header, header_ip, hp->packet, hp->block_store ? _t_packet_alloc_na : _t_packet_alloc_header_plus,
 						   hp->block_store, hp->block_store_index, hp->block_store_locked,
 						   this->getPcapHandleIndex(hp->dlt), hp->dlt, hp->sensor_id, hp->sensor_ip, hp->header->pid);
 			return(true);
@@ -10671,9 +10664,7 @@ bool PcapQueue_readFromFifo::processPacket_push(sHeaderPacketPQout *hp) {
 		}
 	}
 
-	if((opt_enable_http != 2 && opt_enable_webrtc != 2 && opt_enable_ssl != 2) &&
-	   !is_terminating() &&
-	   !sverb.disable_push_to_t2_in_packetbuffer) {
+	if(opt_enable_http != 2 && opt_enable_webrtc != 2 && !is_terminating()) {
 		extern bool ssl_client_random_enable;
 		extern char *ssl_client_random_portmatrix;
 		extern bool ssl_client_random_portmatrix_set;
@@ -10691,6 +10682,11 @@ bool PcapQueue_readFromFifo::processPacket_push(sHeaderPacketPQout *hp) {
 				return(false);
 			}
 		}
+	}
+
+	if((opt_enable_http != 2 && opt_enable_webrtc != 2 && opt_enable_ssl != 2) &&
+	   !is_terminating() &&
+	   !sverb.disable_push_to_t2_in_packetbuffer) {
 		if(opt_t2_boost_direct_rtp) {
 			if(hp->block_store && !hp->block_store_locked) {
 				hp->block_store->lock_packet(hp->block_store_index, 1 /*pb lock flag*/);

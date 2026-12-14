@@ -5015,7 +5015,10 @@ bool check_ip(vmIP ip, vmIP net, unsigned mask_length) {
 	if(!net.isSet() && mask_length == 0) {
 		return(true);
 	}
-	return(mask_length == 0 || mask_length == 32 ?
+	if(ip.is_v6() != net.is_v6()) {
+		return(false);
+	}
+	return(mask_length == 0 || mask_length >= net.bits() ?
 		ip == net :
 		ip.network(mask_length) == net.network(mask_length));
 }
@@ -5933,14 +5936,18 @@ SafeAsyncQueue_base::SafeAsyncQueue_base() {
 }
 
 SafeAsyncQueue_base::~SafeAsyncQueue_base() {
-	lock_list_saq();
-	list_saq.remove(this);
-	unlock_list_saq();
+	removeFromSaq();
 }
 
 void SafeAsyncQueue_base::addToSaq() {
 	lock_list_saq();
 	list_saq.push_back(this);
+	unlock_list_saq();
+}
+
+void SafeAsyncQueue_base::removeFromSaq() {
+	lock_list_saq();
+	list_saq.remove(this);
 	unlock_list_saq();
 }
 

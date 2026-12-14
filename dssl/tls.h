@@ -4,10 +4,12 @@
 
 #include "../config.h"
 
-#if defined(HAVE_OPENSSL101) and defined(HAVE_LIBGCRYPT) and defined(HAVE_DSSL_TLS13) and HAVE_DSSL_TLS13
+#if defined(HAVE_OPENSSL101) and defined(HAVE_DSSL_TLS13) and HAVE_DSSL_TLS13
 
 #include <glib.h>
-#include <gcrypt.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/err.h>
 #include <zlib.h>
 
 #include "../ip.h"
@@ -15,15 +17,6 @@
 
 
 #define HAVE_ZLIB true
-
-#if GCRYPT_VERSION_NUMBER >= 0x010600 /* 1.6.0 */
-/* Whether to provide support for authentication in addition to decryption. */
-#define HAVE_LIBGCRYPT_AEAD
-#endif
-#if GCRYPT_VERSION_NUMBER >= 0x010700 /* 1.7.0 */
-/* Whether AEAD_CHACHA20_POLY1305 can be supported. */
-#define HAVE_LIBGCRYPT_CHACHA20_POLY1305
-#endif
 
 
 typedef SimpleBuffer StringInfo;
@@ -118,9 +111,9 @@ typedef enum {
 } ssl_cipher_mode_t;
 
 
-#define SSL_CIPHER_CTX gcry_cipher_hd_t
-#define SSL_HMAC gcry_md_hd_t
-#define SSL_MD gcry_md_hd_t
+#define SSL_CIPHER_CTX EVP_CIPHER_CTX*
+#define SSL_HMAC HMAC_CTX*
+#define SSL_MD EVP_MD_CTX*
 #define SSL_MASTER_SECRET_LENGTH        48
 
 

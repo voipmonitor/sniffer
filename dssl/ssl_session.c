@@ -30,12 +30,9 @@
 #include "tls_ticket_table.h"
 #include "compression.h"
 #include <openssl/evp.h>
+#include <openssl/err.h>
 
 #include "../config.h"
-
-#if defined(HAVE_LIBGCRYPT)
-#include <gcrypt.h>
-#endif
 
 #include "tls-ext.h"
 
@@ -130,11 +127,17 @@ int DSSL_SessionProcessData( DSSL_Session* sess, NM_PacketDir dir, u_char* data,
 			rc = ssl_detect_server_hello_version( data, len, &ver );
 			/* update the client decoder after the server have declared the actual version 
 			of the session */
-			if( rc == DSSL_RC_OK && sess->version != ver )
+			if( rc == DSSL_RC_OK )
 			{
-				rc = dssl_decoder_stack_set( &sess->c_dec, sess, ver );
+				if( sess->version != ver )
+				{
+					rc = dssl_decoder_stack_set( &sess->c_dec, sess, ver );
+				}
+				if( rc == DSSL_RC_OK )
+				{
+					ssls_set_session_version( sess, ver );
+				}
 			}
-			ssls_set_session_version( sess, ver );
 		}
 
 		if( rc == DSSL_RC_OK ) 
@@ -229,13 +232,6 @@ int ssls_set_session_version( DSSL_Session* sess, uint16_t ver )
 int ssls_decode_master_secret( DSSL_Session* sess )
 {
 	DSSL_CipherSuite* suite = NULL;
-	#ifdef HAVE_LIBGCRYPT
-	int rc;
-	gcry_md_hd_t gcry_h;
-	int gcry_algo;
-	unsigned int gcry_len;
-	void *gcry_data;
-	#endif
 
 	switch( sess->version )
 	{
@@ -258,25 +254,20 @@ int ssls_decode_master_secret( DSSL_Session* sess )
 			suite = DSSL_GetSSL3CipherSuite( sess->cipher_suite );
 		if( !suite ) return NM_ERROR( DSSL_E_SSL_CANNOT_DECRYPT );
 		
-		#ifdef HAVE_LIBGCRYPT
 		if((sess->flags & (SSF_TLS_SERVER_EXTENDED_MASTER_SECRET|SSF_TLS_CLIENT_EXTENDED_MASTER_SECRET)) == (SSF_TLS_SERVER_EXTENDED_MASTER_SECRET|SSF_TLS_CLIENT_EXTENDED_MASTER_SECRET) &&
 		   sess->handshake_data) {
-			gcry_md_open(&gcry_h, !strcmp(suite->digest, LN_sha384) ? GCRY_MD_SHA384 : GCRY_MD_SHA256, GCRY_MD_FLAG_SECURE);
-			gcry_md_write(gcry_h, sess->handshake_data, sess->handshake_data_size);
-			gcry_algo = gcry_md_get_algo(gcry_h);
-			gcry_len = gcry_md_get_algo_dlen(gcry_algo);
-			gcry_data = malloc(gcry_len);
-			memcpy(gcry_data, gcry_md_read(gcry_h,  gcry_algo), gcry_len);
-			gcry_md_close(gcry_h);
-			rc = tls12_PRF( EVP_get_digestbyname( suite->digest ), sess->PMS, SSL_MAX_MASTER_KEY_LENGTH, 
+			unsigned char md_buf[EVP_MAX_MD_SIZE];
+			unsigned int md_len = 0;
+			const EVP_MD *md = !strcmp(suite->digest, LN_sha384) ? EVP_sha384() : EVP_sha256();
+			if(!EVP_Digest(sess->handshake_data, sess->handshake_data_size, md_buf, &md_len, md, NULL)) {
+				return NM_ERROR( DSSL_E_SSL_CANNOT_DECRYPT );
+			}
+			return tls12_PRF( EVP_get_digestbyname( suite->digest ), sess->PMS, SSL_MAX_MASTER_KEY_LENGTH, 
 						"extended " TLS_MD_MASTER_SECRET_CONST,
-						gcry_data, gcry_len, 
+						md_buf, md_len, 
 						NULL, 0,
 						sess->master_secret, sizeof( sess->master_secret ) );
-			free(gcry_data);
-			return(rc);
 		} else 
-		#endif
 		{
 			return tls12_PRF( EVP_get_digestbyname( suite->digest ), sess->PMS, SSL_MAX_MASTER_KEY_LENGTH, 
 						TLS_MD_MASTER_SECRET_CONST, 
@@ -334,22 +325,39 @@ int ssls_generate_keys( DSSL_Session* sess )
 
 	int rc = DSSL_RC_OK;
 
-	_ASSERT( sess->c_dec.compression_data_new == NULL );
-	_ASSERT( sess->s_dec.compression_data_new == NULL );
-	_ASSERT( sess->c_dec.compression_method_new == 0 );
-	_ASSERT( sess->s_dec.compression_method_new == 0 );
-
 	memset(c_iv_buf, 0, sizeof(c_iv_buf));
 	memset(s_iv_buf, 0, sizeof(s_iv_buf));
+
+	/* free any previously allocated pending compression state */
+	if( sess->s_dec.compression_method_new != 0 || sess->s_dec.compression_data_new != NULL )
+	{
+		dssl_compr_deinit( sess->s_dec.compression_method_new, sess->s_dec.compression_data_new );
+		sess->s_dec.compression_method_new = 0;
+		sess->s_dec.compression_data_new = NULL;
+	}
+	if( sess->c_dec.compression_method_new != 0 || sess->c_dec.compression_data_new != NULL )
+	{
+		dssl_compr_deinit( sess->c_dec.compression_method_new, sess->c_dec.compression_data_new );
+		sess->c_dec.compression_method_new = 0;
+		sess->c_dec.compression_data_new = NULL;
+	}
 
 	/* set new compression algorithm */
 	if( sess->compression_method != 0 )
 	{
+		rc = dssl_compr_init( sess->compression_method, &sess->s_dec.compression_data_new );
+		if( rc != DSSL_RC_OK ) return rc;
 		sess->s_dec.compression_method_new = sess->compression_method;
-		sess->c_dec.compression_method_new = sess->compression_method;
 
-		dssl_compr_init( sess->s_dec.compression_method_new, &sess->s_dec.compression_data_new );
-		dssl_compr_init( sess->c_dec.compression_method_new, &sess->c_dec.compression_data_new );
+		rc = dssl_compr_init( sess->compression_method, &sess->c_dec.compression_data_new );
+		if( rc != DSSL_RC_OK )
+		{
+			dssl_compr_deinit( sess->s_dec.compression_method_new, sess->s_dec.compression_data_new );
+			sess->s_dec.compression_method_new = 0;
+			sess->s_dec.compression_data_new = NULL;
+			return rc;
+		}
+		sess->c_dec.compression_method_new = sess->compression_method;
 	}
 
 	if( sess->c_dec.cipher_new != NULL )
@@ -375,6 +383,11 @@ int ssls_generate_keys( DSSL_Session* sess )
 	sess->dssl_cipher_suite = suite;
 	c = EVP_get_cipherbyname( suite->enc );
 	digest = EVP_get_digestbyname( suite->digest );
+	if( (c == NULL && (!suite->enc || strcmp(suite->enc, "null") != 0)) ||
+	    (c != NULL && EVP_CIPHER_mode(c) == EVP_CIPH_CCM_MODE) )
+	{
+		return NM_ERROR( DSSL_E_SSL_CANNOT_DECRYPT );
+	}
 
 	/* calculate key length and IV length */
 	if( c != NULL ) 
@@ -586,8 +599,8 @@ int ssls_generate_keys( DSSL_Session* sess )
 
 	if( s_cipher )
 	{
-		EVP_CIPHER_CTX_free( c_cipher );
-		c_cipher = NULL;
+		EVP_CIPHER_CTX_free( s_cipher );
+		s_cipher = NULL;
 	}
 
 	return rc;
@@ -718,7 +731,18 @@ int ssls_lookup_session( DSSL_Session* sess )
 
 	if( !sess_data ) return NM_ERROR( DSSL_E_SSL_SESSION_NOT_IN_CACHE );
 
-	dssl_SessionKT_AddRef( sess_data );
+	if( (sess->flags & SSF_SESSION_CACHED) &&
+		memcmp( sess->cached_session_id, sess->session_id, DSSL_SESSION_ID_SIZE ) != 0 )
+	{
+		dssl_SessionKT_Release( sess->env->session_cache, sess->cached_session_id );
+		sess->flags &= ~SSF_SESSION_CACHED;
+	}
+	if( !(sess->flags & SSF_SESSION_CACHED) )
+	{
+		dssl_SessionKT_AddRef( sess_data );
+		memcpy( sess->cached_session_id, sess->session_id, DSSL_SESSION_ID_SIZE );
+		sess->flags |= SSF_SESSION_CACHED;
+	}
 	memcpy( sess->master_secret, sess_data->master_secret, SSL3_MASTER_SECRET_SIZE );
 	sess->master_key_len = sess_data->master_secret_len;
 
@@ -742,16 +766,33 @@ void ssls_store_session( DSSL_Session* sess )
 	_ASSERT( sess->env );
 	if( !sess->env->session_cache ) return;
 
+	if( (sess->flags & SSF_SESSION_CACHED) &&
+		memcmp( sess->cached_session_id, sess->session_id, DSSL_SESSION_ID_SIZE ) != 0 )
+	{
+		dssl_SessionKT_Release( sess->env->session_cache, sess->cached_session_id );
+		sess->flags &= ~SSF_SESSION_CACHED;
+	}
+
 	sess_data = dssl_SessionKT_Find( sess->env->session_cache, sess->session_id );
 
 	if( sess_data )
 	{
 		memcpy( sess_data->master_secret, sess->master_secret, SSL3_MASTER_SECRET_SIZE );
 		sess_data->master_secret_len = sess->master_key_len;
+		if( !(sess->flags & SSF_SESSION_CACHED) )
+		{
+			dssl_SessionKT_AddRef( sess_data );
+			memcpy( sess->cached_session_id, sess->session_id, DSSL_SESSION_ID_SIZE );
+			sess->flags |= SSF_SESSION_CACHED;
+		}
 	}
 	else
 	{
-		dssl_SessionKT_Add( sess->env->session_cache, sess );
+		if( dssl_SessionKT_Add( sess->env->session_cache, sess ) )
+		{
+			memcpy( sess->cached_session_id, sess->session_id, DSSL_SESSION_ID_SIZE );
+			sess->flags |= SSF_SESSION_CACHED;
+		}
 	}
 }
 
@@ -813,15 +854,25 @@ EVP_PKEY* ssls_try_ssl_keys( DSSL_Session* sess, u_char* data, uint32_t len)
 	for(i = 0; i < env->key_count; i++)
 	{
 		int idx = (i + env->keys_try_index) % env->key_count;
+		EVP_PKEY *candidate = env->keys[idx];
+		RSA *rsa = NULL;
+		int rsa_size = 0;
+		int pms_len = -1;
 
-		int pms_len = RSA_private_decrypt( len, data, pms_buff, 
-				EVP_PKEY_get0_RSA( env->keys[idx] ), RSA_PKCS1_PADDING );
+		if( !candidate || EVP_PKEY_id( candidate ) != EVP_PKEY_RSA ) continue;
+		rsa = (RSA*)EVP_PKEY_get0_RSA( candidate );
+		rsa_size = rsa ? EVP_PKEY_size( candidate ) : 0;
+		if( rsa_size <= 0 || (size_t)rsa_size > sizeof(pms_buff) || len > (uint32_t)rsa_size ) continue;
+
+		pms_len = RSA_private_decrypt( (int)len, data, pms_buff, rsa, RSA_PKCS1_PADDING );
+		OPENSSL_cleanse( pms_buff, (size_t)rsa_size );
 
 		if( pms_len != -1 )
 		{
-			pk = env->keys[idx];
+			pk = candidate;
 			break;
 		}
+		ERR_clear_error();
 	}
 
 	/* increment the 'start from' index */
@@ -949,22 +1000,39 @@ int ssls_store_new_ticket(DSSL_Session* sess, u_char* ticket, uint32_t len)
 	}
 }
 
+#define DSSL_HANDSHAKE_DATA_MAX_LEN (256 * 1024)
+
 void ssls_handshake_data_append(DSSL_Session* sess, u_char* data, uint32_t len)
 {
-	void *handshake_data_new;
+	u_char *handshake_data_new;
+
+	if(!len) return;
+	if(len > DSSL_HANDSHAKE_DATA_MAX_LEN || sess->handshake_data_size > DSSL_HANDSHAKE_DATA_MAX_LEN - len)
+	{
+		ssls_handshake_data_free(sess);
+		return;
+	}
 
 	if(sess->handshake_data)
 	{
-		handshake_data_new = malloc(sess->handshake_data_size + len);
-		memcpy(handshake_data_new, sess->handshake_data, sess->handshake_data_size);
+		handshake_data_new = (u_char*)realloc(sess->handshake_data, sess->handshake_data_size + len);
+		if(!handshake_data_new)
+		{
+			ssls_handshake_data_free(sess);
+			return;
+		}
 		memcpy(handshake_data_new + sess->handshake_data_size, data, len);
-		free(sess->handshake_data);
 		sess->handshake_data = handshake_data_new;
 		sess->handshake_data_size += len;
 	} 
 	else
 	{
 		sess->handshake_data = malloc(len);
+		if(!sess->handshake_data)
+		{
+			sess->handshake_data_size = 0;
+			return;
+		}
 		memcpy(sess->handshake_data, data, len);
 		sess->handshake_data_size = len;
 	}

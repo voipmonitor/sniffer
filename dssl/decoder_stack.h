@@ -67,6 +67,7 @@ struct dssl_decoder_stack_
 	DSSL_Session*	sess;
 	
 	uint16_t	version;
+	uint8_t		tls_session_active;
 };
 
 

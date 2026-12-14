@@ -53,6 +53,7 @@ struct DSSL_handshake_buffer_
 #define SSF_TLS_SERVER_EXTENDED_MASTER_SECRET	0x0200
 
 #define SSF_ENCRYPT_THEN_MAC			0x0400
+#define SSF_SESSION_CACHED			0x0800
 
 
 struct DSSL_Session_get_keys_data_item
@@ -98,6 +99,7 @@ struct DSSL_Session_
 	#endif //(OPENSSL_VERSION_NUMBER < 0x10100000L)
 
 	u_char				session_id[DSSL_SESSION_ID_SIZE];
+	u_char				cached_session_id[DSSL_SESSION_ID_SIZE];
 	uint32_t			flags;
 	
 	DSSL_ServerInfo*	ssl_si;

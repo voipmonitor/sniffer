@@ -108,17 +108,20 @@ static int ssl3_calculate_handshake_hash( DSSL_Session* sess, NM_PacketDir dir,
 	u_char* sender; uint32_t sender_len;
 	static u_char sender_c[] = "\x43\x4c\x4e\x54";
 	static u_char sender_s[] = "\x53\x52\x56\x52";
-	const EVP_MD* md = EVP_MD_CTX_md( ctx );
+	const EVP_MD* md = ctx ? EVP_MD_CTX_md( ctx ) : NULL;
 
 	_ASSERT( dir == ePacketDirFromClient || dir == ePacketDirFromServer );
+	if( !md ) return 0;
 
 	md_size = EVP_MD_size( md );
+	if( !md_size ) return 0;
 	pad_size = (48/md_size)*md_size;
 
 	sender = ( dir == ePacketDirFromClient ) ? sender_c : sender_s;
 	sender_len = 4;
 
 	md_ctx = EVP_MD_CTX_create();
+	if( !md_ctx ) return 0;
 	EVP_MD_CTX_init( md_ctx );
 	EVP_MD_CTX_copy_ex( md_ctx, ctx );
 
@@ -148,9 +151,11 @@ int ssl3_decode_finished( DSSL_Session* sess, NM_PacketDir dir, u_char* data, ui
 
 	md5_hash_len = ssl3_calculate_handshake_hash( sess, dir, 
 			sess->handshake_digest_md5, hash );
+	if( !md5_hash_len ) return NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
 	
 	sha_hash_len = ssl3_calculate_handshake_hash( sess, dir, 
 		sess->handshake_digest_sha, hash + md5_hash_len );
+	if( !sha_hash_len ) return NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
 	
 	if( len != sha_hash_len + md5_hash_len ) rc = NM_ERROR( DSSL_E_SSL_BAD_FINISHED_DIGEST );
 
@@ -230,6 +235,17 @@ int tls1_decode_finished( DSSL_Session* sess, NM_PacketDir dir, u_char* data, ui
 
 	_ASSERT( sess->version >= TLS1_VERSION );
 	if( len != 12 ) return NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+	if( sess->version >= TLS1_2_VERSION )
+	{
+		if( !sess->handshake_digest || !EVP_MD_CTX_md( sess->handshake_digest ) )
+			return NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
+	}
+	else
+	{
+		if( !sess->handshake_digest_md5 || !EVP_MD_CTX_md( sess->handshake_digest_md5 ) ||
+		    !sess->handshake_digest_sha || !EVP_MD_CTX_md( sess->handshake_digest_sha ) )
+			return NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
+	}
 
 	label = (dir == ePacketDirFromClient) ? TLS_MD_CLIENT_FINISH_CONST : TLS_MD_SERVER_FINISH_CONST;
 	
@@ -260,11 +276,14 @@ int tls1_decode_finished( DSSL_Session* sess, NM_PacketDir dir, u_char* data, ui
 	EVP_MD_CTX_destroy( digest );
 
 	if ( sess->version == TLS1_2_VERSION )
-		rc = tls12_PRF( EVP_get_digestbyname( sess->dssl_cipher_suite->digest ), sess->master_secret, sizeof( sess->master_secret ),
+	{
+		if( !sess->dssl_cipher_suite ) return NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
+		rc = tls12_PRF( sess->dssl_cipher_suite->digest ? EVP_get_digestbyname( sess->dssl_cipher_suite->digest ) : NULL, sess->master_secret, sizeof( sess->master_secret ),
 			label, 
 			buf, (uint32_t)(cur_ptr - buf),
 			NULL, 0, 
 			prf_out, sizeof( prf_out) );
+	}
 	else
 		rc = tls1_PRF( sess->master_secret, sizeof( sess->master_secret ),
 			label, 

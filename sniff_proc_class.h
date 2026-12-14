@@ -456,6 +456,7 @@ public:
 	bool existsStream(vmIP saddr, vmPort sport, vmIP daddr, vmPort dport);
 	bool existsStream(sStreamId *sid);
 	void cleanup(timeval time, list<sDataRslt> *dataRslt);
+	void cleanupStream(vmIP saddr, vmPort sport, vmIP daddr, vmPort dport, list<sDataRslt> *dataRslt = NULL);
 private:
 	sDataRslt complete(sStreamId *streamId, sData *b_data);
 private:

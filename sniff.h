@@ -1347,14 +1347,21 @@ private:
 	struct s_link_id : public d_item<vmIPport> {
 	};
 	struct s_item {
-		s_item(packet_s *packet, u_int64_t time_ms) : packet(packet), time_ms(time_ms) {}
+		s_item(packet_s *packet, u_int64_t time_ms, u_int64_t seq) : packet(packet), time_ms(time_ms), seq(seq) {}
 		packet_s *packet;
 		u_int64_t time_ms;
+		u_int64_t seq;
 	};
 	struct s_link {
 		u_int64_t first_time_ms;
 		u_int64_t last_time_ms;
+		u_int64_t last_seq;
 		list<s_item> queue;
+	};
+	static const unsigned link_buckets_size = 256;
+	struct s_link_bucket {
+		volatile u_int32_t count;
+		volatile u_int64_t last_seq;
 	};
 public:
 	link_packets_queue() {
@@ -1364,6 +1371,8 @@ public:
 		expiration_link_ms = 10000;
 		expiration_link_count = 20;
 		packets_counter = 0;
+		next_seq = 0;
+		memset((void*)link_buckets, 0, sizeof(link_buckets));
 	}
 	~link_packets_queue() {
 		destroyAll();
@@ -1382,6 +1391,7 @@ public:
 		s_link_id id;
 		createId(&id, packetS);
 		s_link *link = NULL;
+		bool new_link = false;
 		map<s_link_id, s_link*>::iterator iter_link = links.find(id);
 		if(iter_link != links.end()) {
 			link = iter_link->second;
@@ -1390,65 +1400,64 @@ public:
 			link = new FILE_LINE(0) s_link;
 			links[id] = link;
 			link->first_time_ms = time_ms;
+			link->last_seq = 0;
+			new_link = true;
 		}
-		link->queue.push_back(s_item(packetS, time_ms));
+		u_int64_t seq = ++next_seq;
+		link->queue.push_back(s_item(packetS, time_ms, seq));
 		__SYNC_INC(packets_counter);
 		link->last_time_ms = time_ms;
+		link->last_seq = seq;
 		if(!link->first_time_ms) {
 			link->first_time_ms = time_ms;
 		}
 		if(keep) {
 			((packet_s_process_0*)packetS)->set_reuse_counter();
 		}
+		unsigned b = hashId(id);
+		VM_ATOMIC_STORE_RELEASE(link_buckets[b].last_seq, seq);
+		if(new_link) {
+			__SYNC_INC(link_buckets[b].count);
+		}
+		packetS->blockstore_addflag(121 /*pb lock flag*/);
 		if(use_lock) {
 			unlock();
 		}
-		packetS->blockstore_addflag(121 /*pb lock flag*/);
 		#if DEBUG_DTLS_QUEUE
 		static unsigned _c = 0;
 		cout << " * queue dtls " << (++_c) << endl;
 		#endif
 	}
-	void moveToPacket(packet_s_process_0 *packetS, bool keep) {
-		s_link_id id;
-		createId(&id, packetS);
-		s_link *link = NULL;
-		map<s_link_id, s_link*>::iterator iter_link = links.find(id);
-		if(iter_link != links.end()) {
-			link = iter_link->second;
-			#if DEBUG_DTLS_QUEUE
-			cout << " * INSERT DTLS: " << link->queue.size() << endl;
-			#endif
-			for(list<s_item>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
-				packetS->insert_packet((packet_s_process_0*)iter->packet);
-				if(keep) {
-					((packet_s_process_0*)iter->packet)->set_reuse_counter();
-				} else {
-					__SYNC_DEC(packets_counter);
-				}
-				((packet_s_process_0*)iter->packet)->blockstore_addflag(122 /*pb lock flag*/);
-				#if DEBUG_DTLS_QUEUE
-				static unsigned _c = 0;
-				cout << " * insert dtls " << (++_c) << " rc:" << ((int)((packet_s_process_0*)iter->packet)->reuse_counter) << endl;
-				#endif
-			}
-			if(!keep) {
-				delete link;
-				links.erase(iter_link);
-			}
+	void moveToPacket(packet_s_process_0 *packetS, bool keep, u_int64_t min_seq = 0);
+	inline bool tryMoveToPacket(packet_s_process_0 *packetS, Call *call, bool keep, bool use_lock) {
+		if(!existsContent() || packetS->insert_packets) {
+			return(false);
 		}
+		s_link_id link_id;
+		createId(&link_id, packetS);
+		u_int64_t hint_seq = existsLinkHint(link_id);
+		if(!hint_seq) {
+			return(false);
+		}
+		return(_tryMoveToPacket(packetS, call, link_id, hint_seq, keep, use_lock));
 	}
 	inline bool existsContent() {
-		return(links.size() > 0);
+		return(VM_ATOMIC_LOAD_RELAXED(packets_counter) > 0);
 	}
-	inline unsigned existsLink(packet_s *packetS) {
-		s_link_id id;
-		createId(&id, packetS);
+	inline u_int64_t existsLink(const s_link_id &id) {
 		map<s_link_id, s_link*>::iterator iter = links.find(id);
 		if(iter == links.end()) {
 			return(0);
 		}
-		return(iter->second->queue.size());
+		return(iter->second->last_seq);
+	}
+	inline u_int64_t existsLink(packet_s *packetS, d_item<vmIPport> *rslt_id = NULL) {
+		s_link_id id;
+		createId(&id, packetS);
+		if(rslt_id) {
+			*rslt_id = id;
+		}
+		return(existsLink(id));
 	}
 	inline u_int32_t countLinks() {
 		return(links.size());
@@ -1466,6 +1475,20 @@ public:
 		__SYNC_UNLOCK(sync);
 	}
 private:
+	bool _tryMoveToPacket(packet_s_process_0 *packetS, Call *call, const s_link_id &link_id, u_int64_t hint_seq, bool keep, bool use_lock);
+	static inline unsigned hashId(const d_item<vmIPport> &id) {
+		u_int64_t h = (u_int64_t)id.items[0].ip.hash() ^ ((u_int64_t)id.items[1].ip.hash() * 2654435761ull) ^
+			      ((u_int64_t)id.items[0].port.getPort() << 16) ^ (u_int64_t)id.items[1].port.getPort();
+		h ^= h >> 32;
+		return((unsigned)((h ^ (h >> 24) ^ (h >> 16) ^ (h >> 8)) & (link_buckets_size - 1)));
+	}
+	inline u_int64_t existsLinkHint(const d_item<vmIPport> &id) {
+		unsigned b = hashId(id);
+		if(!VM_ATOMIC_LOAD_ACQUIRE(link_buckets[b].count)) {
+			return(0);
+		}
+		return(VM_ATOMIC_LOAD_ACQUIRE(link_buckets[b].last_seq));
+	}
 	inline void createId(s_link_id *id, packet_s *packetS) {
 		vmIPport src = vmIPport(packetS->saddr_(), packetS->source_());
 		vmIPport dst = vmIPport(packetS->daddr_(), packetS->dest_());
@@ -1485,6 +1508,8 @@ private:
 	unsigned expiration_link_ms;
 	unsigned expiration_link_count;
 	volatile u_int64_t packets_counter;
+	u_int64_t next_seq;
+	s_link_bucket link_buckets[link_buckets_size];
 friend class ProcessRtpPacket;
 };
 

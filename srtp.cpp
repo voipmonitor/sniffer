@@ -113,6 +113,7 @@ RTPsecure::RTPsecure(eMode mode, Call *call, CallBranch *c_branch, int index_ip_
 	decrypt_rtcp_ok = 0;
 	decrypt_rtcp_failed = 0;
 	last_client_random_at_us = 0;
+	last_client_random_attempts = 0;
 }
 
 RTPsecure::~RTPsecure() {
@@ -227,6 +228,7 @@ void RTPsecure::prepare_decrypt(vmIP saddr, vmIP daddr, vmPort sport, vmPort dpo
 	}
 	if(call && is_dtls() && 
 	   (!cryptoConfigVector.size() || 
+	    (!decrypt_rtp_ok && !decrypt_rtcp_ok && (callFromRtcp ? decrypt_rtcp_failed : decrypt_rtp_failed) < 20) ||
 	    (call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us))) {
 		for(int pass_source_dtls_object = 0; pass_source_dtls_object < (opt_ssl_dtls_handshake_safe >= 2 ? 2 : 1); pass_source_dtls_object++) {
 			cDtls *source_dtls_object = pass_source_dtls_object == 0 ? call->dtls.ctx : &dtls_handshake_safe_links;
@@ -271,13 +273,20 @@ void RTPsecure::prepare_decrypt(vmIP saddr, vmIP daddr, vmPort sport, vmPort dpo
 						}
 						delete keys_item;
 					}
-					if(call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us) {
+					if(pass_source_dtls_object == 0 && call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us) {
 						last_client_random_at_us = call->dtls.ctx->getLastClientRandomAt_us();
+						last_client_random_attempts = 0;
 					}
 					if(added_key) {
 						break;
 					}
 				}
+			}
+		}
+		if(call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us) {
+			if(++last_client_random_attempts >= 20) {
+				last_client_random_at_us = call->dtls.ctx->getLastClientRandomAt_us();
+				last_client_random_attempts = 0;
 			}
 		}
 	}
@@ -375,7 +384,9 @@ bool RTPsecure::decrypt_rtp(u_char *data, unsigned *data_len, u_char *payload, u
 		}
 	}
 	if(!rtp) {
-		if(call && call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us) {
+		if(call && is_dtls() &&
+		   ((!decrypt_rtp_ok && !decrypt_rtcp_ok && decrypt_rtp_failed < 20) ||
+		    (call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us))) {
 			prepare_decrypt(saddr, daddr, sport, dport, false, time_us);
 		}
 		bool counter_packet_inc = false;
@@ -598,7 +609,7 @@ bool RTPsecure::decrypt_rtcp(u_char *data, unsigned *data_len, u_int64_t time_us
 			bool rslt_decrypt = false;
 			if(*data_len > (rtcp_tag_size() + rtcp_unencrypt_header_len + rtcp_unencrypt_footer_len)) {
 				++rtcp->counter_packets;
-				rslt_decrypt = mode == mode_native ?
+				rslt_decrypt = (verify_only || mode == mode_native) ?
 					       decrypt_rtcp_native(data, data_len) :
 					       decrypt_rtcp_libsrtp(data, data_len);
 			}
@@ -606,7 +617,7 @@ bool RTPsecure::decrypt_rtcp(u_char *data, unsigned *data_len, u_int64_t time_us
 				++decrypt_rtcp_ok;
 				return(true);
 			} else {
-				if(saddr.isSet() && call && call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us) {
+				if(saddr.isSet()) {
 					prepare_decrypt(saddr, daddr, sport, dport, true, time_us);
 				}
 				if(cryptoConfigVector.size() > 1 &&
@@ -617,7 +628,9 @@ bool RTPsecure::decrypt_rtcp(u_char *data, unsigned *data_len, u_int64_t time_us
 		} 
 	}
 	if(!rtcp) {
-		if(saddr.isSet() && call && call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us) {
+		if(saddr.isSet() && call && is_dtls() &&
+		   ((!decrypt_rtp_ok && !decrypt_rtcp_ok && decrypt_rtcp_failed < 20) ||
+		    (call->dtls.ctx && call->dtls.ctx->getLastClientRandomAt_us() > last_client_random_at_us))) {
 			prepare_decrypt(saddr, daddr, sport, dport, true, time_us);
 		}
 		bool counter_packet_inc = false;
@@ -636,7 +649,7 @@ bool RTPsecure::decrypt_rtcp(u_char *data, unsigned *data_len, u_int64_t time_us
 					++rtcp->counter_packets;
 					counter_packet_inc = true;
 				}
-				if(!(mode == mode_native ?
+				if(!((verify_only || mode == mode_native) ?
 				      decrypt_rtcp_native(data, data_len) :
 				      decrypt_rtcp_libsrtp(data, data_len))) {
 					term();
@@ -754,7 +767,7 @@ bool RTPsecure::init() {
 	}
 	rtp = new FILE_LINE(0) sDecrypt;
 	rtcp = new FILE_LINE(0) sDecrypt;
-	if(mode == mode_native) {
+	if(verify_only || mode == mode_native) {
 		return(init_native());
 	} else {
 		return(init_libsrtp());

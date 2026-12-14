@@ -777,7 +777,10 @@ public:
 		this->uData = uData;
 		this->uData2 = uData2;
 		this->uData2_last = uData2;
-		this->check_duplicity_seq = NULL;
+		this->check_duplicity_seq[0] = NULL;
+		this->check_duplicity_seq[1] = NULL;
+		this->check_duplicity_seq_count[0] = 0;
+		this->check_duplicity_seq_count[1] = 0;
 		this->check_duplicity_seq_length = 10;
 		this->counter = 0;
 		this->exists_sip = false;
@@ -956,7 +959,8 @@ public:
 	void addRemainData(TcpReassemblyDataItem::eDirection direction, u_int32_t ack, u_int32_t seq, u_char *data, u_int32_t datalen, u_int32_t time_s);
 	void clearRemainData(TcpReassemblyDataItem::eDirection direction);
 	void cleanupRemainData(TcpReassemblyDataItem::eDirection direction, u_int32_t time_s);
-	u_char *completeRemainData(TcpReassemblyDataItem::eDirection direction, u_int32_t *rslt_datalen, u_int32_t ack, u_int32_t seq, u_char *data, u_int32_t datalen, u_int32_t skip_first_items);
+	u_char *completeRemainData(TcpReassemblyDataItem::eDirection direction, u_int32_t *rslt_datalen, u_int32_t ack, u_int32_t seq, u_char *data, u_int32_t datalen, u_int32_t skip_first_items,
+				   u_int32_t *last_ack = NULL, u_int32_t *last_seq = NULL, u_int32_t *last_datalen = NULL);
 	bool getFirstBytesOfCompleteRemainData(TcpReassemblyDataItem::eDirection direction, u_int32_t skip_first_items,
 					       u_int32_t ack, u_int32_t seq, u_char *data, u_int32_t datalen,
 					       u_char *first_bytes_data, u_int32_t *all_datalen);
@@ -984,7 +988,7 @@ public:
 	list<d_u_int32_t> *getSipOffsets();
 	void joinSipOffsets();
 	void clearCompleteStreamsData();
-	bool checkDuplicitySeq(u_int32_t newSeq);
+	bool checkDuplicitySeq(TcpReassemblyDataItem::eDirection direction, u_int32_t newSeq);
 	bool getHasUnencryptedSipState() {
 		return(has_unencrypted_sip_state);
 	}
@@ -1053,7 +1057,8 @@ private:
 	u_int32_t remainDataSize[2];
 	u_int32_t remainDataFailCounter[2];
 	bool skip_websocket_inflate_link_timeout_due_to_fin_rst;
-	u_int32_t *check_duplicity_seq;
+	u_int32_t *check_duplicity_seq[2];
+	unsigned check_duplicity_seq_count[2];
 	unsigned check_duplicity_seq_length;
 	list<d_u_int32_t> sip_offsets;
 	u_int64_t counter;
@@ -1076,7 +1081,7 @@ public:
 		pcap_pkthdr *header; 
 		iphdr2 *header_ip; 
 		u_char *packet;
-		bool alloc_packet;
+		e_packet_alloc_type alloc_packet;
 		pcap_block_store *block_store; 
 		int block_store_index;
 		bool block_store_locked;
@@ -1092,7 +1097,7 @@ public:
 public:
 	TcpReassembly(eType type);
 	~TcpReassembly();
-	void push_tcp(pcap_pkthdr *header, iphdr2 *header_ip, u_char *packet, bool alloc_packet,
+	void push_tcp(pcap_pkthdr *header, iphdr2 *header_ip, u_char *packet, e_packet_alloc_type alloc_packet,
 		      pcap_block_store *block_store, int block_store_index, bool block_store_locked,
 		      u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
 		      void *uData = NULL, void *uData2 = NULL, bool isSip = false);
@@ -1330,6 +1335,19 @@ private:
 		   pcap_block_store *block_store, int block_store_index,
 		   u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
 		   void *uData, void *uData2, bool isSip);
+	void freePacket(pcap_pkthdr *header, u_char *packet, e_packet_alloc_type alloc_packet) {
+		if(alloc_packet > _t_packet_alloc_na) {
+			if(alloc_packet & _t_packet_alloc_header_plus) {
+				delete (pcap_pkthdr_plus*)header;
+			} else if(alloc_packet & _t_packet_alloc_header_std) {
+				delete header;
+			}
+			#if DEBUG_ALLOC_PACKETS
+			debug_alloc_packet_free(packet);
+			#endif
+			delete [] packet;
+		}
+	}
 	void createCleanupThread();
 	void createPacketThread();
 	void *cleanupThreadFunction(void *);

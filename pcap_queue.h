@@ -778,18 +778,6 @@ struct sPcapStatData {
 		void get_values(vector<sValue> &out) const;
 		void get_help(sHelp &out) const;
 	} ssl;
-	struct sSslWs {
-		unsigned int calls;
-		unsigned int sessions_size;
-		bool valid;
-		sSslWs() { memset((void*)this, 0, sizeof(*this)); }
-		void load();
-		string title() const { return("tsslWS"); }
-		string render(bool with_title = true) const;
-		void get_sections(vector<sValue> &out) const { if(valid) { out.push_back(sValue(title(), render(false))); } }
-		void get_values(vector<sValue> &out) const;
-		void get_help(sHelp &out) const;
-	} ssl_ws;
 	struct sDtls {
 		u_int32_t queue_links;
 		u_int32_t queue_packets;

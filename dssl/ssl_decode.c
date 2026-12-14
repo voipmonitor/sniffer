@@ -111,7 +111,7 @@ static int ssl_decrypt_record( dssl_decoder_stack* stack, u_char* data, uint32_t
 
 	_ASSERT( stack );
 	_ASSERT( stack->sess );
-	_ASSERT( stack->cipher );
+	_ASSERT( stack->cipher || stack->sess->tls_session );
 
 	rc = ssls_get_decrypt_buffer( stack->sess, &buf, buf_len );
 	if( rc != DSSL_RC_OK ) return rc;
@@ -120,15 +120,11 @@ static int ssl_decrypt_record( dssl_decoder_stack* stack, u_char* data, uint32_t
 	    (stack->sess->version == TLS1_3_VERSION || stack->sess->version == TLS1_2_VERSION || 
 	     ((stack->sess->version == TLS1_1_VERSION || stack->sess->version == TLS1_VERSION) && stack->sess->tls_12_sessionkey_via_ws)) )
 	{
-		if( record_type == SSL3_RT_HANDSHAKE )
+		if( stack->sess->version == TLS1_3_VERSION && (record_type == SSL3_RT_HANDSHAKE || record_type == SSL3_RT_CHANGE_CIPHER_SPEC) )
 		{
-			extern u_int8_t ssl3_handshake_record_is_ok_plain( u_char* data, uint32_t len );
-			if( ssl3_handshake_record_is_ok_plain( data, len ) )
-			{
-				*out = NULL;
-				*out_len = 0;
-				return(DSSL_RC_TLS_OK);
-			}
+			*out = NULL;
+			*out_len = 0;
+			return(DSSL_RC_TLS_OK);
 		} 
 		if( tls_decrypt_record(stack->sess, data, len, record_type, record_version, is_from_server, buf, buf_len, &buf_len) )
 		{
@@ -218,7 +214,7 @@ static int ssl_decrypt_record( dssl_decoder_stack* stack, u_char* data, uint32_t
 	/* strip the padding */
 	if( block_size != 1 )
 	{
-		if( buf[buf_len-1] >= buf_len - 1 ) return NM_ERROR( DSSL_E_SSL_DECRYPTION_ERROR );
+		if( buf_len == 0 || buf[buf_len-1] >= buf_len ) return NM_ERROR( DSSL_E_SSL_DECRYPTION_ERROR );
 		buf_len -= buf[buf_len-1] + 1;
 	}
 	
@@ -227,10 +223,10 @@ static int ssl_decrypt_record( dssl_decoder_stack* stack, u_char* data, uint32_t
 	/* ignore auth tag, which is 16 (for CCM/GCM) or 8 (for CCM-8) bytes */
 	if ( EVP_CIPH_GCM_MODE == stack->sess->cipher_mode || EVP_CIPH_CCM_MODE == stack->sess->cipher_mode )
 	{
-		if (NULL == stack->sess->dssl_cipher_suite->extra_info)
-			buf_len -= EVP_GCM_TLS_TAG_LEN;
-		else
-			buf_len -= (size_t)stack->sess->dssl_cipher_suite->extra_info;
+		size_t tag_len = (NULL == stack->sess->dssl_cipher_suite->extra_info) ?
+			EVP_GCM_TLS_TAG_LEN : (size_t)stack->sess->dssl_cipher_suite->extra_info;
+		if( buf_len < tag_len ) return NM_ERROR( DSSL_E_SSL_DECRYPTION_ERROR );
+		buf_len -= tag_len;
 	}
 
 	*out = buf;
@@ -303,9 +299,10 @@ int ssl3_record_layer_decoder( void* decoder_stack, NM_PacketDir dir,
 			ssls_handshake_data_free(stack->sess);
 		}
 		if(rc == DSSL_RC_OK &&
-		   (stack->sess->flags & SSF_TLS_CLIENT_EXTENDED_MASTER_SECRET)) 
+		   (stack->sess->flags & SSF_TLS_CLIENT_EXTENDED_MASTER_SECRET) &&
+		   *processed > SSL3_HEADER_LEN) 
 		{
-			ssls_handshake_data_append(stack->sess, data + SSL3_HEADER_LEN, len - SSL3_HEADER_LEN);
+			ssls_handshake_data_append(stack->sess, data + SSL3_HEADER_LEN, *processed - SSL3_HEADER_LEN);
 		}
 		return rc;
 	}
@@ -365,33 +362,51 @@ int ssl3_record_layer_decoder( void* decoder_stack, NM_PacketDir dir,
 		recLen = encrypted_len;
 	}
 
-	if( rc == DSSL_RC_OK && 
-	    (stack->cipher || 
-	     (stack->sess->tls_session && 
-	      (stack->sess->version == TLS1_3_VERSION || stack->sess->version == TLS1_2_VERSION || 
-	       ((stack->sess->version == TLS1_1_VERSION || stack->sess->version == TLS1_VERSION) && stack->sess->tls_12_sessionkey_via_ws)))) )
+	if( rc == DSSL_RC_OK )
 	{
-		rc = ssl_decrypt_record( stack, data, recLen, &data, &recLen, &decrypt_buffer_aquired, record_type, record_version, dir != ePacketDirFromClient );
-		if( rc == DSSL_RC_TLS_OK )
+		int use_tls_ws = stack->sess->tls_session &&
+		                 (stack->sess->version == TLS1_3_VERSION || stack->sess->version == TLS1_2_VERSION ||
+		                  ((stack->sess->version == TLS1_1_VERSION || stack->sess->version == TLS1_VERSION) && stack->sess->tls_12_sessionkey_via_ws));
+		if( use_tls_ws && stack->sess->version != TLS1_3_VERSION && !stack->tls_session_active )
 		{
-			*processed = totalRecLen + SSL3_HEADER_LEN;
-			if( data && record_type == SSL3_RT_APPLICATION_DATA )
+			if( record_type == SSL3_RT_HANDSHAKE )
 			{
-				dssl_decoder_process( &stack->dappdata, dir, data, recLen );
+				*processed = totalRecLen + SSL3_HEADER_LEN;
+				return DSSL_RC_OK;
 			}
-			return(DSSL_RC_OK);
+			else if( record_type == SSL3_RT_APPLICATION_DATA )
+			{
+				stack->tls_session_active = 1;
+			}
+			else
+			{
+				use_tls_ws = 0;
+			}
 		}
-		else if( rc == DSSL_E_TLS_DECRYPT_RECORD )
+		if( stack->cipher || use_tls_ws )
 		{
-			// need continue / next attempt for next packets
-			*processed = totalRecLen + SSL3_HEADER_LEN;
-			return(DSSL_RC_OK);
+			rc = ssl_decrypt_record( stack, data, recLen, &data, &recLen, &decrypt_buffer_aquired, record_type, record_version, dir != ePacketDirFromClient );
+			if( rc == DSSL_RC_TLS_OK )
+			{
+				*processed = totalRecLen + SSL3_HEADER_LEN;
+				if( data && record_type == SSL3_RT_APPLICATION_DATA )
+				{
+					dssl_decoder_process( &stack->dappdata, dir, data, recLen );
+				}
+				return(DSSL_RC_OK);
+			}
+			else if( rc == DSSL_E_TLS_DECRYPT_RECORD )
+			{
+				// need continue / next attempt for next packets
+				*processed = totalRecLen + SSL3_HEADER_LEN;
+				return(DSSL_RC_OK);
+			}
 		}
 	}
 
 	/* check if the record length is still within bounds (failed decryption, etc) */
 	if( rc == DSSL_RC_OK && (recLen > RFC_2246_MAX_COMPRESSED_LENGTH || 
-		recLen > len || (stack->sess->version < TLS1_2_VERSION && stack->md && recLen < EVP_MD_size(stack->md))) )
+		recLen > len || (stack->sess->version < TLS1_2_VERSION && stack->md && !(stack->sess->flags & SSF_ENCRYPT_THEN_MAC) && recLen < EVP_MD_size(stack->md))) )
 	{
 		rc = NM_ERROR(DSSL_E_SSL_INVALID_RECORD_LENGTH);
 	}
@@ -402,32 +417,45 @@ int ssl3_record_layer_decoder( void* decoder_stack, NM_PacketDir dir,
 		u_char mac[EVP_MAX_MD_SIZE*2];
 		u_char* rec_mac = NULL;
 		int mac_size = EVP_MD_size( stack->md );
-		int ivl = EVP_CIPHER_iv_length( EVP_CIPHER_CTX_cipher( stack->cipher ) );
+		int ivl = stack->cipher ? EVP_CIPHER_iv_length( EVP_CIPHER_CTX_cipher( stack->cipher ) ) : 0;
 
 		if ( EVP_CIPH_CBC_MODE == stack->sess->cipher_mode || EVP_CIPH_STREAM_CIPHER == stack->sess->cipher_mode )
-			recLen -= mac_size;
-		rec_mac = data+recLen;
-
-		memset(mac, 0, sizeof(mac) );
-		
-		/* TLS 1.1 and later: remove explicit IV for non-stream ciphers */
-		if ( EVP_CIPH_CBC_MODE == stack->sess->cipher_mode )
 		{
-			if (stack->sess->version >= TLS1_1_VERSION )
+			if( mac_size < 0 || recLen < (uint32_t)mac_size )
 			{
-				if (ivl <= recLen) {
-					recLen -= ivl;
-					data += ivl;
+				rc = NM_ERROR(DSSL_E_SSL_INVALID_RECORD_LENGTH);
+			}
+			else
+			{
+				recLen -= mac_size;
+				rec_mac = data + recLen;
+			}
+		}
+
+		if( rc == DSSL_RC_OK )
+		{
+			memset(mac, 0, sizeof(mac) );
+			
+			/* TLS 1.1 and later: remove explicit IV for non-stream ciphers */
+			if ( EVP_CIPH_CBC_MODE == stack->sess->cipher_mode )
+			{
+				if (stack->sess->version >= TLS1_1_VERSION )
+				{
+					if (ivl < 0 || recLen < (uint32_t)ivl)
+					{
+						rc = NM_ERROR(DSSL_E_SSL_INVALID_RECORD_LENGTH);
+					}
+					else
+					{
+						recLen -= ivl;
+						data += ivl;
+					}
 				}
 			}
 		}
-		
-		if((int32_t)recLen < 0) {
-			return(NM_ERROR(DSSL_E_SSL_INVALID_RECORD_LENGTH));
-		}
 
 		/* AEAD ciphers have no mac */
-		if ( !stack->sess->ignore_error_invalid_mac &&
+		if ( rc == DSSL_RC_OK && !stack->sess->ignore_error_invalid_mac &&
 		     (EVP_CIPH_CBC_MODE == stack->sess->cipher_mode || EVP_CIPH_STREAM_CIPHER == stack->sess->cipher_mode) )
 		{
 			rc = stack->sess->caclulate_mac_proc( stack, record_type, data, recLen, mac );

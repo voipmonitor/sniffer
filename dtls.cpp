@@ -256,6 +256,7 @@ bool cDtlsLink::findSrtpKeys(list<sSrtpKeys*> *keys, Call *call,
 	SimpleBuffer rnd2;
 	rnd2.set(handshake_data.server_random, DTLS_RANDOM_SIZE);
 	SimpleBuffer out;
+	size_t keys_size_orig = keys->size();
 	for(list<eCipherType>::iterator iter_cipher_type = handshake_data.cipher_types.begin(); iter_cipher_type != handshake_data.cipher_types.end(); iter_cipher_type++) {
 		eCipherType cipher_type = *iter_cipher_type;
 		unsigned srtp_key_len = cipherSrtpKeyLen(cipher_type);
@@ -266,6 +267,10 @@ bool cDtlsLink::findSrtpKeys(list<sSrtpKeys*> *keys, Call *call,
 			if(sverb.dtls && ssl_sessionkey_enable()) {
 				log_str += "; dtls_srtp_keys_block failed";
 				ssl_sessionkey_log(log_str);
+			}
+			while(keys->size() > keys_size_orig) {
+				delete keys->back();
+				keys->pop_back();
 			}
 			return(false);
 		}
@@ -301,7 +306,9 @@ bool cDtlsLink::findSrtpKeys(list<sSrtpKeys*> *keys, Call *call,
 		}
 		if(!exists) {
 			keys->push_back(keys_item);
-			call->dtls_keys_add(keys_item);
+			if(call) {
+				call->dtls_keys_add(keys_item);
+			}
 		} else {
 			delete keys_item;
 		}

@@ -140,7 +140,7 @@ void dssl_SessionKT_CleanSessionCache( dssl_SessionKeyTable* tbl )
 		DSSL_SessionKeyData** d = &tbl->table[i];
 		while( *d )
 		{
-			if( (*d)->released_time != 0 && 
+			if( (*d)->refcount == 0 && (*d)->released_time != 0 && 
 				cur_time - (*d)->released_time > tbl->timeout_interval )
 			{
 				SessionKT_RemoveKey( tbl, d );
@@ -154,7 +154,7 @@ void dssl_SessionKT_CleanSessionCache( dssl_SessionKeyTable* tbl )
 }
 
 
-void dssl_SessionKT_Add( dssl_SessionKeyTable* tbl, DSSL_Session* sess )
+int dssl_SessionKT_Add( dssl_SessionKeyTable* tbl, DSSL_Session* sess )
 {
 	uint32_t hash;
 	DSSL_SessionKeyData* new_data;
@@ -172,13 +172,14 @@ void dssl_SessionKT_Add( dssl_SessionKeyTable* tbl, DSSL_Session* sess )
 	if( !new_data )
 	{
 		/* TODO: log */
-		return;
+		return 0;
 	}
 
 	hash = GetSessionIDCache( new_data->id ) % tbl->table_size;
 	new_data->next = tbl->table[hash];
 	tbl->table[hash] = new_data;
 	++ tbl->count;
+	return 1;
 }
 
 void dssl_SessionKT_Remove( dssl_SessionKeyTable* tbl, u_char* session_id )
@@ -225,13 +226,14 @@ void dssl_SessionKT_RemoveAll( dssl_SessionKeyTable* tbl )
 void dssl_SessionKT_AddRef( DSSL_SessionKeyData* sess_data )
 {
 	sess_data->refcount++;
+	sess_data->released_time = 0;
 }
 
 void dssl_SessionKT_Release( dssl_SessionKeyTable* tbl, u_char* session_id )
 {
 	DSSL_SessionKeyData* sess_data = dssl_SessionKT_Find( tbl, session_id );
 
-	if( sess_data )
+	if( sess_data && sess_data->refcount > 0 )
 	{
 		sess_data->refcount--;
 		if(sess_data->refcount == 0 )

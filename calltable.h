@@ -2280,15 +2280,14 @@ public:
 		void init() {
 			ctx = NULL;
 			exists = false;
-			queue_move = 0;
 			queue_sync = 0;
 			keys_sync = 0;
 		}
 		cDtls *ctx;
 		bool exists;
-		volatile unsigned queue_move;
 		volatile int queue_sync;
 		volatile int keys_sync;
+		map<d_item<vmIPport>, u_int64_t> queue_move;
 		vector<cDtlsLink::sSrtpKeys*> keys;
 	} dtls;
 

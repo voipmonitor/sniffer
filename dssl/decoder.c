@@ -77,6 +77,12 @@ int dssl_decoder_add_to_buffer( dssl_decoder* d, u_char* data, uint32_t len )
 {
 	int rc = DSSL_RC_OK;
 
+	if( len == 0 ) return DSSL_RC_OK;
+	if( len > DSSL_DECODER_MAX_BUFFER_LEN || d->buff_used_len > DSSL_DECODER_MAX_BUFFER_LEN - len )
+	{
+		return NM_ERROR( DSSL_E_OUT_OF_MEMORY );
+	}
+
 	if( d->buff_len < d->buff_used_len + len )
 	{
 		rc = realloc_buffer( d, d->buff_used_len + len );
@@ -97,6 +103,12 @@ int dssl_decoder_shift_buffer( dssl_decoder* d, uint32_t processed_len )
 {
 	_ASSERT( d->buff );
 	_ASSERT( d->buff_used_len >= processed_len );
+
+	if( !d->buff || processed_len > d->buff_used_len )
+	{
+		d->buff_used_len = 0;
+		return NM_ERROR( DSSL_E_UNSPECIFIED_ERROR );
+	}
 
 	if( d->buff_used_len > processed_len )
 	{
@@ -130,6 +142,11 @@ int dssl_decoder_process( dssl_decoder* d, NM_PacketDir dir, u_char* data, uint3
 	{
 		uint32_t p = 0;
 		rc = d->handler( d->handler_data, dir, data + processed, len - processed, &p );
+		if( p > len - processed )
+		{
+			rc = NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
+			break;
+		}
 		processed += p;
 
 		/* can't be all ok and no data processed */
@@ -146,6 +163,10 @@ int dssl_decoder_process( dssl_decoder* d, NM_PacketDir dir, u_char* data, uint3
 		{
 			rc = dssl_decoder_add_to_buffer( d, data + processed, len - processed );
 		}
+	}
+	else if( d->buff_used_len > 0 )
+	{
+		d->buff_used_len = 0;
 	}
 
 	return rc;

@@ -188,6 +188,7 @@ int TcpReassemblyStream::ok(bool crazySequence, bool enableSimpleCmpMaxNextSeq, 
 	if(this->is_ok) {
 		return(1);
 	}
+	bool maxAttemptsReached = false;
 	if(link->reassembly->getType() != TcpReassembly::http && !unlimitedReassemblyAttempts && counterTryOk > link->reassembly->maxReassemblyAttempts) {
 		if(sverb.tcpreassembly_ext) {
 			static u_int64_t lastTimeErrorLog_ms = 0;
@@ -206,7 +207,14 @@ int TcpReassemblyStream::ok(bool crazySequence, bool enableSimpleCmpMaxNextSeq, 
 				<< " (" << __FILE__ << ":" << __LINE__ << ")"
 				<< endl;
 		}
-		return(1);
+		if(link->reassembly->getType() == TcpReassembly::ssl) {
+			maxAttemptsReached = true;
+			enableSimpleCmpMaxNextSeq = true;
+			enableValidateDataViaCheckData = 0;
+			needValidateDataViaCheckData = 0;
+		} else {
+			return(1);
+		}
 	}
 	++counterTryOk;
 	this->cleanPacketsState();
@@ -218,7 +226,7 @@ int TcpReassemblyStream::ok(bool crazySequence, bool enableSimpleCmpMaxNextSeq, 
 				<< " (" << __FILE__ << ":" << __LINE__ << ")"
 				<< endl;
 		}
-		return(0);
+		return(maxAttemptsReached ? 1 : 0);
 	}
 	map<uint32_t, TcpReassemblyStream_packet_var>::iterator iter_var;
 	int _counter = 0;
@@ -254,7 +262,7 @@ int TcpReassemblyStream::ok(bool crazySequence, bool enableSimpleCmpMaxNextSeq, 
 						++iter_var;
 					}
 					if(iter_var == this->queuePacketVars.end()) {
-						return(0);
+						return(maxAttemptsReached ? 1 : 0);
 					}
 					forceFirstSeq = iter_var->first;
 				}
@@ -285,7 +293,7 @@ int TcpReassemblyStream::ok(bool crazySequence, bool enableSimpleCmpMaxNextSeq, 
 							<< " (" << __FILE__ << ":" << __LINE__ << ")"
 							<< endl;
 					} 
-					return(0);
+					return(maxAttemptsReached ? 1 : 0);
 				} else {
 					if(enableDebug && _debug_stream) {
 						(*_debug_stream)
@@ -341,6 +349,49 @@ int TcpReassemblyStream::ok(bool crazySequence, bool enableSimpleCmpMaxNextSeq, 
 								}
 								return(0);
 							}
+						}
+						break;
+					case TcpReassembly::ssl:
+						if(link->reassembly->checkOkData(this->complete_data.getData(), this->complete_data.getDatalen(), 
+										 link->reassembly->enableStrictValidateDataViaCheckData ? TcpReassemblySip::_chssm_strict : TcpReassemblySip::_chssm_na,
+										 &link->sip_offsets)) {
+							this->detect_ok_max_next_seq = next_seq;
+							return(1);
+						} else if(next_seq == this->max_next_seq &&
+							  link->existsRemainData((TcpReassemblyDataItem::eDirection)this->direction)) {
+							bool ok_with_remain = false;
+							TcpReassemblyDataItem::eDirection dir = (TcpReassemblyDataItem::eDirection)this->direction;
+							u_int32_t remain_data_items = link->getRemainDataItems(dir);
+							for(u_int32_t skip = 0; skip < remain_data_items; skip++) {
+								u_char first_bytes_data[5];
+								u_int32_t all_datalen = 0;
+								if(link->getFirstBytesOfCompleteRemainData(dir, skip, this->ack, this->complete_data.getSeq(),
+													   this->complete_data.getData(), this->complete_data.getDatalen(),
+													   first_bytes_data, &all_datalen)) {
+									SslData::SslHeader header(first_bytes_data, 5);
+									if(!header.isComplete(all_datalen)) {
+										continue;
+									}
+								}
+								u_int32_t comb_datalen = 0;
+								u_char *comb_data = link->completeRemainData(dir, &comb_datalen, this->ack, this->complete_data.getSeq(),
+													     this->complete_data.getData(), this->complete_data.getDatalen(), skip);
+								if(comb_data) {
+									ok_with_remain = checkOkSslData(comb_data, comb_datalen);
+									delete [] comb_data;
+									if(ok_with_remain) {
+										break;
+									}
+								}
+							}
+							if(ok_with_remain) {
+								this->detect_ok_max_next_seq = next_seq;
+								return(1);
+							} else {
+								this->clearCompleteData();
+							}
+						} else {
+							this->clearCompleteData();
 						}
 						break;
 					default:
@@ -414,7 +465,7 @@ int TcpReassemblyStream::ok(bool crazySequence, bool enableSimpleCmpMaxNextSeq, 
 						<< " (" << __FILE__ << ":" << __LINE__ << ")"
 						<< endl;
 				}
-				return(0);
+				return(maxAttemptsReached ? 1 : 0);
 			}
 		}
 		if(++_counter > 500) {
@@ -427,7 +478,7 @@ int TcpReassemblyStream::ok(bool crazySequence, bool enableSimpleCmpMaxNextSeq, 
 			<< "(unknown error)"
 			<< endl;
 	}
-	return(0);
+	return(maxAttemptsReached ? 1 : 0);
 }
 
 bool TcpReassemblyStream::ok2_ec(u_int32_t nextAck, bool enableDebug) {
@@ -1023,11 +1074,6 @@ bool TcpReassemblyLink::streamIterator::findFirstDataToDest() {
 }
 
 
-#ifdef HAVE_SSL_WS
-extern void end_decrypt_ssl(unsigned int saddr, unsigned int daddr, int sport, int dport);
-#endif
-
-
 TcpReassemblyLink::~TcpReassemblyLink() {
 	while(this->queueStreams.size()) {
 		TcpReassemblyStream *stream = this->queueStreams.front();
@@ -1059,16 +1105,12 @@ TcpReassemblyLink::~TcpReassemblyLink() {
 		reassembly->dataCallback->destroyWebSocketInflate(ip_src, ip_dst, port_src, port_dst);
 	}
 	if(reassembly->getType() == TcpReassembly::ssl) {
-		if(opt_enable_ssl == 10) {
-			#if defined(HAVE_SSL_WS)
-			end_decrypt_ssl(htonl(ip_src), htonl(ip_dst), port_src, port_dst);
-			#endif
-		} else {
-			end_decrypt_ssl_dssl(ip_src, ip_dst, port_src, port_dst);
-		}
+		end_decrypt_ssl_dssl(ip_src, ip_dst, port_src, port_dst, !(rst || (fin_to_dest && fin_to_source)));
 	}
-	if(this->check_duplicity_seq) {
-		delete [] this->check_duplicity_seq;
+	for(int i = 0; i < 2; i++) {
+		if(this->check_duplicity_seq[i]) {
+			delete [] this->check_duplicity_seq[i];
+		}
 	}
 }
 
@@ -1141,13 +1183,7 @@ bool TcpReassemblyLink::push_normal(
 			if(reassembly->getType() == TcpReassembly::ssl) {
 				extern bool opt_ssl_destroy_ssl_session_on_rst;
 				if(opt_ssl_destroy_ssl_session_on_rst) {
-					if(opt_enable_ssl == 10) {
-						#if defined(HAVE_SSL_WS)
-						end_decrypt_ssl(htonl(ip_src), htonl(ip_dst), port_src, port_dst);
-						#endif
-					} else {
-						end_decrypt_ssl_dssl(ip_src, ip_dst, port_src, port_dst);
-					}
+					end_decrypt_ssl_dssl(ip_src, ip_dst, port_src, port_dst, false);
 				}
 			}
 			rslt = true;
@@ -2997,7 +3033,11 @@ void TcpReassemblyLink::cleanupRemainData(TcpReassemblyDataItem::eDirection dire
 	}
 }
 
-u_char *TcpReassemblyLink::completeRemainData(TcpReassemblyDataItem::eDirection direction, u_int32_t *rslt_datalen, u_int32_t ack, u_int32_t seq, u_char *data, u_int32_t datalen, u_int32_t skip_first_items) {
+u_char *TcpReassemblyLink::completeRemainData(TcpReassemblyDataItem::eDirection direction, u_int32_t *rslt_datalen, u_int32_t ack, u_int32_t seq, u_char *data, u_int32_t datalen, u_int32_t skip_first_items,
+					      u_int32_t *last_ack, u_int32_t *last_seq, u_int32_t *last_datalen) {
+	if(last_ack) *last_ack = 0;
+	if(last_seq) *last_seq = 0;
+	if(last_datalen) *last_datalen = 0;
 	int index = direction == TcpReassemblyDataItem::DIRECTION_TO_DEST ? 0 :
 		    direction == TcpReassemblyDataItem::DIRECTION_TO_SOURCE ? 1 : -1;
 	if(index >= 0) {
@@ -3019,9 +3059,15 @@ u_char *TcpReassemblyLink::completeRemainData(TcpReassemblyDataItem::eDirection 
 						if(i >= 0) {
 							memcpy(rslt_data + offset, remainData[index][i].data, remainData[index][i].datalen);
 							offset += remainData[index][i].datalen;
+							if(last_ack) *last_ack = remainData[index][i].ack;
+							if(last_seq) *last_seq = remainData[index][i].seq;
+							if(last_datalen) *last_datalen = remainData[index][i].datalen;
 						} else {
 							memcpy(rslt_data + offset, data, datalen);
 							offset += datalen;
+							if(last_ack) *last_ack = ack;
+							if(last_seq) *last_seq = seq;
+							if(last_datalen) *last_datalen = datalen;
 						}
 					}
 				}
@@ -3031,10 +3077,16 @@ u_char *TcpReassemblyLink::completeRemainData(TcpReassemblyDataItem::eDirection 
 			for(unsigned i = skip_first_items; i < remainData[index].size(); i++) {
 				memcpy(rslt_data + offset, remainData[index][i].data, remainData[index][i].datalen);
 				offset += remainData[index][i].datalen;
+				if(last_ack) *last_ack = remainData[index][i].ack;
+				if(last_seq) *last_seq = remainData[index][i].seq;
+				if(last_datalen) *last_datalen = remainData[index][i].datalen;
 			}
 			if(data && datalen) {
 				memcpy(rslt_data + offset, data, datalen);
 				offset += datalen;
+				if(last_ack) *last_ack = ack;
+				if(last_seq) *last_seq = seq;
+				if(last_datalen) *last_datalen = datalen;
 			}
 		}
 		return(rslt_data);
@@ -3152,23 +3204,31 @@ void TcpReassemblyLink::clearCompleteStreamsData() {
 	}
 }
 
-bool TcpReassemblyLink::checkDuplicitySeq(u_int32_t newSeq) {
-	if(this->check_duplicity_seq) {
-		for(unsigned i = 0; i < this->check_duplicity_seq_length; i++) {
-			if(newSeq == this->check_duplicity_seq[i]) {
+bool TcpReassemblyLink::checkDuplicitySeq(TcpReassemblyDataItem::eDirection direction, u_int32_t newSeq) {
+	int index = direction == TcpReassemblyDataItem::DIRECTION_TO_DEST ? 0 :
+		    direction == TcpReassemblyDataItem::DIRECTION_TO_SOURCE ? 1 : -1;
+	if(index < 0) {
+		return(false);
+	}
+	if(this->check_duplicity_seq[index]) {
+		unsigned count = this->check_duplicity_seq_count[index];
+		for(unsigned i = 0; i < count; i++) {
+			if(newSeq == this->check_duplicity_seq[index][i]) {
 				return(true);
 			}
 		}
-		for(unsigned i = this->check_duplicity_seq_length - 1; i >= 1; i--) {
-			this->check_duplicity_seq[i] = this->check_duplicity_seq[i - 1];
+		unsigned shift_from = count < this->check_duplicity_seq_length ? count : this->check_duplicity_seq_length - 1;
+		for(unsigned i = shift_from; i >= 1; i--) {
+			this->check_duplicity_seq[index][i] = this->check_duplicity_seq[index][i - 1];
+		}
+		if(count < this->check_duplicity_seq_length) {
+			this->check_duplicity_seq_count[index] = count + 1;
 		}
 	} else {
-		this->check_duplicity_seq = new FILE_LINE(0) u_int32_t[this->check_duplicity_seq_length];
-		for(unsigned i = 1; i < this->check_duplicity_seq_length; i++) {
-			this->check_duplicity_seq[i] = 0;
-		}
+		this->check_duplicity_seq[index] = new FILE_LINE(0) u_int32_t[this->check_duplicity_seq_length];
+		this->check_duplicity_seq_count[index] = 1;
 	}
-	this->check_duplicity_seq[0] = newSeq;
+	this->check_duplicity_seq[index][0] = newSeq;
 	return(false);
 }
 
@@ -3267,15 +3327,27 @@ void TcpReassembly::setEnableSipStreamEngine(bool enable) {
 }
 
 TcpReassembly::~TcpReassembly() {
-	if(this->initCleanupThreadOk) {
+	if(this->cleanupThreadHandle) {
 		this->terminatingCleanupThread = true;
 		pthread_join(this->cleanupThreadHandle, NULL);
+		this->cleanupThreadHandle = 0;
 	}
-	if(this->initPacketThreadOk) {
+	if(this->packetThreadHandle) {
 		this->terminatingPacketThread = true;
 		pthread_join(this->packetThreadHandle, NULL);
+		this->packetThreadHandle = 0;
 	}
 	if(this->packetQueue) {
+		this->packetQueue->shiftPush();
+		sPacket packet;
+		while(this->packetQueue->pop(&packet)) {
+			if(packet.alloc_packet > _t_packet_alloc_na) {
+				freePacket(packet.header, packet.packet, packet.alloc_packet);
+			}
+			if(packet.block_store && packet.block_store_locked) {
+				packet.block_store->unlock_packet(packet.block_store_index);
+			}
+		}
 		delete this->packetQueue;
 	}
 	if(this->sipStreamEngine) {
@@ -3454,8 +3526,10 @@ string TcpReassembly::getCpuUsagePerc(int pstatDataIndex) {
 
 void TcpReassembly::createCleanupThread() {
 	if(!this->cleanupThreadHandle) {
-		vm_pthread_create("tcp reassembly cleanup",
-				  &this->cleanupThreadHandle, NULL, _TcpReassembly_cleanupThreadFunction, this, __FILE__, __LINE__);
+		if(vm_pthread_create("tcp reassembly cleanup",
+				     &this->cleanupThreadHandle, NULL, _TcpReassembly_cleanupThreadFunction, this, __FILE__, __LINE__) != 0) {
+			this->cleanupThreadHandle = 0;
+		}
 	}
 }
 
@@ -3464,8 +3538,10 @@ void TcpReassembly::createPacketThread() {
 		this->packetQueue = new FILE_LINE(0) SafeAsyncQueue<sPacket>(50);
 	}
 	if(!this->packetThreadHandle) {
-		vm_pthread_create("tcp reassembly packets queue",
-				  &this->packetThreadHandle, NULL, _TcpReassembly_packetThreadFunction, this, __FILE__, __LINE__);
+		if(vm_pthread_create("tcp reassembly packets queue",
+				     &this->packetThreadHandle, NULL, _TcpReassembly_packetThreadFunction, this, __FILE__, __LINE__) != 0) {
+			this->packetThreadHandle = 0;
+		}
 	}
 }
 
@@ -3517,9 +3593,8 @@ void* TcpReassembly::packetThreadFunction(void*) {
 				    packet.block_store, packet.block_store_index,
 				    packet.handle_index, packet.dlt, packet.sensor_id, packet.sensor_ip, packet.pid,
 				    packet.uData, packet.uData2, packet.isSip);
-			if(packet.alloc_packet) {
-				delete packet.header;
-				delete [] packet.packet;
+			if(packet.alloc_packet > _t_packet_alloc_na) {
+				freePacket(packet.header, packet.packet, packet.alloc_packet);
 			}
 			if(packet.block_store && packet.block_store_locked) {
 				packet.block_store->unlock_packet(packet.block_store_index);
@@ -3547,7 +3622,7 @@ void TcpReassembly::addLog(const char *logString) {
 	fflush(this->log);
 }
 
-void TcpReassembly::push_tcp(pcap_pkthdr *header, iphdr2 *header_ip, u_char *packet, bool alloc_packet,
+void TcpReassembly::push_tcp(pcap_pkthdr *header, iphdr2 *header_ip, u_char *packet, e_packet_alloc_type alloc_packet,
 			     pcap_block_store *block_store, int block_store_index, bool block_store_locked,
 			     u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid,
 			     void *uData, void *uData2, bool isSip) {
@@ -3613,6 +3688,9 @@ void TcpReassembly::push_tcp(pcap_pkthdr *header, iphdr2 *header_ip, u_char *pac
 	     type == sip ||
 	     type == diameter ||
 	     this->check_ip(header_ip->get_saddr(), header_ip->get_daddr()))) {
+		if(alloc_packet > _t_packet_alloc_na) {
+			freePacket(header, packet, alloc_packet);
+		}
 		if(block_store && block_store_locked) {
 			block_store->unlock_packet(block_store_index);
 		}
@@ -3622,9 +3700,8 @@ void TcpReassembly::push_tcp(pcap_pkthdr *header, iphdr2 *header_ip, u_char *pac
 		this->sipStreamEngine->push(header, header_ip, packet,
 					    handle_index, dlt, sensor_id, sensor_ip, pid,
 					    uData, uData2);
-		if(alloc_packet) {
-			delete header;
-			delete [] packet;
+		if(alloc_packet > _t_packet_alloc_na) {
+			freePacket(header, packet, alloc_packet);
 		}
 		if(block_store && block_store_locked) {
 			block_store->unlock_packet(block_store_index);
@@ -3632,7 +3709,7 @@ void TcpReassembly::push_tcp(pcap_pkthdr *header, iphdr2 *header_ip, u_char *pac
 		return;
 	}
 	if(this->enablePacketThread) {
-		if(!alloc_packet &&
+		if(alloc_packet == _t_packet_alloc_na &&
 		   block_store && !block_store_locked) {
 			block_store->lock_packet(block_store_index, 2 /*pb lock flag*/);
 			block_store_locked = true;
@@ -3665,9 +3742,8 @@ void TcpReassembly::push_tcp(pcap_pkthdr *header, iphdr2 *header_ip, u_char *pac
 		if(this->enablePushLock) {
 			this->unlock_push();
 		}
-		if(alloc_packet) {
-			delete header;
-			delete [] packet;
+		if(alloc_packet > _t_packet_alloc_na) {
+			freePacket(header, packet, alloc_packet);
 		}
 		if(block_store && block_store_locked) {
 			block_store->unlock_packet(block_store_index);

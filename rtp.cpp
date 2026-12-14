@@ -47,6 +47,7 @@ extern int opt_saveWAV;                //save RTP payload RAW data?
 extern int opt_saveGRAPH;	//save GRAPH data?
 extern bool opt_srtp_rtp_decrypt;
 extern bool opt_srtp_rtp_dtls_decrypt;
+extern bool opt_srtp_rtp_audio_decrypt;
 extern bool opt_srtp_rtp_dtmf_decrypt;
 extern int opt_srtp_rtp_verify_tag_max_attempts;
 extern int opt_jitterbuffer_f1;            // turns off/on jitterbuffer simulator to compute MOS score mos_f1
@@ -1785,12 +1786,17 @@ bool RTP::read(CallBranch *c_branch,
 				if(decrypt_sync) {
 					__SYNC_UNLOCK(*decrypt_sync);
 				}
+			} else if(srtp.tag_verified) {
+				srtp.decrypt->trackRtpSeq(getSeqNum());
 			}
 		} else if(opt_srtp_rtp_decrypt ||
-			  (opt_srtp_rtp_dtmf_decrypt && media.codec == PAYLOAD_TELEVENT) ||
+			  (opt_srtp_rtp_dtmf_decrypt && getPayload() >= 96 &&
+			   ((media.prev_codec != -1 && media.prev_payload == getPayload()) ?
+			    (media.prev_codec == PAYLOAD_TELEVENT) :
+			    is_payload_televent(owner, c_branch, getPayload()))) ||
 			  (opt_srtp_rtp_dtls_decrypt && srtp.decrypt->is_dtls())
 			  #if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
-			  || use_channel_record
+			  || (use_channel_record && save_audio && (opt_srtp_rtp_audio_decrypt || opt_saveRAW || opt_savewav_force))
 			  #endif
 			  ) {
 			if(!srtp.decrypt_rtp_attempt[1]) {
@@ -1809,17 +1815,20 @@ bool RTP::read(CallBranch *c_branch,
 				__SYNC_LOCK(*decrypt_sync);
 			}
 			if(decrypt_ok && *decrypt_ok) {
-				srtp.probably_unencrypted_payload = true;
 				if(datalen_set && *datalen_set && *datalen_set < *len) {
 					unsigned diff = *len - *datalen_set;
 					*len = *datalen_set;
 					pkt.payload_len = (unsigned)pkt.payload_len > diff ? pkt.payload_len - diff : 0;
+				} else if(!(datalen_set && *datalen_set)) {
+					srtp.probably_unencrypted_payload = true;
 				}
 				srtp_decrypted = true;
 			} else {
 				if(srtp.decrypt->decrypt_rtp(data, len, pkt.payload_data, (unsigned int*)&pkt.payload_len, pcap_header_us,
 							     saddr, daddr, sport, dport, this)) {
 					srtp_decrypted = true;
+					srtp.is_srtp = true;
+					srtp.auth_tag_size = srtp.decrypt->tag_size();
 					if(decrypt_ok) {
 						*decrypt_ok = true;
 					}
@@ -1839,6 +1848,8 @@ bool RTP::read(CallBranch *c_branch,
 				__SYNC_UNLOCK(*decrypt_sync);
 			}
 			pkt.len = *len;
+		} else {
+			srtp.decrypt->trackRtpSeq(getSeqNum());
 		}
 	} else {
 		if(srtp.is_srtp && srtp.auth_tag_size && !srtp.probably_unencrypted_payload &&
@@ -1865,7 +1876,7 @@ bool RTP::read(CallBranch *c_branch,
 	}
 
 	if(if_unlikely(srtp.is_srtp && srtp.auth_tag_size && pkt.payload_len > (int)srtp.auth_tag_size && !srtp.probably_unencrypted_payload &&
-	   (!srtp.decrypt || srtp.decrypt->isVerifyOnly()))) {
+	   !srtp_decrypted)) {
 		if(if_unlikely(decrypt_ok && VM_ATOMIC_LOAD_ACQUIRE(*decrypt_ok))) {
 			if(decrypt_sync) {
 				__SYNC_LOCK(*decrypt_sync);
@@ -2153,6 +2164,11 @@ bool RTP::read(CallBranch *c_branch,
 		pkt.last_seq = pkt.seq;
 		if(update_seq(pkt.seq)) {
 			update_stats();
+		}
+		media.prev_payload = curpayload;
+		media.prev_codec = media.codec;
+		if(!media.codecchanged) {
+			media.defer_codec_change = true;
 		}
 		jb.lastframetype = AST_FRAME_VOICE;
 		media.lastcng = 1;
@@ -3494,6 +3510,40 @@ RTPMAP *RTP::get_rtpmap(Call *call, CallBranch *c_branch, bool other_side) {
 	} else {
 		return(other_side ? rtpmap.other_side : rtpmap.local);
 	}
+}
+
+bool RTP::is_payload_televent(Call *owner, CallBranch *c_branch, int payload) {
+	if(is_video() || payload < 96 || payload > 127) {
+		return(false);
+	}
+	RTPMAP *_rtpmap = get_rtpmap(owner, c_branch);
+	if(_rtpmap) {
+		for(int i = 0; i < MAX_RTPMAP; i++) {
+			if(_rtpmap[i].is_set() && payload == _rtpmap[i].payload) {
+				return(_rtpmap[i].codec == PAYLOAD_TELEVENT);
+			}
+		}
+	}
+	RTPMAP *_rtpmap_other = get_rtpmap(owner, c_branch, true);
+	if(_rtpmap_other) {
+		for(int i = 0; i < MAX_RTPMAP; i++) {
+			if(_rtpmap_other[i].is_set() && payload == _rtpmap_other[i].payload) {
+				return(_rtpmap_other[i].codec == PAYLOAD_TELEVENT);
+			}
+		}
+	}
+	if(owner && c_branch) {
+		for(int i = 0; i < MAX_IP_PER_CALL; i++) {
+			if(!c_branch->rtpmap_used_flags[i]) {
+				for(int j = 0; j < MAX_RTPMAP; j++) {
+					if(c_branch->rtpmap[i][j].is_set() && payload == c_branch->rtpmap[i][j].payload) {
+						return(c_branch->rtpmap[i][j].codec == PAYLOAD_TELEVENT);
+					}
+				}
+			}
+		}
+	}
+	return(payload == 101);
 }
 
 bool RTP::is_unencrypted_payload(u_char *data, unsigned datalen) {

@@ -5,6 +5,10 @@
 
 
 #if defined(HAVE_OPENSSL101)
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/provider.h>
+#include <openssl/err.h>
+#endif
 
 
 extern int isSslIpPort(vmIP sip, vmPort sport, vmIP dip, vmPort dport);
@@ -177,6 +181,7 @@ void cSslDsslSession::termSession() {
 	process_error_code = 0;
 	stored_at = 0;
 	restored = false;
+	get_keys_ok = false;
 }
 
 void cSslDsslSession::processData(vector<string> *rslt_decrypt, char *data, unsigned int datalen, 
@@ -198,6 +203,10 @@ void cSslDsslSession::processData(vector<string> *rslt_decrypt, char *data, unsi
 			} else if(process_error && !forceTryIfExistsError) {
 				return;
 			}
+		} else if(!init && session->tls_session && this->isClientHello(data, datalen, dir, true)) {
+			this->term();
+			this->init();
+			reinit = true;
 		}
 		for(unsigned pass = 1; pass <= (init || reinit ? 1 : 2); pass++) {
 			if(pass == 2) {
@@ -208,6 +217,9 @@ void cSslDsslSession::processData(vector<string> *rslt_decrypt, char *data, unsi
 				} else {
 					break;
 				}
+			}
+			if(!session) {
+				return;
 			}
 			session->last_packet->pcap_header.ts = ts;
 			this->decrypted_data = rslt_decrypt;
@@ -223,18 +235,18 @@ void cSslDsslSession::processData(vector<string> *rslt_decrypt, char *data, unsi
 				break;
 			}
 		}
-		if(this->get_keys_ok && !this->process_data_counter) {
+		if(this->get_keys_ok && !this->process_data_counter && dir == ePacketDirFromServer && datalen >= 16) {
 			uint8_t record_type = data[0];
 			uint16_t record_len = ntohs(*(uint16_t*)(data + 3));
 		        if(record_type == 22 && record_len + 5u == datalen) {
 				uint8_t handshake_type = data[5];
-				uint16_t handshake_len = ntohs(*(uint16_t*)(data + 7));
+				uint32_t handshake_len = ((uint32_t)(uint8_t)data[6] << 16) | ntohs(*(uint16_t*)(data + 7));
 				if(handshake_type == 4 && handshake_len + 9u == datalen) {
 					u_char *session_ticket_data = (u_char*)data + 9;
-					u_int16_t session_ticket_data_len = datalen - 9;
-					if(key_items) {
-						SslDsslSessions->setKeysToTicket(session_ticket_data, session_ticket_data_len, ts.tv_sec,
-										 (cSslDsslSessionKeys::cSslDsslSessionKeyItems*)key_items);
+					u_int32_t session_ticket_data_len = datalen - 9;
+					if(key_items && sessions) {
+						sessions->setKeysToTicket(session_ticket_data, session_ticket_data_len, ts.tv_sec,
+									  (cSslDsslSessionKeys::cSslDsslSessionKeyItems*)key_items);
 					}
 				}
 			}
@@ -242,15 +254,29 @@ void cSslDsslSession::processData(vector<string> *rslt_decrypt, char *data, unsi
 	}
 }
 
-bool cSslDsslSession::isClientHello(char *data, unsigned int datalen, NM_PacketDir dir) {
+bool cSslDsslSession::isClientHello(char *data, unsigned int datalen, NM_PacketDir dir, bool strict) {
 	bool isClientHello = false;
 	if(dir == ePacketDirFromClient) {
-		NM_ERROR_DISABLE_LOG;
-		uint16_t ver = 0;
-		if(!ssl_detect_client_hello_version((u_char*)data, datalen, &ver) && ver) {
-			isClientHello = true;
+		if(strict) {
+			if(datalen >= 48 &&
+			   (uint8_t)data[0] == SSL3_RT_HANDSHAKE &&
+			   (uint8_t)data[1] == SSL3_VERSION_MAJOR && (uint8_t)data[2] <= 3 &&
+			   (uint8_t)data[5] == SSL3_MT_CLIENT_HELLO &&
+			   (uint8_t)data[9] == SSL3_VERSION_MAJOR && (uint8_t)data[10] <= 3) {
+				uint16_t record_len = ntohs(*(uint16_t*)(data + 3));
+				uint32_t handshake_len = ((uint32_t)(uint8_t)data[6] << 16) | ntohs(*(uint16_t*)(data + 7));
+				if(record_len + 5u <= datalen && handshake_len + 4u == record_len) {
+					isClientHello = true;
+				}
+			}
+		} else {
+			NM_ERROR_DISABLE_LOG;
+			uint16_t ver = 0;
+			if(!ssl_detect_client_hello_version((u_char*)data, datalen, &ver) && ver) {
+				isClientHello = true;
+			}
+			NM_ERROR_ENABLE_LOG;
 		}
-		NM_ERROR_ENABLE_LOG;
 	}
 	return(isClientHello);
 }
@@ -296,7 +322,13 @@ void cSslDsslSession::errorCallback(void* user_data, int error_code) {
 int cSslDsslSession::password_calback_direct(char *buf, int size, int /*rwflag*/, void *userdata) {
 	char* password = (char*)userdata;
 	int length = strlen(password);
-	strncpy(buf, password, size);
+	if(size <= 0) {
+		return(0);
+	}
+	if(length > size) {
+		length = size;
+	}
+	memcpy(buf, password, length);
 	return(length);
 }
 
@@ -312,6 +344,7 @@ int cSslDsslSession::get_keys(u_char *client_random, u_char *ticket, u_int32_t t
 		}
 		return(1);
 	} else {
+		((cSslDsslSession*)session->get_keys_fce_call_data[0])->get_keys_ok = false;
 		if(key_items_clone) {
 			delete key_items_clone;
 		}
@@ -341,6 +374,12 @@ string cSslDsslSession::get_session_data(timeval ts) {
 			json.add("seq_server", session->tls_session_server_seq);
 			json.add("seq_client", session->tls_session_client_seq);
 			json.add("state", session->tls_session_state);
+		} else {
+			json.add("seq_server", session->s_dec.seq_num);
+			json.add("seq_client", session->c_dec.seq_num);
+			if(session->flags & SSF_ENCRYPT_THEN_MAC) {
+				json.add("etm", 1);
+			}
 		}
 	}
 	json.add("c_dec_version", session->c_dec.version);
@@ -388,17 +427,26 @@ bool cSslDsslSession::restore_session_data(const char *data) {
 	} else {
 		hexdecode(session->server_random, jsonData.getValue("server_random").c_str(), sizeof(session->server_random));
 		hexdecode(session->master_secret, jsonData.getValue("master_secret").c_str(), sizeof(session->master_secret));
+		if(atoi(jsonData.getValue("etm").c_str())) {
+			session->flags |= SSF_ENCRYPT_THEN_MAC;
+		}
 		if(ssls_generate_keys(session) != DSSL_RC_OK ||
 		   ssls_set_session_version(session, session->version) != DSSL_RC_OK) {
 			return(false);
 		}
 	}
+	session->c_dec.sess = session;
+	session->s_dec.sess = session;
 	if(dssl_decoder_stack_flip_cipher(&session->c_dec) != DSSL_RC_OK ||
 	   dssl_decoder_stack_flip_cipher(&session->s_dec) != DSSL_RC_OK) {
 		return(false);
 	}
-	session->c_dec.sess = session;
-	session->s_dec.sess = session;
+	if(!session->tls_session) {
+		session->s_dec.seq_num =
+		session->tls_session_server_seq_saved = strtoull(jsonData.getValue("seq_server").c_str(), NULL, 10);
+		session->c_dec.seq_num =
+		session->tls_session_client_seq_saved = strtoull(jsonData.getValue("seq_client").c_str(), NULL, 10);
+	}
 	if(dssl_decoder_stack_set(&session->c_dec, session, atoi(jsonData.getValue("c_dec_version").c_str())) == DSSL_RC_OK &&
 	   dssl_decoder_stack_set(&session->s_dec, session, atoi(jsonData.getValue("s_dec_version").c_str())) == DSSL_RC_OK) {
 		restored = true;
@@ -409,16 +457,21 @@ bool cSslDsslSession::restore_session_data(const char *data) {
 }
 
 void cSslDsslSession::store_session(cSslDsslSessions *sessions, timeval ts, int type_store) {
-	if(this->process_data_counter > 0 &&
+	if((this->process_data_counter > 0 || (this->restored && !this->process_error)) &&
 	   this->session->c_dec.version && this->session->s_dec.version &&
 	    ((type_store & cSslDsslSessions::_tss_force) || 
-	     ((type_store & cSslDsslSessions::_tss_db) && (!this->stored_at || this->stored_at < (u_long)(ts.tv_sec - (session->version == TLS1_3_VERSION ? 60 : 3600)))))) {
-		string session_data = get_session_data(ts);
+	     ((type_store & cSslDsslSessions::_tss_db) && (!this->stored_at || this->stored_at + (session->version == TLS1_3_VERSION ? 60u : 3600u) < (u_long)ts.tv_sec)))) {
+		bool store_db = (type_store & cSslDsslSessions::_tss_db) &&
+				opt_ssl_store_sessions && !opt_nocdr && sessions->exists_sessions_table && sqlStore;
+		timeval json_ts = ts;
+		if(!store_db) {
+			json_ts.tv_sec = this->stored_at;
+		}
+		string session_data = get_session_data(json_ts);
 		if(type_store & cSslDsslSessions::_tss_mem) {
 			sessions->setSessionData(ips, ports, ipc, portc, session_data.c_str());
 		}
-		if((type_store & cSslDsslSessions::_tss_db) &&
-		   opt_ssl_store_sessions && !opt_nocdr && sessions->exists_sessions_table) {
+		if(store_db) {
 			SqlDb_row session_row_insert;
 			session_row_insert.add(existsColumns.ssl_sessions_id_sensor_is_unsigned && opt_id_sensor < 0 ? 0 : opt_id_sensor, "id_sensor");
 			session_row_insert.add(ips, "serverip", false, sessions->sqlDb, sessions->storeSessionsTableName().c_str());
@@ -437,8 +490,8 @@ void cSslDsslSession::store_session(cSslDsslSessions *sessions, timeval ts, int 
 					     sessions->sqlDb->insertOrUpdateQuery(sessions->storeSessionsTableName(), session_row_insert, session_row_update, true, true)),
 					     STORE_PROC_ID_OTHER, 0);
 			this->stored_at = ts.tv_sec;
-			this->session->tls_session_server_seq_saved = this->session->tls_session_server_seq;
-			this->session->tls_session_client_seq_saved = this->session->tls_session_client_seq;
+			this->session->tls_session_server_seq_saved = this->session->tls_session ? this->session->tls_session_server_seq : this->session->s_dec.seq_num;
+			this->session->tls_session_client_seq_saved = this->session->tls_session ? this->session->tls_session_client_seq : this->session->c_dec.seq_num;
 			sessions->deleteOldSessions(ts);
 		}
 	}
@@ -491,9 +544,9 @@ cSslDsslSessionKeys::cSslDsslSessionTicket::cSslDsslSessionTicket(u_char *ticket
 			ticket_len = ticket_data_len;
 			ticket = new FILE_LINE(0) u_char[ticket_len];
 			memcpy(ticket, ticket_data, ticket_len);
-		} else {
+		} else if(ticket_data_len > 6) {
 			ticket_len = ntohs(*(u_int16_t*)(ticket_data + 4));
-			if(ticket_len == ticket_data_len - 6) {
+			if(ticket_len > 0 && ticket_len == ticket_data_len - 6) {
 				lifetime = ntohl(*(u_int32_t*)ticket_data);
 				ticket = new FILE_LINE(0) u_char[ticket_len];
 				memcpy(ticket, ticket_data + 6, ticket_len);
@@ -501,6 +554,7 @@ cSslDsslSessionKeys::cSslDsslSessionTicket::cSslDsslSessionTicket(u_char *ticket
 				ticket_len = 0;
 			}
 			set_at = ts_s;
+			created_at = getTimeS();
 		}
 	}
 }
@@ -514,6 +568,7 @@ void cSslDsslSessionKeys::cSslDsslSessionTicket::clone(const cSslDsslSessionTick
 	}
 	this->lifetime = orig.lifetime;
 	this->set_at = orig.set_at;
+	this->created_at = orig.created_at;
 }
 
 void cSslDsslSessionKeys::cSslDsslSessionTicket::destroy() {
@@ -528,6 +583,7 @@ void cSslDsslSessionKeys::cSslDsslSessionTicket::init() {
 	ticket_len = 0;
 	lifetime = 0;
 	set_at = 0;
+	created_at = 0;
 }
 
 cSslDsslSessionKeys::sSessionKeyType cSslDsslSessionKeys::session_key_types[] = {
@@ -611,7 +667,7 @@ bool cSslDsslSessionKeys::get(u_char *client_random, eSessionKeyType type, u_cha
 		}
 		unlock_map_keys();
 		if(!rslt) {
-			if(waitUS >= 0 && waitUS < ssl_client_random_maxwait_ms * 1000ll) {
+			if(waitUS >= 0 && waitUS < ssl_client_random_maxwait_ms * 1000ll && !is_terminating()) {
 				USLEEP(1000);
 				waitUS += 1000;
 			} else {
@@ -635,6 +691,9 @@ bool cSslDsslSessionKeys::get(u_char *client_random, eSessionKeyType type, u_cha
 bool cSslDsslSessionKeys::get(u_char *client_random, u_char *ticket, u_int32_t ticket_len, 
 			      DSSL_Session_get_keys_data *keys, timeval ts, bool use_wait,
 			      cSslDsslSessionKeyItems **key_items_clone) {
+	if(keys) {
+		memset(keys, 0, sizeof(*keys));
+	}
 	/*
 	static u_char _client_random[SSL3_RANDOM_SIZE];
 	if(!_client_random[0]) {
@@ -687,7 +746,7 @@ bool cSslDsslSessionKeys::get(u_char *client_random, u_char *ticket, u_int32_t t
 			cSslDsslSessionTicket index(ticket, ticket_len, 0, true);
 			map<cSslDsslSessionTicket, cSslDsslSessionKeyItems*>::iterator iter = this->tickets.find(index);
 			if(iter != this->tickets.end() && iter->second->keys.size() &&
-			   ts.tv_sec < iter->first.set_at + iter->first.lifetime) {
+			   (u_int64_t)ts.tv_sec < (u_int64_t)iter->first.set_at + (iter->first.lifetime ? (u_int64_t)iter->first.lifetime : 3600ull)) {
 				key_items = iter->second;
 			}
 		}
@@ -737,7 +796,7 @@ bool cSslDsslSessionKeys::get(u_char *client_random, u_char *ticket, u_int32_t t
 			unlock_map_tickets();
 		}
 		if(!rslt) {
-			if(waitUS >= 0 && waitUS < ssl_client_random_maxwait_ms * 1000ll && client_random) {
+			if(waitUS >= 0 && waitUS < ssl_client_random_maxwait_ms * 1000ll && client_random && !is_terminating()) {
 				USLEEP(1000);
 				waitUS += 1000;
 			} else {
@@ -776,6 +835,11 @@ void cSslDsslSessionKeys::cleanup() {
 	u_int32_t now = getTimeS();
 	if(!last_cleanup_at || last_cleanup_at + 600 < now) {
 		lock_map_keys();
+		if(last_cleanup_at && last_cleanup_at + 600 >= now) {
+			unlock_map_keys();
+			return;
+		}
+		last_cleanup_at = now;
 		for(map<cSslDsslSessionKeyIndex, cSslDsslSessionKeyItems*>::iterator iter1 = keys.begin(); iter1 != keys.end();) {
 			map<eSessionKeyType, cSslDsslSessionKeyItem*>::iterator iter2;
 			for(iter2 = iter1->second->keys.begin(); iter2 != iter1->second->keys.end();) {
@@ -796,7 +860,7 @@ void cSslDsslSessionKeys::cleanup() {
 		unlock_map_keys();
 		lock_map_tickets();
 		for(map<cSslDsslSessionTicket, cSslDsslSessionKeyItems*>::iterator iter1 = tickets.begin(); iter1 != tickets.end();) {
-			if(iter1->first.set_at + iter1->first.lifetime + 600 < now) {
+			if((u_int64_t)iter1->first.created_at + (iter1->first.lifetime ? (u_int64_t)iter1->first.lifetime : 3600ull) + 600ull < (u_int64_t)now) {
 				delete iter1->second;
 				tickets.erase(iter1++);
 			} else {
@@ -804,7 +868,6 @@ void cSslDsslSessionKeys::cleanup() {
 			}
 		}
 		unlock_map_tickets();
-		last_cleanup_at = now;
 	}
 }
 
@@ -848,8 +911,10 @@ void cSslDsslSessionKeys::setKeysToTicket(u_char *ticket_data, u_int32_t ticket_
 	cSslDsslSessionTicket ticket(ticket_data, ticket_data_len, ts_s, false);
 	if(ticket.ticket) {
 		lock_map_tickets();
-		if(tickets.find(ticket) != tickets.end() && tickets[ticket]) {
-			delete tickets[ticket];
+		map<cSslDsslSessionTicket, cSslDsslSessionKeyItems*>::iterator iter = tickets.find(ticket);
+		if(iter != tickets.end()) {
+			delete iter->second;
+			tickets.erase(iter);
 		}
 		tickets[ticket] = key_items->clone();
 		unlock_map_tickets();
@@ -861,6 +926,7 @@ cSslDsslSessions::cSslDsslSessions() {
 	_sync_sessions_db = 0;
 	sqlDb = NULL;
 	last_delete_old_sessions_at = 0;
+	last_cleanup_sessions_db_at = 0;
 	exists_sessions_table = false;
 	loadSessions();
 	init();
@@ -970,28 +1036,39 @@ void cSslDsslSessions::processData(vector<string> *rslt_decrypt, char *data, uns
 	unlock_sessions();
 }
 
-void cSslDsslSessions::destroySession(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport) {
+void cSslDsslSessions::destroySession(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport, bool store_session) {
 	lock_sessions();
 	NM_PacketDir dir = checkIpPort(saddr, sport, daddr, dport);
-	if(dir == ePacketDirInvalid) {
-		unlock_sessions();
-		return;
+	sStreamId sid1(dir == ePacketDirFromServer ? saddr : daddr,
+		       dir == ePacketDirFromServer ? sport : dport,
+		       dir == ePacketDirFromServer ? daddr : saddr,
+		       dir == ePacketDirFromServer ? dport : sport);
+	sStreamId sid2(dir == ePacketDirFromServer ? daddr : saddr,
+		       dir == ePacketDirFromServer ? dport : sport,
+		       dir == ePacketDirFromServer ? saddr : daddr,
+		       dir == ePacketDirFromServer ? sport : dport);
+	map<sStreamId, cSslDsslSession*>::iterator iter_session = sessions.find(sid1);
+	if(iter_session == sessions.end()) {
+		iter_session = sessions.find(sid2);
 	}
-	sStreamId sid(dir == ePacketDirFromClient ? daddr : saddr,
-		      dir == ePacketDirFromClient ? dport : sport,
-		      dir == ePacketDirFromClient ? saddr : daddr,
-		      dir == ePacketDirFromClient ? sport : dport);
-	map<sStreamId, cSslDsslSession*>::iterator iter_session;
-	iter_session = sessions.find(sid);
 	if(iter_session != sessions.end()) {
 		if(iter_session->second->session) {
-			if(iter_session->second->session->tls_session_server_seq != iter_session->second->session->tls_session_server_seq_saved ||
-			   iter_session->second->session->tls_session_client_seq != iter_session->second->session->tls_session_client_seq_saved) {
+			if(store_session) {
+				DSSL_Session *s = iter_session->second->session;
 				timeval ts = getTimeval();
-				iter_session->second->store_session(this, ts, cSslDsslSessions::_tss_force_all);
+				u_long db_refresh_s = s->version == TLS1_3_VERSION ? 60 : 3600;
+				if((s->tls_session ? s->tls_session_server_seq : s->s_dec.seq_num) != s->tls_session_server_seq_saved ||
+				   (s->tls_session ? s->tls_session_client_seq : s->c_dec.seq_num) != s->tls_session_client_seq_saved ||
+				   !iter_session->second->stored_at ||
+				   iter_session->second->stored_at + db_refresh_s < (u_long)ts.tv_sec) {
+					iter_session->second->store_session(this, ts, cSslDsslSessions::_tss_force_all);
+				} else {
+					iter_session->second->store_session(this, ts, cSslDsslSessions::_tss_force | cSslDsslSessions::_tss_mem);
+				}
 			} else {
-				timeval ts = getTimeval();
-				iter_session->second->store_session(this, ts, cSslDsslSessions::_tss_force | cSslDsslSessions::_tss_mem);
+				lock_sessions_db();
+				sessions_db.erase(iter_session->first);
+				unlock_sessions_db();
 			}
 			if(iter_session->second->get_keys_ok) {
 				keyErase(iter_session->second->session->client_random);
@@ -999,6 +1076,11 @@ void cSslDsslSessions::destroySession(vmIP saddr, vmIP daddr, vmPort sport, vmPo
 		}
 		delete iter_session->second;
 		sessions.erase(iter_session);
+	} else if(!store_session) {
+		lock_sessions_db();
+		sessions_db.erase(sid1);
+		sessions_db.erase(sid2);
+		unlock_sessions_db();
 	}
 	unlock_sessions();
 }
@@ -1045,8 +1127,8 @@ bool cSslDsslSessions::keySet(const char *type, const char *client_random, const
 		u_char key_bin[SSL3_MASTER_SECRET_SIZE];
 		unsigned key_bin_length = key_length / 2;
 		hexdecode(client_random_bin, client_random, SSL3_RANDOM_SIZE);
-		hexdecode(key_bin, key, key_length);
-		SslDsslSessions->keySet(type, client_random_bin, key_bin, key_bin_length);
+		hexdecode(key_bin, key, key_bin_length);
+		this->keySet(type, client_random_bin, key_bin, key_bin_length);
 		if(ssl_sessionkey_enable()) {
 			string log_ssl_sessionkey =
 				string("set clientrandom with type ") + type +
@@ -1084,19 +1166,42 @@ void cSslDsslSessions::keysCleanup() {
 	this->session_keys.cleanup();
 }
 
+void cSslDsslSessions::sessionsDbCleanup() {
+	u_int32_t now = getTimeS();
+	if(!last_cleanup_sessions_db_at || last_cleanup_sessions_db_at + 600 < now) {
+		u_int64_t expiration_s = opt_ssl_store_sessions_expiration_hours > 0 ? (u_int64_t)opt_ssl_store_sessions_expiration_hours * 3600 : 72 * 3600;
+		lock_sessions_db();
+		if(!last_cleanup_sessions_db_at || last_cleanup_sessions_db_at + 600 < now) {
+			for(map<sStreamId, sSessionData>::iterator iter = sessions_db.begin(); iter != sessions_db.end();) {
+				if((u_int64_t)iter->second.stored_at + expiration_s < now) {
+					sessions_db.erase(iter++);
+				} else {
+					iter++;
+				}
+			}
+			last_cleanup_sessions_db_at = now;
+		}
+		unlock_sessions_db();
+	}
+}
+
 void cSslDsslSessions::setKeysToTicket(u_char *ticket_data, u_int32_t ticket_data_len, u_int32_t ts_s, cSslDsslSessionKeys::cSslDsslSessionKeyItems *key_items) {
 	this->session_keys.setKeysToTicket(ticket_data, ticket_data_len, ts_s, key_items);
 }
 
 void cSslDsslSessions::storeSessions() {
 	if(opt_ssl_store_sessions && !opt_nocdr) {
+		lock_sessions();
 		timeval ts = getTimeval();
 		for(map<sStreamId, cSslDsslSession*>::iterator iter = sessions.begin(); iter != sessions.end(); iter++) {
-			if(iter->second->session->tls_session_server_seq != iter->second->session->tls_session_server_seq_saved ||
-			   iter->second->session->tls_session_client_seq != iter->second->session->tls_session_client_seq_saved) {
+			DSSL_Session *s = iter->second->session;
+			if(s &&
+			   ((s->tls_session ? s->tls_session_server_seq : s->s_dec.seq_num) != s->tls_session_server_seq_saved ||
+			    (s->tls_session ? s->tls_session_client_seq : s->c_dec.seq_num) != s->tls_session_client_seq_saved)) {
 				iter->second->store_session(this, ts, cSslDsslSessions::_tss_force | cSslDsslSessions::_tss_db);
 			}
 		}
+		unlock_sessions();
 	}
 }
 
@@ -1116,6 +1221,18 @@ void cSslDsslSessions::init() {
 	SSL_library_init();	
 	OpenSSL_add_all_ciphers();
 	OpenSSL_add_all_digests();
+	#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+	static bool providers_loaded = false;
+	if(!providers_loaded) {
+		providers_loaded = true;
+		if(!OSSL_PROVIDER_load(NULL, "default")) {
+			ERR_clear_error();
+		}
+		if(!OSSL_PROVIDER_load(NULL, "legacy")) {
+			ERR_clear_error();
+		}
+	}
+	#endif
 }
 
 void cSslDsslSessions::term() {
@@ -1140,9 +1257,12 @@ void cSslDsslSessions::loadSessions() {
 		return;
 	}
 	sqlDb->isIPv6Column(storeSessionsTableName(), "serverip");
+	u_int64_t now_s = getTimeS();
+	u_int64_t expiration_s = opt_ssl_store_sessions_expiration_hours > 0 ? (u_int64_t)opt_ssl_store_sessions_expiration_hours * 3600 : 72 * 3600;
+	time_t cutoff_s = now_s > expiration_s ? (time_t)(now_s - expiration_s) : 0;
 	list<SqlDb_condField> cond;
 	cond.push_back(SqlDb_condField("id_sensor", intToString(existsColumns.ssl_sessions_id_sensor_is_unsigned && opt_id_sensor < 0 ? 0 : opt_id_sensor)));
-	cond.push_back(SqlDb_condField("stored_at", sqlDateTimeString(getTimeS() - opt_ssl_store_sessions_expiration_hours * 3600)).setOper(">"));
+	cond.push_back(SqlDb_condField("stored_at", sqlDateTimeString(cutoff_s)).setOper(">"));
 	sqlDb->select(storeSessionsTableName(), NULL, &cond);
 	SqlDb_row row;
 	unsigned session_rows = 0;
@@ -1151,6 +1271,8 @@ void cSslDsslSessions::loadSessions() {
 			      mysql_ip_2_vmIP(&row, "clientip"), atoi(row["clientport"].c_str()));
 		sSessionData session_data;
 		session_data.data = row["session"];
+		time_t row_stored_at = !row["stored_at"].empty() ? mktime(row["stored_at"].c_str(), "") : 0;
+		session_data.stored_at = row_stored_at > 0 ? (u_int32_t)row_stored_at : getTimeS();
 		lock_sessions_db();
 		sessions_db[sid] = session_data;
 		unlock_sessions_db();
@@ -1167,26 +1289,36 @@ void cSslDsslSessions::setSessionData(vmIP sip, vmPort sport, vmIP cip, vmPort c
 	sStreamId sid(sip, sport, cip, cport);
 	sSessionData sessionData;
 	sessionData.data = session_data;
+	sessionData.stored_at = getTimeS();
 	lock_sessions_db();
 	sessions_db[sid] = sessionData;
 	unlock_sessions_db();
 }
 
-void cSslDsslSessions::deleteOldSessions(timeval ts) {
-	if(!opt_ssl_store_sessions || opt_nocdr || !exists_sessions_table) {
+void cSslDsslSessions::deleteOldSessions(timeval ts, bool lock) {
+	if(!opt_ssl_store_sessions || opt_nocdr || !exists_sessions_table || !sqlStore) {
 		return;
 	}
-	if(!last_delete_old_sessions_at || last_delete_old_sessions_at < (u_long)(ts.tv_sec - 3600)) {
-		if(!sqlDb) {
-			sqlDb = createSqlObject();
+	if(!last_delete_old_sessions_at || last_delete_old_sessions_at + 3600 < (u_long)ts.tv_sec) {
+		if(lock) {
+			lock_sessions();
 		}
-		list<SqlDb_condField> cond;
-		cond.push_back(SqlDb_condField("id_sensor", intToString(opt_id_sensor)));
-		cond.push_back(SqlDb_condField("stored_at", sqlDateTimeString(ts.tv_sec - opt_ssl_store_sessions_expiration_hours * 3600)).setOper("<"));
-		sqlStore->query_lock(MYSQL_ADD_QUERY_END(
-				     "delete from " + storeSessionsTableName() + " where " + sqlDb->getCondStr(&cond)),
-				     STORE_PROC_ID_OTHER, 0);
-		last_delete_old_sessions_at = ts.tv_sec;
+		if(!last_delete_old_sessions_at || last_delete_old_sessions_at + 3600 < (u_long)ts.tv_sec) {
+			if(!sqlDb) {
+				sqlDb = createSqlObject();
+			}
+			u_long expiration_s = opt_ssl_store_sessions_expiration_hours > 0 ? (u_long)opt_ssl_store_sessions_expiration_hours * 3600 : 72 * 3600;
+			list<SqlDb_condField> cond;
+			cond.push_back(SqlDb_condField("id_sensor", intToString(existsColumns.ssl_sessions_id_sensor_is_unsigned && opt_id_sensor < 0 ? 0 : opt_id_sensor)));
+			cond.push_back(SqlDb_condField("stored_at", sqlDateTimeString((u_long)ts.tv_sec > expiration_s ? ts.tv_sec - expiration_s : 0)).setOper("<"));
+			sqlStore->query_lock(MYSQL_ADD_QUERY_END(
+					     "delete from " + storeSessionsTableName() + " where " + sqlDb->getCondStr(&cond)),
+					     STORE_PROC_ID_OTHER, 0);
+			last_delete_old_sessions_at = ts.tv_sec;
+		}
+		if(lock) {
+			unlock_sessions();
+		}
 	}
 }
 
@@ -1197,27 +1329,81 @@ string cSslDsslSessions::storeSessionsTableName() {
 
 
 cClientRandomServer::cClientRandomServer() {
+	_sync_connections = 0;
+	terminate = false;
 }
 
 cClientRandomServer::~cClientRandomServer() {
+	terminate = true;
+	listen_stop_all();
+	lock_connections();
+	for(set<cClientRandomConnection*>::iterator iter = connections.begin(); iter != connections.end(); iter++) {
+		(*iter)->doTerminate();
+	}
+	unlock_connections();
+	while(true) {
+		lock_connections();
+		bool empty = connections.empty();
+		unlock_connections();
+		if(empty) {
+			break;
+		}
+		USLEEP(1000);
+	}
 }
 
 void cClientRandomServer::createConnection(cSocket *socket) {
-	if(is_terminating()) {
+	if(is_terminating() || terminate) {
+		if(socket) {
+			socket->close();
+			delete socket;
+		}
 		return;
 	}
-	cClientRandomConnection *connection = new FILE_LINE(0) cClientRandomConnection(socket);
-	connection->connection_start();
+	cClientRandomConnection *connection = new FILE_LINE(0) cClientRandomConnection(socket, this);
+	registerConnection(connection);
+	if(!connection->connection_start()) {
+		delete connection;
+	}
 }
 
-cClientRandomConnection::cClientRandomConnection(cSocket *socket)
+void cClientRandomServer::registerConnection(cClientRandomConnection *connection) {
+	lock_connections();
+	connections.insert(connection);
+	unlock_connections();
+}
+
+void cClientRandomServer::unregisterConnection(cClientRandomConnection *connection) {
+	lock_connections();
+	connections.erase(connection);
+	unlock_connections();
+}
+
+cClientRandomConnection::cClientRandomConnection(cSocket *socket, cClientRandomServer *server)
 : cServerConnection(socket) {
+	this->server = server;
+	this->terminate = false;
 }
 
 cClientRandomConnection::~cClientRandomConnection() {
+	if(server) {
+		server->unregisterConnection(this);
+	}
+}
+
+void cClientRandomConnection::doTerminate() {
+	terminate = true;
+	setTerminateSocket();
+	if(socket && socket->getHandle() >= 0) {
+		::shutdown(socket->getHandle(), SHUT_RDWR);
+	}
 }
 
 void cClientRandomConnection::connection_process() {
+	if(terminate || is_terminating()) {
+		delete this;
+		return;
+	}
 	socket->setBlockHeaderString("ssl_key_socket_block");
 	socket->setKeepAlive(60, 10, 6);
 	string rsltRsaKey;
@@ -1253,7 +1439,7 @@ void cClientRandomConnection::connection_process() {
 	}
 	extern int ssl_client_random_tcp_idle_timeout_s;
 	int idleTimeoutRemainingS = ssl_client_random_tcp_idle_timeout_s;
-	while(!is_terminating() && !socket->isError()) {
+	while(!is_terminating() && !terminate && !socket->isTerminate() && !socket->isError()) {
 		u_char *data;
 		size_t dataLen;
 		int readBlockTimeoutS = 30;
@@ -1262,9 +1448,11 @@ void cClientRandomConnection::connection_process() {
 		}
 		data = socket->readBlock(&dataLen, cSocket::_te_aes, "", false, readBlockTimeoutS);
 		if(data) {
-			evData(data, dataLen);
-			if(ackKeys && !socket->writeBlock("ack", cSocket::_te_aes)) {
-				break;
+			if(!terminate && !is_terminating()) {
+				evData(data, dataLen);
+				if(ackKeys && !socket->writeBlock("ack", cSocket::_te_aes)) {
+					break;
+				}
 			}
 			idleTimeoutRemainingS = ssl_client_random_tcp_idle_timeout_s;
 		} else {
@@ -1314,8 +1502,6 @@ void ssl_dssl_init() {
 	#if defined(HAVE_OPENSSL101)
 	SslDsslSessions = new FILE_LINE(0) cSslDsslSessions;
 	SslDsslEnv = DSSL_EnvCreate(10000 /*sessionTableSize*/, 4 * 60 * 60 /*key_timeout_interval*/);
-	extern bool init_lib_gcrypt();
-	init_lib_gcrypt();
 	#endif //HAVE_OPENSSL101
 }
 
@@ -1333,6 +1519,16 @@ void ssl_dssl_clean() {
 	#endif //HAVE_OPENSSL101
 }
 
+void ssl_dssl_cleanup() {
+	#if defined(HAVE_OPENSSL101)
+	if(SslDsslSessions) {
+		SslDsslSessions->keysCleanup();
+		SslDsslSessions->sessionsDbCleanup();
+		SslDsslSessions->deleteOldSessions(getTimeval(), true);
+	}
+	#endif //HAVE_OPENSSL101
+}
+
 
 void decrypt_ssl_dssl(vector<string> *rslt_decrypt, char *data, unsigned int datalen, vmIP saddr, vmIP daddr, vmPort sport, vmPort dport, timeval ts,
 		      bool forceTryIfExistsError) {
@@ -1342,10 +1538,11 @@ void decrypt_ssl_dssl(vector<string> *rslt_decrypt, char *data, unsigned int dat
 	#endif //HAVE_OPENSSL101
 }
 
-void end_decrypt_ssl_dssl(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport) {
+void end_decrypt_ssl_dssl(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport, bool store_session) {
 	#if defined(HAVE_OPENSSL101)
-	SslDsslSessions->destroySession(saddr, daddr, sport, dport);
+	SslDsslSessions->destroySession(saddr, daddr, sport, dport, store_session);
 	SslDsslSessions->keysCleanup();
+	SslDsslSessions->sessionsDbCleanup();
 	#endif //HAVE_OPENSSL101
 }
 
@@ -1409,8 +1606,8 @@ void jsonAddKey(JsonExport *json, const char *name, DSSL_Session_get_keys_data_i
 void jsonGetKey(JsonItem *json, const char *name, DSSL_Session_get_keys_data_item *key) {
 	string key_str = json->getValue(name);
 	if(!key_str.empty()) {
-		hexdecode(key->key, key_str.c_str(), key_str.length());
-		key->length = key_str.length() / 2;
+		int decoded = hexdecode(key->key, key_str.c_str(), sizeof(key->key));
+		key->length = decoded > 0 ? (unsigned)decoded : 0;
 	}
 }
 #endif //HAVE_OPENSSL101

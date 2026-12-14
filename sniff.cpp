@@ -2866,6 +2866,7 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 	e_sdp_media_type sdp_media_type[sdp_media_start_max];
 	vmPort sdp_media_port[sdp_media_start_max];
 	char *sdp_text_pointer = sdp_text;
+	char *sdp_first_media = NULL;
 	unsigned sdp_media_start_i = 0; 
 	while(sdp_media_start_count < sdp_media_start_max && sdp_text_pointer < sdp_text + sdp_text_len) {
 		s = _gettag(sdp_text_pointer,
@@ -2873,6 +2874,7 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 			    "\nm=", &l);
 		if(l > 0) {
 			if(!sdp_media_start_i) {
+				sdp_first_media = s;
 				int v6_i = VM_IPV6 && packetS->saddr_().is_v6() ? 0 : 1;
 				for(int i = 0; i < (VM_IPV6 ? 2 : 1); i++) {
 					unsigned long l_c_in;
@@ -2953,11 +2955,11 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 		}
 		
 		char *sdp_media_text = sdp_media_start[sdp_media_i];
-		unsigned sdp_media_text_len = sdp_media_i < sdp_media_start_count - 1 ?
-					       (sdp_media_stop[sdp_media_i] ?
-						 sdp_media_stop[sdp_media_i] - sdp_media_start[sdp_media_i] :
-						 sdp_media_start[sdp_media_i + 1] - sdp_media_start[sdp_media_i]) :
-					       sdp_text_len - (sdp_media_start[sdp_media_i] - sdp_text);
+		unsigned sdp_media_text_len = sdp_media_stop[sdp_media_i] ?
+					       sdp_media_stop[sdp_media_i] - sdp_media_start[sdp_media_i] :
+					       (sdp_media_i < sdp_media_start_count - 1 ?
+						 sdp_media_start[sdp_media_i + 1] - sdp_media_start[sdp_media_i] :
+						 sdp_text_len - (sdp_media_start[sdp_media_i] - sdp_text));
 					       
 		e_sdp_protocol sdp_protocol = sdp_proto_na;
 		char *pointToBeginProtocol = strnchr(sdp_media_text, ' ', sdp_media_text_len);
@@ -3096,8 +3098,18 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 				if(sdp_media_data_item->sdp_flags.protocol == sdp_proto_rtp) {
 					sdp_media_data_item->sdp_flags.protocol = sdp_proto_srtp;
 				}
+			}
+			s = _gettag(sdp_media_text, sdp_media_text_len, "a=fingerprint:", &l);
+			if(l > 0) {
+				if(!sdp_media_data_item->srtp_fingerprint) {
+					sdp_media_data_item->srtp_fingerprint = new FILE_LINE(0) string;
+				}
+				*sdp_media_data_item->srtp_fingerprint =  string(s, l);
+				if(sdp_media_data_item->sdp_flags.protocol == sdp_proto_rtp) {
+					sdp_media_data_item->sdp_flags.protocol = sdp_proto_srtp;
+				}
 			} else {
-				s = _gettag(sdp_media_text, sdp_media_text_len, "a=fingerprint:", &l);
+				s = _gettag(sdp_text, (sdp_first_media ? sdp_first_media : sdp_media_start[0]) - sdp_text, "a=fingerprint:", &l);
 				if(l > 0) {
 					if(!sdp_media_data_item->srtp_fingerprint) {
 						sdp_media_data_item->srtp_fingerprint = new FILE_LINE(0) string;
@@ -3105,17 +3117,6 @@ int get_ip_port_from_sdp(Call *call, packet_s_process *packetS, char *sdp_text, 
 					*sdp_media_data_item->srtp_fingerprint =  string(s, l);
 					if(sdp_media_data_item->sdp_flags.protocol == sdp_proto_rtp) {
 						sdp_media_data_item->sdp_flags.protocol = sdp_proto_srtp;
-					}
-				} else {
-					s = _gettag(sdp_text, sdp_media_start[0] - sdp_text, "a=fingerprint:", &l);
-					if(l > 0) {
-						if(!sdp_media_data_item->srtp_fingerprint) {
-							sdp_media_data_item->srtp_fingerprint = new FILE_LINE(0) string;
-						}
-						*sdp_media_data_item->srtp_fingerprint =  string(s, l);
-						if(sdp_media_data_item->sdp_flags.protocol == sdp_proto_rtp) {
-							sdp_media_data_item->sdp_flags.protocol = sdp_proto_srtp;
-						}
 					}
 				}
 			}
@@ -3386,7 +3387,7 @@ inline void rtp_read_thread::processPacketItem(rtp_packet_pcap_queue *item, RTP 
 	#if DEBUG_DTLS_QUEUE
 	if(packet->isDtlsHandshake()) {
 		static unsigned _c = 0;
-		cout << " * processing dtls " << (++_c) << " rc:" << ((int)packet->reuse_counter) << endl;
+		cout << " * processing dtls " << (++_c) << " rc:" << ((int)packet->reuse_counter_c) << endl;
 	}
 	#endif
 	PACKET_S_PROCESS_PUSH_TO_STACK(&item->packet, 60 + this->threadNum, batch_unlock);
@@ -8439,17 +8440,12 @@ bool _process_packet_rtp(packet_s_process_0 *packetS) {
 					}
 					if(ENABLE_DTLS_QUEUE &&
 					   sdp_flags.protocol == sdp_proto_srtp &&
-					   !call->existsSrtpCryptoConfig() &&
 					   call->existsSrtpFingerprint() &&
 					   !use_dtls_queue &&
-					   !call->dtls.queue_move) {
-						if(dtls_queue.existsContent()) {
-							dtls_queue.lock();
-							if(dtls_queue.existsLink(packetS) && !packetS->insert_packets) {
-								dtls_queue.moveToPacket(packetS, opt_ssl_dtls_queue_keep);
-								call->dtls.queue_move = true;
-							}
-							dtls_queue.unlock();
+					   (is_rtcp || !(sdp_flags.media_type & (sdp_media_type_audio | sdp_media_type_video)) ||
+					    (packetS->datalen_() >= RTP_FIXED_HEADERLEN &&
+					     packetS->header_pt->caplen > (unsigned)(packetS->datalen_() - RTP_FIXED_HEADERLEN)))) {
+						if(dtls_queue.tryMoveToPacket(packetS, call, opt_ssl_dtls_queue_keep, true)) {
 							use_dtls_queue = true;
 						}
 					}
@@ -9971,7 +9967,7 @@ void readdump_libpcap(pcap_t *handle, u_int16_t handle_index, int handle_dlt, Pc
 			if(opt_enable_ssl && 
 			   ppd.header_ip && ppd.header_ip->get_protocol() == IPPROTO_TCP &&
 			   isSslIpPort(ppd.header_ip->get_saddr(), ppd.header_udp->get_source(), ppd.header_ip->get_daddr(), ppd.header_udp->get_dest())) {
-				tcpReassemblySsl->push_tcp(header, (iphdr2*)(packet + ppd.header_ip_offset), packet, true,
+				tcpReassemblySsl->push_tcp(header, (iphdr2*)(packet + ppd.header_ip_offset), packet, _t_packet_alloc_header_std,
 							   NULL, 0, false,
 							   0, handle_dlt, opt_id_sensor, 0, ppd.pid);
 			} else {
@@ -9988,7 +9984,7 @@ void readdump_libpcap(pcap_t *handle, u_int16_t handle_index, int handle_dlt, Pc
 				    (!ssl_client_random_portmatrix_set && !ssl_client_random_tcp_set)) &&
 				   ((!ssl_client_random_ip.size() && !ssl_client_random_net.size()) ||
 				    check_ip_in(ppd.header_ip->get_daddr(), &ssl_client_random_ip, &ssl_client_random_net, true)) &&
-				   ppd.datalen && ppd.data[0] == '{' && ppd.data[ppd.datalen - 1] == '}') {
+				   ppd.data && ppd.datalen) {
 					if(ssl_parse_client_random((u_char*)ppd.data, ppd.datalen)) {
 						ssl_client_random = true;
 					}
@@ -10780,8 +10776,7 @@ void ReassemblyBuffer::processPacket(u_char *ethHeader, unsigned ethHeaderLength
 		b_data_update = true;
 	} else {
 		b_data = &iter->second;
-		if(createStream || 
-		   (b_data->type == _sip && ack != b_data->ack)) {
+		if(createStream) {
 			if(b_data->buffer->size() && b_data->time.tv_sec > time.tv_sec - 10) {
 				dataRslt->push_back(complete(&id, b_data));
 			}
@@ -10806,7 +10801,7 @@ void ReassemblyBuffer::processPacket(u_char *ethHeader, unsigned ethHeaderLength
 	}
 	b_data->buffer->add(data, length);
 	if(!createStream &&
-	   ((b_data->type == _websocket && check_websocket(b_data->buffer->data(), b_data->buffer->size(), cWebSocketHeader::_chdst_ge_limit, true)) ||
+	   ((b_data->type == _websocket && check_websocket(b_data->buffer->data(), b_data->buffer->size(), cWebSocketHeader::_chdst_ge_unlimited, true)) ||
 	    (b_data->type == _sip && TcpReassemblySip::_checkSip(b_data->buffer->data(), b_data->buffer->size(), TcpReassemblySip::_chssm_na)))) {
 		dataRslt->push_back(complete(&id, b_data));
 		delete b_data->buffer;
@@ -10859,13 +10854,37 @@ void ReassemblyBuffer::cleanup(timeval time, list<sDataRslt> *dataRslt) {
 	}
 }
 
+void ReassemblyBuffer::cleanupStream(vmIP saddr, vmPort sport, vmIP daddr, vmPort dport, list<sDataRslt> *dataRslt) {
+	if(streams.empty()) {
+		return;
+	}
+	sStreamId streamId(saddr, sport, daddr, dport);
+	map<sStreamId, sData>::iterator iter = streams.find(streamId);
+	if(iter != streams.end()) {
+		if(dataRslt) {
+			dataRslt->push_back(complete((sStreamId*)&iter->first, &iter->second));
+		}
+		delete iter->second.ethHeader;
+		delete iter->second.buffer;
+		streams.erase(iter);
+		if(streams.empty()) {
+			minTimeInStreams = 0;
+		}
+	}
+}
+
 ReassemblyBuffer::sDataRslt ReassemblyBuffer::complete(sStreamId *streamId, sData *b_data) {
 	sDataRslt dataRslt;
 	*(sData_base*)&dataRslt = *(sData_base*)(b_data);
 	dataRslt.ethHeaderLength = b_data->ethHeader->size();
-	dataRslt.ethHeader = new FILE_LINE(0) u_char[dataRslt.ethHeaderLength];
-	memcpy(dataRslt.ethHeader, b_data->ethHeader->data(), dataRslt.ethHeaderLength);
-	dataRslt.ethHeaderAlloc = true;
+	if(dataRslt.ethHeaderLength) {
+		dataRslt.ethHeader = new FILE_LINE(0) u_char[dataRslt.ethHeaderLength];
+		memcpy(dataRslt.ethHeader, b_data->ethHeader->data(), dataRslt.ethHeaderLength);
+		dataRslt.ethHeaderAlloc = true;
+	} else {
+		dataRslt.ethHeader = NULL;
+		dataRslt.ethHeaderAlloc = false;
+	}
 	dataRslt.dataLength = b_data->buffer->size();
 	dataRslt.data = new FILE_LINE(0) u_char[dataRslt.dataLength];
 	memcpy(dataRslt.data, b_data->buffer->data(), dataRslt.dataLength);
@@ -10881,6 +10900,99 @@ ReassemblyBuffer::sDataRslt ReassemblyBuffer::complete(sStreamId *streamId, sDat
 unsigned packet_s_process_calls_info::__size_of;
 unsigned packet_s_process_0::__size_of;
 
+
+void link_packets_queue::moveToPacket(packet_s_process_0 *packetS, bool keep, u_int64_t min_seq) {
+	s_link_id id;
+	createId(&id, packetS);
+	s_link *link = NULL;
+	map<s_link_id, s_link*>::iterator iter_link = links.find(id);
+	if(iter_link != links.end()) {
+		link = iter_link->second;
+		#if DEBUG_DTLS_QUEUE
+		cout << " * INSERT DTLS: " << link->queue.size() << endl;
+		#endif
+		for(list<s_item>::iterator iter = link->queue.begin(); iter != link->queue.end(); iter++) {
+			if(iter->seq > min_seq) {
+				packetS->insert_packet((packet_s_process_0*)iter->packet);
+				if(keep) {
+					((packet_s_process_0*)iter->packet)->set_reuse_counter();
+				} else {
+					__SYNC_DEC(packets_counter);
+				}
+				((packet_s_process_0*)iter->packet)->blockstore_addflag(122 /*pb lock flag*/);
+				#if DEBUG_DTLS_QUEUE
+				static unsigned _c = 0;
+				cout << " * insert dtls " << (++_c) << " rc:" << ((int)((packet_s_process_0*)iter->packet)->reuse_counter_c) << endl;
+				#endif
+			} else if(!keep) {
+				packet_s_process_0 *pkt = (packet_s_process_0*)iter->packet;
+				pkt->blockstore_addflag(125 /*pb lock flag*/);
+				PACKET_S_PROCESS_DESTROY(&pkt);
+				__SYNC_DEC(packets_counter);
+			}
+		}
+		if(!keep) {
+			unsigned b = hashId(iter_link->first);
+			delete link;
+			links.erase(iter_link);
+			__SYNC_DEC(link_buckets[b].count);
+		}
+	}
+}
+
+bool link_packets_queue::_tryMoveToPacket(packet_s_process_0 *packetS, Call *call, const s_link_id &link_id, u_int64_t hint_seq, bool keep, bool use_lock) {
+	if(use_lock) {
+		bool need_check = true;
+		call->dtls_queue_lock();
+		map<d_item<vmIPport>, u_int64_t>::iterator iter_qm = call->dtls.queue_move.find(link_id);
+		if(iter_qm != call->dtls.queue_move.end() && iter_qm->second >= hint_seq) {
+			need_check = false;
+		}
+		call->dtls_queue_unlock();
+		if(!need_check) {
+			return(false);
+		}
+		lock();
+	}
+	bool moved = false;
+	u_int64_t bucket_seq = VM_ATOMIC_LOAD_ACQUIRE(link_buckets[hashId(link_id)].last_seq);
+	u_int64_t seq = existsLink(link_id);
+	if(!packetS->insert_packets) {
+		if(seq) {
+			u_int64_t prev_seq = 0;
+			bool needMove = false;
+			call->dtls_queue_lock();
+			u_int64_t &moved_seq = call->dtls.queue_move[link_id];
+			if(moved_seq < seq) {
+				prev_seq = moved_seq;
+				moved_seq = bucket_seq > seq ? bucket_seq : seq;
+				needMove = true;
+			} else if(moved_seq < bucket_seq) {
+				moved_seq = bucket_seq;
+			}
+			call->dtls_queue_unlock();
+			if(needMove) {
+				moveToPacket(packetS, keep, prev_seq);
+				moved = true;
+			}
+		} else if(use_lock) {
+			call->dtls_queue_lock();
+			map<d_item<vmIPport>, u_int64_t>::iterator iter_qm = call->dtls.queue_move.find(link_id);
+			if(iter_qm != call->dtls.queue_move.end()) {
+				if(iter_qm->second < bucket_seq) {
+					iter_qm->second = bucket_seq;
+				}
+			} else if(call->dtls.queue_move.size() < 32) {
+				call->dtls.queue_move[link_id] = bucket_seq;
+			}
+			call->dtls_queue_unlock();
+		}
+	}
+	if(use_lock) {
+		unlock();
+	}
+	return(moved);
+}
 
 void link_packets_queue::cleanup() {
 	u_int64_t time_ms = getTimeMS_rdtsc();
@@ -10902,8 +11014,10 @@ void link_packets_queue::_cleanup(u_int64_t time_ms) {
 				PACKET_S_PROCESS_DESTROY(&packetS);
 				__SYNC_DEC(packets_counter);
 			}
+			unsigned b = hashId(iter_link->first);
 			delete link;
 			links.erase(iter_link++);
+			__SYNC_DEC(link_buckets[b].count);
 			#if DEBUG_DTLS_QUEUE
 			cout << " * clean dtls" << endl;
 			#endif
@@ -10925,8 +11039,10 @@ void link_packets_queue::_cleanup(u_int64_t time_ms) {
 					if(link->queue.size() > 0) {
 						link->first_time_ms = link->queue.front().time_ms;
 					} else {
+						unsigned b = hashId(iter_link->first);
 						delete link;
 						links.erase(iter_link++);
+						__SYNC_DEC(link_buckets[b].count);
 						continue;
 					}
 				}
@@ -10949,6 +11065,9 @@ void link_packets_queue::destroyAll() {
 		delete link;
 	}
 	links.clear();
+	for(unsigned i = 0; i < link_buckets_size; i++) {
+		VM_ATOMIC_STORE_RELEASE(link_buckets[i].count, 0);
+	}
 	last_cleanup_ms = 0;
 	unlock();
 }
@@ -14851,35 +14970,15 @@ inline bool ProcessRtpPacket::find_hash_add_call(packet_s_process_0 *packetS, Ca
 			}
 			if(ENABLE_DTLS_QUEUE &&
 			   sdp_flags.protocol == sdp_proto_srtp &&
-			   !call->existsSrtpCryptoConfig() &&
 			   call->existsSrtpFingerprint() &&
-			   !use_dtls_queue) {
-				if(opt_ssl_enable_dtls_queue == 2) {
-					if(dtls_queue.existsContent()) {
-						unsigned c = dtls_queue.existsLink(packetS);
-						bool needMove = false;
-						call->dtls_queue_lock();
-						if(call->dtls.queue_move < c) {
-							call->dtls.queue_move = c;
-							needMove = true;
-						}
-						call->dtls_queue_unlock();
-						if(needMove && !packetS->insert_packets) {
-							dtls_queue.moveToPacket(packetS, true);
-							call->dtls.queue_move = c;
-						}
-						use_dtls_queue = true;
-					}
-				} else {
-					if(!call->dtls.queue_move && dtls_queue.existsContent()) {
-						dtls_queue.lock();
-						if(dtls_queue.existsLink(packetS) && !packetS->insert_packets) {
-							dtls_queue.moveToPacket(packetS, opt_ssl_dtls_queue_keep);
-							call->dtls.queue_move = true;
-						}
-						dtls_queue.unlock();
-						use_dtls_queue = true;
-					}
+			   !use_dtls_queue &&
+			   (is_rtcp || !(sdp_flags.media_type & (sdp_media_type_audio | sdp_media_type_video)) ||
+			    (packetS->datalen_() >= RTP_FIXED_HEADERLEN &&
+			     packetS->header_pt->caplen > (unsigned)(packetS->datalen_() - RTP_FIXED_HEADERLEN)))) {
+				if(dtls_queue.tryMoveToPacket(packetS, call,
+							      opt_ssl_enable_dtls_queue == 2 ? true : opt_ssl_dtls_queue_keep,
+							      opt_ssl_enable_dtls_queue != 2)) {
+					use_dtls_queue = true;
 				}
 			}
 			packetS->blockstore_addflag(34 /*pb lock flag*/);

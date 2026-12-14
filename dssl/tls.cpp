@@ -5,7 +5,7 @@ TODO:
 
 #include "../config.h"
 
-#if defined(HAVE_OPENSSL101) and defined(HAVE_LIBGCRYPT) and defined(HAVE_DSSL_TLS13) and HAVE_DSSL_TLS13
+#if defined(HAVE_OPENSSL101) and defined(HAVE_DSSL_TLS13) and HAVE_DSSL_TLS13
 
 #include "stdinc.h"
 
@@ -387,120 +387,232 @@ ssl_cipher_suite_dig(const SslCipherSuite *cs) {
     return &digests[cs->dig - DIG_MD5];
 }
 
-static inline gint
-ssl_get_cipher_by_name(const gchar* name)
+static inline HMAC_CTX*
+tls_hmac_ctx_new(void)
 {
-    return gcry_cipher_map_name(name);
-}
-
-static inline gint
-ssl_get_digest_by_name(const gchar*name)
-{
-    return gcry_md_map_name(name);
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    HMAC_CTX *ctx = (HMAC_CTX*)calloc(1, sizeof(HMAC_CTX));
+    if (ctx) {
+        HMAC_CTX_init(ctx);
+    }
+    return ctx;
+#else
+    return HMAC_CTX_new();
+#endif
 }
 
 static inline void
-ssl_cipher_cleanup(gcry_cipher_hd_t *cipher)
+tls_hmac_ctx_free(HMAC_CTX *ctx)
 {
-    if ((*cipher) != (gcry_cipher_hd_t)-1)
-        gcry_cipher_close(*cipher);
-    *cipher = NULL;
+    if (!ctx) return;
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+    HMAC_CTX_cleanup(ctx);
+    free(ctx);
+#else
+    HMAC_CTX_free(ctx);
+#endif
+}
+
+static const EVP_CIPHER*
+ssl_get_evp_cipher(gint enc, ssl_cipher_mode_t mode)
+{
+    switch (enc) {
+    case ENC_NULL:
+        return NULL;
+#ifndef OPENSSL_NO_DES
+    case ENC_DES:
+        return (mode == MODE_CBC) ? EVP_des_cbc() : NULL;
+    case ENC_3DES:
+        return (mode == MODE_CBC) ? EVP_des_ede3_cbc() : NULL;
+#endif
+#ifndef OPENSSL_NO_RC4
+    case ENC_RC4:
+        return (mode == MODE_STREAM) ? EVP_rc4() : NULL;
+#endif
+#ifndef OPENSSL_NO_RC2
+    case ENC_RC2:
+        return (mode == MODE_CBC) ? EVP_rc2_cbc() : NULL;
+#endif
+#ifndef OPENSSL_NO_IDEA
+    case ENC_IDEA:
+        return (mode == MODE_CBC) ? EVP_idea_cbc() : NULL;
+#endif
+    case ENC_AES:
+        switch (mode) {
+        case MODE_CBC:   return EVP_aes_128_cbc();
+        case MODE_GCM:   return EVP_aes_128_gcm();
+        case MODE_CCM:
+        case MODE_CCM_8: return EVP_aes_128_ccm();
+        default:         return NULL;
+        }
+    case ENC_AES256:
+        switch (mode) {
+        case MODE_CBC:   return EVP_aes_256_cbc();
+        case MODE_GCM:   return EVP_aes_256_gcm();
+        case MODE_CCM:
+        case MODE_CCM_8: return EVP_aes_256_ccm();
+        default:         return NULL;
+        }
+#ifndef OPENSSL_NO_CAMELLIA
+    case ENC_CAMELLIA128:
+        return (mode == MODE_CBC) ? EVP_camellia_128_cbc() : NULL;
+    case ENC_CAMELLIA256:
+        return (mode == MODE_CBC) ? EVP_camellia_256_cbc() : NULL;
+#endif
+#ifndef OPENSSL_NO_SEED
+    case ENC_SEED:
+        return (mode == MODE_CBC) ? EVP_seed_cbc() : NULL;
+#endif
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L && !defined(OPENSSL_NO_CHACHA) && !defined(OPENSSL_NO_POLY1305)
+    case ENC_CHACHA20:
+        return (mode == MODE_POLY1305) ? EVP_chacha20_poly1305() : NULL;
+#endif
+    default:
+        return NULL;
+    }
+}
+
+static inline const EVP_MD*
+ssl_get_digest_by_name(const gchar *name)
+{
+    if (!name) return NULL;
+    if (!strcmp(name, "MD5"))    return EVP_md5();
+    if (!strcmp(name, "SHA1"))   return EVP_sha1();
+    if (!strcmp(name, "SHA256")) return EVP_sha256();
+    if (!strcmp(name, "SHA384")) return EVP_sha384();
+    return EVP_get_digestbyname(name);
+}
+
+static inline void
+ssl_cipher_cleanup(SSL_CIPHER_CTX *cipher)
+{
+    if (*cipher) {
+        EVP_CIPHER_CTX_free(*cipher);
+        *cipher = NULL;
+    }
 }
 
 static inline gint
-ssl_cipher_decrypt(gcry_cipher_hd_t *cipher, guchar * out, gint outl,
-                   const guchar * in, gint inl)
+ssl_cipher_decrypt(SSL_CIPHER_CTX *cipher, guchar *out, gint outl,
+                   const guchar *in, gint inl)
 {
-    if ((*cipher) == (gcry_cipher_hd_t)-1)
-    {
+    if (inl < 0 || outl < inl) {
+        return -1;
+    }
+    if (!(*cipher)) {
         if (in && inl)
-            memcpy(out, in, outl < inl ? outl : inl);
+            memcpy(out, in, inl);
         return 0;
     }
-    return gcry_cipher_decrypt ( *(cipher), out, outl, in, inl);
-}
-
-static inline gint
-ssl_hmac_init(SSL_HMAC* md, const void * key, gint len, gint algo)
-{
-    gcry_error_t  err;
-    const char   *err_str, *err_src;
-
-    err = gcry_md_open(md,algo, GCRY_MD_FLAG_HMAC);
-    if (err != 0) {
-        err_str = gcry_strerror(err);
-        err_src = gcry_strsource(err);
-        ssl_debug_printf("ssl_hmac_init(): gcry_md_open failed %s/%s", err_str, err_src);
+    if (inl == 0) {
+        return 0;
+    }
+    int block_size = EVP_CIPHER_CTX_block_size(*cipher);
+    if (block_size > 1 && (inl % block_size) != 0) {
         return -1;
     }
-    gcry_md_setkey (*(md), key, len);
+    int dec_len = 0;
+    if (!EVP_DecryptUpdate(*cipher, out, &dec_len, in, inl) || dec_len != inl) {
+        ERR_clear_error();
+        return -1;
+    }
     return 0;
-}
-static inline void
-ssl_hmac_update(SSL_HMAC* md, const void* data, gint len)
-{
-    gcry_md_write(*(md), data, len);
-}
-static inline void
-ssl_hmac_final(SSL_HMAC* md, guchar* data, guint* datalen)
-{
-    gint  algo;
-    guint len;
-
-    algo = gcry_md_get_algo (*(md));
-    len  = gcry_md_get_algo_dlen(algo);
-    if(!(len <= *datalen)) return;
-    memcpy(data, gcry_md_read(*(md), algo), len);
-    *datalen = len;
-}
-static inline void
-ssl_hmac_cleanup(SSL_HMAC* md)
-{
-    gcry_md_close(*(md));
 }
 
 static inline gint
-ssl_md_init(SSL_MD* md, gint algo)
+ssl_hmac_init(SSL_HMAC *md, const void *key, gint len, const EVP_MD *algo)
 {
-    gcry_error_t  err;
-    const char   *err_str, *err_src;
-    err = gcry_md_open(md,algo, 0);
-    if (err != 0) {
-        err_str = gcry_strerror(err);
-        err_src = gcry_strsource(err);
-        ssl_debug_printf("ssl_md_init(): gcry_md_open failed %s/%s", err_str, err_src);
+    if (!algo) {
+        *md = NULL;
+        return -1;
+    }
+    *md = tls_hmac_ctx_new();
+    if (!(*md)) {
+        ssl_debug_printf("ssl_hmac_init(): HMAC_CTX alloc failed\n");
+        return -1;
+    }
+    if (!HMAC_Init_ex(*md, key, len, algo, NULL)) {
+        ERR_clear_error();
+        ssl_debug_printf("ssl_hmac_init(): HMAC_Init_ex failed\n");
+        tls_hmac_ctx_free(*md);
+        *md = NULL;
         return -1;
     }
     return 0;
 }
 static inline void
-ssl_md_update(SSL_MD* md, guchar* data, gint len)
+ssl_hmac_update(SSL_HMAC *md, const void *data, gint len)
 {
-    gcry_md_write(*(md), data, len);
+    HMAC_Update(*md, (const unsigned char *)data, len);
 }
 static inline void
-ssl_md_final(SSL_MD* md, guchar* data, guint* datalen)
+ssl_hmac_final(SSL_HMAC *md, guchar *data, guint *datalen)
 {
-    gint algo;
-    gint len;
-    algo = gcry_md_get_algo (*(md));
-    len = gcry_md_get_algo_dlen (algo);
-    memcpy(data, gcry_md_read(*(md),  algo), len);
+    unsigned char tmp[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    if (!HMAC_Final(*md, tmp, &len) || len > *datalen) {
+        *datalen = 0;
+        return;
+    }
+    memcpy(data, tmp, len);
     *datalen = len;
 }
 static inline void
-ssl_md_cleanup(SSL_MD* md)
+ssl_hmac_cleanup(SSL_HMAC *md)
 {
-    gcry_md_close(*(md));
+    tls_hmac_ctx_free(*md);
+    *md = NULL;
+}
+
+static inline gint
+ssl_md_init(SSL_MD *md, const EVP_MD *algo)
+{
+    if (!algo) {
+        *md = NULL;
+        return -1;
+    }
+    *md = EVP_MD_CTX_create();
+    if (!(*md)) {
+        ssl_debug_printf("ssl_md_init(): EVP_MD_CTX_create failed\n");
+        return -1;
+    }
+    if (!EVP_DigestInit_ex(*md, algo, NULL)) {
+        ERR_clear_error();
+        ssl_debug_printf("ssl_md_init(): EVP_DigestInit_ex failed\n");
+        EVP_MD_CTX_destroy(*md);
+        *md = NULL;
+        return -1;
+    }
+    return 0;
+}
+static inline void
+ssl_md_update(SSL_MD *md, const guchar *data, gint len)
+{
+    EVP_DigestUpdate(*md, data, len);
+}
+static inline void
+ssl_md_final(SSL_MD *md, guchar *data, guint *datalen)
+{
+    unsigned int len = 0;
+    EVP_DigestFinal_ex(*md, data, &len);
+    *datalen = len;
+}
+static inline void
+ssl_md_cleanup(SSL_MD *md)
+{
+    if (*md) {
+        EVP_MD_CTX_destroy(*md);
+        *md = NULL;
+    }
 }
 
 guint
 ssl_get_cipher_blocksize(const SslCipherSuite *cipher_suite)
 {
-    gint cipher_algo;
+    const EVP_CIPHER *evp_cipher;
     if (cipher_suite->mode != MODE_CBC) return 0;
-    cipher_algo = ssl_get_cipher_by_name(ciphers[cipher_suite->enc - 0x30]);
-    return (guint)gcry_cipher_get_algo_blklen(cipher_algo);
+    evp_cipher = ssl_get_evp_cipher(cipher_suite->enc, cipher_suite->mode);
+    return evp_cipher ? (guint)EVP_CIPHER_block_size(evp_cipher) : 0;
 }
 
 static guint
@@ -539,8 +651,8 @@ ssl_get_cipher_export_keymat_size(int cipher_suite_num)
     }
 }
 
-static void
-tls_hash(StringInfo *secret, StringInfo *seed, gint md,
+static gboolean
+tls_hash(StringInfo *secret, StringInfo *seed, const EVP_MD *md,
          StringInfo *out, guint out_len)
 {
     /* RFC 2246 5. HMAC and the pseudorandom function
@@ -568,20 +680,26 @@ tls_hash(StringInfo *secret, StringInfo *seed, gint md,
 
     while (left) {
         /* A(i) = HMAC_hash(secret, A(i-1)) */
-        ssl_hmac_init(&hm, secret->data(), secret->data_len(), md);
+        if (ssl_hmac_init(&hm, secret->data(), secret->data_len(), md) != 0)
+            return FALSE;
         ssl_hmac_update(&hm, A, A_l);
         A_l = sizeof(_A); /* upper bound len for hash output */
         ssl_hmac_final(&hm, _A, &A_l);
         ssl_hmac_cleanup(&hm);
+        if (!A_l)
+            return FALSE;
         A = _A;
 
         /* HMAC_hash(secret, A(i) + seed) */
-        ssl_hmac_init(&hm, secret->data(), secret->data_len(), md);
+        if (ssl_hmac_init(&hm, secret->data(), secret->data_len(), md) != 0)
+            return FALSE;
         ssl_hmac_update(&hm, A, A_l);
         ssl_hmac_update(&hm, seed->data(), seed->data_len());
         tmp_l = sizeof(tmp); /* upper bound len for hash output */
         ssl_hmac_final(&hm, tmp, &tmp_l);
         ssl_hmac_cleanup(&hm);
+        if (!tmp_l)
+            return FALSE;
 
         /* ssl_hmac_final puts the actual digest output size in tmp_l */
         tocpy = MIN(left, tmp_l);
@@ -592,6 +710,7 @@ tls_hash(StringInfo *secret, StringInfo *seed, gint md,
     out->set_data_len(out_len);
 
     ssl_print_string("hash out", out);
+    return TRUE;
 }
 
 static gboolean
@@ -632,8 +751,10 @@ tls_prf(StringInfo* secret, const gchar *usage,
 
     ssl_debug_printf("tls_prf: tls_hash(md5 secret_len %d seed_len %d )\n", s1.data_len(), seed.data_len());
     
-    tls_hash(&s1, &seed, ssl_get_digest_by_name("MD5"), &md5_out, out_len);
-    tls_hash(&s2, &seed, ssl_get_digest_by_name("SHA1"), &sha_out, out_len);
+    if (!tls_hash(&s1, &seed, ssl_get_digest_by_name("MD5"), &md5_out, out_len) ||
+        !tls_hash(&s2, &seed, ssl_get_digest_by_name("SHA1"), &sha_out, out_len)) {
+        return FALSE;
+    }
     
     for (i = 0; i < out_len; i++)
         out->data()[i] = md5_out.data()[i] ^ sha_out.data()[i];
@@ -645,7 +766,7 @@ tls_prf(StringInfo* secret, const gchar *usage,
 }
 
 static gboolean
-tls12_prf(gint md, StringInfo* secret, const gchar* usage,
+tls12_prf(const EVP_MD *md, StringInfo* secret, const gchar* usage,
           StringInfo* rnd1, StringInfo* rnd2, StringInfo* out, guint out_len)
 {
     StringInfo label_seed;
@@ -659,8 +780,9 @@ tls12_prf(gint md, StringInfo* secret, const gchar* usage,
     if (rnd2_len > 0)
         memcpy(label_seed.data()+usage_len+rnd1->data_len(), rnd2->data(), rnd2->data_len());
 
-    ssl_debug_printf("tls12_prf: tls_hash(hash_alg %s secret_len %d seed_len %d )\n", gcry_md_algo_name(md), secret->data_len(), label_seed.data_len());
-    tls_hash(secret, &label_seed, md, out, out_len);
+    ssl_debug_printf("tls12_prf: tls_hash(hash_alg %s secret_len %d seed_len %d )\n", md ? EVP_MD_name(md) : "NULL", secret->data_len(), label_seed.data_len());
+    if (!tls_hash(secret, &label_seed, md, out, out_len))
+        return FALSE;
     ssl_print_string("PRF out", out);
     return TRUE;
 }
@@ -679,15 +801,14 @@ prf(SslDecryptSession *ssl, StringInfo *secret, const gchar *usage,
     case DTLSV1DOT0_VERSION:
     case DTLSV1DOT0_OPENSSL_VERSION:
         return tls_prf(secret, usage, rnd1, rnd2, out, out_len);
-        return FALSE;
 
     default: /* TLSv1.2 */
         switch (ssl->cipher_suite->dig) {
         case DIG_SHA384:
-            return tls12_prf(GCRY_MD_SHA384, secret, usage, rnd1, rnd2,
+            return tls12_prf(EVP_sha384(), secret, usage, rnd1, rnd2,
                              out, out_len);
         default:
-            return tls12_prf(GCRY_MD_SHA256, secret, usage, rnd1, rnd2,
+            return tls12_prf(EVP_sha256(), secret, usage, rnd1, rnd2,
                              out, out_len);
         }
     }
@@ -703,46 +824,45 @@ tls13_hkdf_label_prefix(guint8 tls13_draft_version)
     }
 }
 
-gcry_error_t
-hkdf_expand(int hashalgo, const guint8 *prk, guint prk_len, const guint8 *info, guint info_len,
+static int
+hkdf_expand(const EVP_MD *hashalgo, const guint8 *prk, guint prk_len, const guint8 *info, guint info_len,
             guint8 *out, guint out_len)
 {
-	// Current maximum hash output size: 48 bytes for SHA-384.
-	guchar	        lastoutput[48];
-	gcry_md_hd_t    h;
-	gcry_error_t    err;
-	const guint     hash_len = gcry_md_get_algo_dlen(hashalgo);
+	guchar          lastoutput[EVP_MAX_MD_SIZE];
+	const guint     hash_len = hashalgo ? (guint)EVP_MD_size(hashalgo) : 0;
 
 	/* Some sanity checks */
-	if (!(out_len > 0 && out_len <= 255 * hash_len) ||
-	    !(hash_len > 0 && hash_len <= sizeof(lastoutput))) {
-		return GPG_ERR_INV_ARG;
+	if (!(out_len > 0 && hash_len > 0 && out_len <= 255 * hash_len) ||
+	    !(hash_len <= sizeof(lastoutput))) {
+		return -1;
 	}
 
-	err = gcry_md_open(&h, hashalgo, GCRY_MD_FLAG_HMAC);
-	if (err) {
-		return err;
+	HMAC_CTX *h = tls_hmac_ctx_new();
+	if (!h) {
+		return -1;
 	}
 
 	for (guint offset = 0; offset < out_len; offset += hash_len) {
-		gcry_md_reset(h);
-		gcry_md_setkey(h, prk, prk_len);                    /* Set PRK */
-		if (offset > 0) {
-			gcry_md_write(h, lastoutput, hash_len);     /* T(1..N) */
+		guint8 ctr = (guint8)(offset / hash_len + 1);
+		unsigned int md_len = 0;
+		if (!HMAC_Init_ex(h, prk, (int)prk_len, hashalgo, NULL) ||
+		    (offset > 0 && !HMAC_Update(h, lastoutput, hash_len)) ||
+		    (info_len > 0 && !HMAC_Update(h, info, info_len)) ||
+		    !HMAC_Update(h, &ctr, 1) ||
+		    !HMAC_Final(h, lastoutput, &md_len) ||
+		    md_len != hash_len) {
+			tls_hmac_ctx_free(h);
+			return -1;
 		}
-		gcry_md_write(h, info, info_len);                   /* info */
-		gcry_md_putc(h, (guint8) (offset / hash_len + 1));  /* constant 0x01..N */
-
-		memcpy(lastoutput, gcry_md_read(h, hashalgo), hash_len);
 		memcpy(out + offset, lastoutput, MIN(hash_len, out_len - offset));
 	}
 
-	gcry_md_close(h);
+	tls_hmac_ctx_free(h);
 	return 0;
 }
 
 gboolean
-tls13_hkdf_expand_label_context(int md, const StringInfo *secret,
+tls13_hkdf_expand_label_context(const EVP_MD *md, const StringInfo *secret,
                         const char *label_prefix, const char *label,
                         const guint8 *context_hash, guint8 context_length,
                         guint16 out_len, guchar **out)
@@ -759,7 +879,7 @@ tls13_hkdf_expand_label_context(int md, const StringInfo *secret,
      * RFC 5869 HMAC-based Extract-and-Expand Key Derivation Function (HKDF):
      * HKDF-Expand(PRK, info, L) -> OKM
      */
-    gcry_error_t err;
+    int err;
     const guint label_prefix_length = (guint) strlen(label_prefix);
     const guint label_length = (guint) strlen(label);
 
@@ -786,7 +906,7 @@ tls13_hkdf_expand_label_context(int md, const StringInfo *secret,
     g_byte_array_free(info, TRUE);
 
     if (err) {
-        ssl_debug_printf("%s failed  %d: %s\n", G_STRFUNC, md, gcry_strerror(err));
+        ssl_debug_printf("%s failed for %s\n", G_STRFUNC, md ? EVP_MD_name(md) : "NULL");
         delete [] *out;
         *out = NULL;
         return FALSE;
@@ -834,62 +954,74 @@ ssl_create_decompressor(gint compression)
             err = inflateInit(&decomp->istream);
             if (err != Z_OK) {
                 ssl_debug_printf("ssl_create_decompressor: inflateInit_() failed - %d\n", err);
+                delete decomp;
                 return NULL;
             }
             break;
 #endif
         default:
             ssl_debug_printf("ssl_create_decompressor: unsupported compression method %d\n", decomp->compression);
+            delete decomp;
             return NULL;
     }
     return decomp;
 }
 
 static gint
-ssl_cipher_init(gcry_cipher_hd_t *cipher, gint algo, guchar* sk,
-        guchar* iv, gint mode)
+ssl_cipher_init(SSL_CIPHER_CTX *cipher, const EVP_CIPHER *evp_cipher, guchar *sk,
+        guchar *iv, ssl_cipher_mode_t mode)
 {
-    gint gcry_modes[] = {
-        GCRY_CIPHER_MODE_STREAM,
-        GCRY_CIPHER_MODE_CBC,
-#ifdef HAVE_LIBGCRYPT_AEAD
-        GCRY_CIPHER_MODE_GCM,
-        GCRY_CIPHER_MODE_CCM,
-        GCRY_CIPHER_MODE_CCM,
-#else
-        GCRY_CIPHER_MODE_CTR,
-        GCRY_CIPHER_MODE_CTR,
-        GCRY_CIPHER_MODE_CTR,
-#endif
-#ifdef HAVE_LIBGCRYPT_CHACHA20_POLY1305
-        GCRY_CIPHER_MODE_POLY1305,
-#else
-        -1,                         /* AEAD_CHACHA20_POLY1305 is unsupported. */
-#endif
-    };
-    gint err;
-    if (algo == -1) {
+    if (!evp_cipher) {
         /* NULL mode */
-        *(cipher) = (gcry_cipher_hd_t)-1;
+        *cipher = NULL;
         return 0;
     }
-    err = gcry_cipher_open(cipher, algo, gcry_modes[mode], 0);
-    if (err !=0)
-        return  -1;
-    err = gcry_cipher_setkey(*(cipher), sk, gcry_cipher_get_algo_keylen (algo));
-    if (err != 0)
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
         return -1;
-    /* AEAD cipher suites will set the nonce later. */
-    if (mode == MODE_CBC) {
-        err = gcry_cipher_setiv(*(cipher), iv, gcry_cipher_get_algo_blklen(algo));
-        if (err != 0)
-            return -1;
     }
+    if (mode == MODE_GCM || mode == MODE_POLY1305) {
+        if (!EVP_DecryptInit_ex(ctx, evp_cipher, NULL, NULL, NULL) ||
+            !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) ||
+            !EVP_DecryptInit_ex(ctx, NULL, NULL, sk, NULL)) {
+            ERR_clear_error();
+            EVP_CIPHER_CTX_free(ctx);
+            return -1;
+        }
+    } else if (mode == MODE_CCM || mode == MODE_CCM_8) {
+        int tag_len = (mode == MODE_CCM_8) ? 8 : 16;
+        if (!EVP_DecryptInit_ex(ctx, evp_cipher, NULL, NULL, NULL) ||
+            !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_CCM_SET_IVLEN, 12, NULL) ||
+            !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_CCM_SET_TAG, tag_len, NULL) ||
+            !EVP_DecryptInit_ex(ctx, NULL, NULL, sk, NULL)) {
+            ERR_clear_error();
+            EVP_CIPHER_CTX_free(ctx);
+            return -1;
+        }
+    } else if (mode == MODE_CBC) {
+        if (!EVP_DecryptInit_ex(ctx, evp_cipher, NULL, sk, iv)) {
+            ERR_clear_error();
+            EVP_CIPHER_CTX_free(ctx);
+            return -1;
+        }
+        EVP_CIPHER_CTX_set_padding(ctx, 0);
+    } else if (mode == MODE_STREAM) {
+        if (!EVP_DecryptInit_ex(ctx, evp_cipher, NULL, sk, NULL)) {
+            ERR_clear_error();
+            EVP_CIPHER_CTX_free(ctx);
+            return -1;
+        }
+        EVP_CIPHER_CTX_set_padding(ctx, 0);
+    } else {
+        EVP_CIPHER_CTX_free(ctx);
+        return -1;
+    }
+    *cipher = ctx;
     return 0;
 }
 
 static SslDecoder*
-ssl_create_decoder(const SslCipherSuite *cipher_suite, gint cipher_algo,
+ssl_create_decoder(const SslCipherSuite *cipher_suite, const EVP_CIPHER *evp_cipher,
         gint compression, guint8 *mk, guint8 *sk, guint8 *iv, guint iv_length)
 {
     SslDecoder *dec;
@@ -912,7 +1044,10 @@ ssl_create_decoder(const SslCipherSuite *cipher_suite, gint cipher_algo,
 	dec->mac_key.set(mk, ssl_cipher_suite_dig(cipher_suite)->len);
     } else if (mode == MODE_GCM || mode == MODE_CCM || mode == MODE_CCM_8 || mode == MODE_POLY1305) {
         // Input for the nonce, to be used with AEAD ciphers.
-        if(!(iv_length <= sizeof(dec->_mac_key_or_write_iv))) return NULL;
+        if(!(iv_length <= sizeof(dec->_mac_key_or_write_iv))) {
+            delete dec;
+            return NULL;
+        }
 	/*
         dec->write_iv.data = dec->_mac_key_or_write_iv;
         ssl_data_set(&dec->write_iv, iv, iv_length);
@@ -925,9 +1060,10 @@ ssl_create_decoder(const SslCipherSuite *cipher_suite, gint cipher_algo,
     wmem_register_callback(wmem_file_scope(), ssl_decoder_destroy_cb, dec);
     #endif
 
-    if (ssl_cipher_init(&dec->evp,cipher_algo,sk,iv,cipher_suite->mode) < 0) {
-        ssl_debug_printf("%s: can't create cipher id:%d mode:%d\n", G_STRFUNC,
-            cipher_algo, cipher_suite->mode);
+    if (ssl_cipher_init(&dec->evp, evp_cipher, sk, iv, cipher_suite->mode) < 0) {
+        ssl_debug_printf("%s: can't create cipher enc:%d mode:%d\n", G_STRFUNC,
+            cipher_suite->enc, cipher_suite->mode);
+        delete dec;
         return NULL;
     }
 
@@ -944,7 +1080,7 @@ ssl_generate_keyring_material(SslDecryptSession*ssl_session, gboolean restore_se
     guint8      _iv_c[MAX_BLOCK_SIZE],_iv_s[MAX_BLOCK_SIZE];
     guint8      _key_c[MAX_KEY_SIZE],_key_s[MAX_KEY_SIZE];
     gint        needed;
-    gint        cipher_algo = -1;   /* special value (-1) for NULL encryption */
+    const EVP_CIPHER *evp_cipher = NULL; /* NULL for ENC_NULL */
     guint       encr_key_len, write_iv_len = 0;
     gboolean    is_export_cipher;
     guint8     *ptr, *c_iv = NULL, *s_iv = NULL;
@@ -1050,12 +1186,12 @@ ssl_generate_keyring_material(SslDecryptSession*ssl_session, gboolean restore_se
     }
     #endif
 
-    /* Find the Libgcrypt cipher algorithm for the given SSL cipher suite ID */
+    /* Find the OpenSSL EVP cipher for the given SSL cipher suite ID */
     if (cipher_suite->enc != ENC_NULL) {
         const char *cipher_name = ciphers[cipher_suite->enc-0x30];
         ssl_debug_printf("%s CIPHER: %s\n", G_STRFUNC, cipher_name);
-        cipher_algo = ssl_get_cipher_by_name(cipher_name);
-        if (cipher_algo == 0) {
+        evp_cipher = ssl_get_evp_cipher(cipher_suite->enc, cipher_suite->mode);
+        if (!evp_cipher) {
             ssl_debug_printf("%s can't find cipher %s\n", G_STRFUNC, cipher_name);
             return -1;
         }
@@ -1064,12 +1200,16 @@ ssl_generate_keyring_material(SslDecryptSession*ssl_session, gboolean restore_se
     /* Export ciphers consume less material from the key block. */
     encr_key_len = ssl_get_cipher_export_keymat_size(cipher_suite->number);
     is_export_cipher = encr_key_len > 0;
-    if (!is_export_cipher && cipher_suite->enc != ENC_NULL) {
-        encr_key_len = (guint)gcry_cipher_get_algo_keylen(cipher_algo);
+    if (is_export_cipher) {
+        ssl_debug_printf("%s export cipher suite 0x%04x not supported\n", G_STRFUNC, cipher_suite->number);
+        return -1;
+    }
+    if (cipher_suite->enc != ENC_NULL) {
+        encr_key_len = (guint)EVP_CIPHER_key_length(evp_cipher);
     }
 
     if (cipher_suite->mode == MODE_CBC) {
-        write_iv_len = (guint)gcry_cipher_get_algo_blklen(cipher_algo);
+        write_iv_len = (guint)EVP_CIPHER_block_size(evp_cipher);
     } else if (cipher_suite->mode == MODE_GCM || cipher_suite->mode == MODE_CCM || cipher_suite->mode == MODE_CCM_8) {
         /* account for a four-byte salt for client and server side (from
          * client_write_IV and server_write_IV), see GCMNonce (RFC 5288) */
@@ -1235,15 +1375,17 @@ ssl_generate_keyring_material(SslDecryptSession*ssl_session, gboolean restore_se
 create_decoders:
     /* create both client and server ciphers*/
     ssl_debug_printf("%s ssl_create_decoder(client)\n", G_STRFUNC);
-    ssl_session->client_new = ssl_create_decoder(cipher_suite, cipher_algo, ssl_session->session.compression, c_mk, c_wk, c_iv, write_iv_len);
+    ssl_session->client_new = ssl_create_decoder(cipher_suite, evp_cipher, ssl_session->session.compression, c_mk, c_wk, c_iv, write_iv_len);
     if (!ssl_session->client_new) {
         ssl_debug_printf("%s can't init client decoder\n", G_STRFUNC);
         goto fail;
     }
     ssl_debug_printf("%s ssl_create_decoder(server)\n", G_STRFUNC);
-    ssl_session->server_new = ssl_create_decoder(cipher_suite, cipher_algo, ssl_session->session.compression, s_mk, s_wk, s_iv, write_iv_len);
+    ssl_session->server_new = ssl_create_decoder(cipher_suite, evp_cipher, ssl_session->session.compression, s_mk, s_wk, s_iv, write_iv_len);
     if (!ssl_session->server_new) {
-        ssl_debug_printf("%s can't init client decoder\n", G_STRFUNC);
+        ssl_debug_printf("%s can't init server decoder\n", G_STRFUNC);
+        delete ssl_session->client_new;
+        ssl_session->client_new = NULL;
         goto fail;
     }
     if (restore_session) {
@@ -1268,7 +1410,7 @@ fail:
 }
 
 gboolean
-tls13_hkdf_expand_label(int md, const StringInfo *secret,
+tls13_hkdf_expand_label(const EVP_MD *md, const StringInfo *secret,
                         const char *label_prefix, const char *label,
                         guint16 out_len, guchar **out)
 {
@@ -1282,9 +1424,9 @@ tls13_generate_keys(SslDecryptSession *ssl_session, const StringInfo *secret, gb
     guchar     *write_key = NULL, *write_iv = NULL;
     SslDecoder *decoder;
     guint       key_length, iv_length;
-    int         hash_algo;
+    const EVP_MD *hash_algo;
     const SslCipherSuite *cipher_suite = ssl_session->cipher_suite;
-    int         cipher_algo;
+    const EVP_CIPHER *evp_cipher;
 
     if (ssl_session->session.version != TLSV1DOT3_VERSION) {
         ssl_debug_printf("%s only usable for TLS 1.3, not %#x!\n", G_STRFUNC,
@@ -1302,11 +1444,11 @@ tls13_generate_keys(SslDecryptSession *ssl_session, const StringInfo *secret, gb
         return FALSE;
     }
 
-    /* Find the Libgcrypt cipher algorithm for the given SSL cipher suite ID */
+    /* Find the OpenSSL EVP cipher for the given SSL cipher suite ID */
     const char *cipher_name = ciphers[cipher_suite->enc-0x30];
     ssl_debug_printf("%s CIPHER: %s\n", G_STRFUNC, cipher_name);
-    cipher_algo = ssl_get_cipher_by_name(cipher_name);
-    if (cipher_algo == 0) {
+    evp_cipher = ssl_get_evp_cipher(cipher_suite->enc, cipher_suite->mode);
+    if (!evp_cipher) {
         ssl_debug_printf("%s can't find cipher %s\n", G_STRFUNC, cipher_name);
         return FALSE;
     }
@@ -1318,7 +1460,7 @@ tls13_generate_keys(SslDecryptSession *ssl_session, const StringInfo *secret, gb
         return FALSE;
     }
 
-    key_length = (guint) gcry_cipher_get_algo_keylen(cipher_algo);
+    key_length = (guint)EVP_CIPHER_key_length(evp_cipher);
     /* AES-GCM/AES-CCM/Poly1305-ChaCha20 all have N_MIN=N_MAX = 12. */
     iv_length = 12;
     ssl_debug_printf("%s key_length %u iv_length %u\n", G_STRFUNC, key_length, iv_length);
@@ -1337,13 +1479,13 @@ tls13_generate_keys(SslDecryptSession *ssl_session, const StringInfo *secret, gb
     ssl_print_data(is_from_server ? "Server Write IV" : "Client Write IV", write_iv, iv_length);
 
     ssl_debug_printf("%s ssl_create_decoder(%s)\n", G_STRFUNC, is_from_server ? "server" : "client");
-    decoder = ssl_create_decoder(cipher_suite, cipher_algo, 0, NULL, write_key, write_iv, iv_length);
-    if (restore_session) {
-	decoder->enable_try_seq_attempts = MAX_TRY_SEQ_ATTEMPTS;
-    }
+    decoder = ssl_create_decoder(cipher_suite, evp_cipher, 0, NULL, write_key, write_iv, iv_length);
     if (!decoder) {
         ssl_debug_printf("%s can't init %s decoder\n", G_STRFUNC, is_from_server ? "server" : "client");
         goto end;
+    }
+    if (restore_session) {
+	decoder->enable_try_seq_attempts = MAX_TRY_SEQ_ATTEMPTS;
     }
 
     /* Continue the TLS session with new keys, but reuse old flow to keep things
@@ -1352,11 +1494,13 @@ tls13_generate_keys(SslDecryptSession *ssl_session, const StringInfo *secret, gb
 	#if 0
         decoder->flow = ssl_session->server ? ssl_session->server->flow : ssl_create_flow();
 	#endif
+        if (ssl_session->server) delete ssl_session->server;
         ssl_session->server = decoder;
     } else {
 	#if 0
         decoder->flow = ssl_session->client ? ssl_session->client->flow : ssl_create_flow();
 	#endif
+        if (ssl_session->client) delete ssl_session->client;
         ssl_session->client = decoder;
     }
     ssl_debug_printf("%s %s ready using cipher suite 0x%04x (cipher %s hash %s)\n", G_STRFUNC,
@@ -1371,16 +1515,8 @@ end:
 
 static gboolean
 tls_decrypt_aead_record(SslDecryptSession *ssl, SslDecoder *decoder,
-#ifdef HAVE_LIBGCRYPT_AEAD
         guint8 ct, guint16 record_version,
-#else
-        guint8 ct _U_, guint16 record_version _U_,
-#endif
-        gboolean find_valid_mac, gboolean ignore_mac_failed
-#ifndef HAVE_LIBGCRYPT_AEAD
-        _U_
-#endif
-        ,
+        gboolean find_valid_mac, gboolean ignore_mac_failed,
         const guchar *in, guint16 inl, StringInfo *out_str, guint *outl,
 	u_int8_t *auth_tag_used_seq, u_int8_t *auth_tag_failed)
 {
@@ -1392,18 +1528,12 @@ tls_decrypt_aead_record(SslDecryptSession *ssl, SslDecoder *decoder,
      */
     const guint16   version = ssl->session.version;
     const gboolean  is_v12 = version == TLSV1DOT2_VERSION || version == DTLSV1DOT2_VERSION;
-    gcry_error_t    err;
     const guchar   *explicit_nonce = NULL, *ciphertext;
     guint           ciphertext_len, auth_tag_len;
     guchar          nonce[12];
     const ssl_cipher_mode_t cipher_mode = decoder->cipher_suite->mode;
-#ifdef HAVE_LIBGCRYPT_AEAD
     const guint8    draft_version = ssl->session.tls13_draft_version;
     const guchar   *auth_tag_wire;
-    guchar          auth_tag_calc[16];
-#else
-    guchar          nonce_with_counter[16] = { 0 };
-#endif
 
     switch (cipher_mode) {
     case MODE_GCM:
@@ -1440,9 +1570,11 @@ tls_decrypt_aead_record(SslDecryptSession *ssl, SslDecoder *decoder,
         ssl_debug_printf("%s Unexpected TLS version %#x\n", G_STRFUNC, version);
         return FALSE;
     }
-#ifdef HAVE_LIBGCRYPT_AEAD
     auth_tag_wire = ciphertext + ciphertext_len;
-#endif
+
+    if (!decoder->evp || ciphertext_len > out_str->data_capacity()) {
+        return FALSE;
+    }
 
     /*
      * Nonce construction is version-specific. Note that AEAD_CHACHA20_POLY1305
@@ -1454,26 +1586,6 @@ tls_decrypt_aead_record(SslDecryptSession *ssl, SslDecoder *decoder,
         /* Implicit (4) and explicit (8) part of nonce. */
         memcpy(nonce, decoder->write_iv.data(), IMPLICIT_NONCE_LEN);
         memcpy(nonce + IMPLICIT_NONCE_LEN, explicit_nonce, EXPLICIT_NONCE_LEN);
-
-#ifndef HAVE_LIBGCRYPT_AEAD
-        if (cipher_mode == MODE_GCM) {
-            /* NIST SP 800-38D, sect. 7.2 says that the 32-bit counter part starts
-             * at 1, and gets incremented before passing to the block cipher. */
-            memcpy(nonce_with_counter, nonce, IMPLICIT_NONCE_LEN + EXPLICIT_NONCE_LEN);
-            nonce_with_counter[IMPLICIT_NONCE_LEN + EXPLICIT_NONCE_LEN + 3] = 2;
-        } else if (cipher_mode == MODE_CCM || cipher_mode == MODE_CCM_8) {
-            /* The nonce for CCM and GCM are the same, but the nonce is used as input
-             * in the CCM algorithm described in RFC 3610. The nonce generated here is
-             * the one from RFC 3610 sect 2.3. Encryption. */
-            /* Flags: (L-1) ; L = 16 - 1 - nonceSize */
-            nonce_with_counter[0] = 3 - 1;
-            memcpy(nonce_with_counter + 1, nonce, IMPLICIT_NONCE_LEN + EXPLICIT_NONCE_LEN);
-            /* struct { opaque salt[4]; opaque nonce_explicit[8] } CCMNonce (RFC 6655) */
-            nonce_with_counter[IMPLICIT_NONCE_LEN + EXPLICIT_NONCE_LEN + 3] = 1;
-        } else {
-            g_assert_not_reached();
-        }
-#endif
     } else if (version == TLSV1DOT3_VERSION || cipher_mode == MODE_POLY1305) {
         /*
          * Technically the nonce length must be at least 8 bytes, but for
@@ -1489,95 +1601,83 @@ tls_decrypt_aead_record(SslDecryptSession *ssl, SslDecoder *decoder,
         _auth_tag_used_seq = true;
     }
 
-    /* Set nonce and additional authentication data */
-#ifdef HAVE_LIBGCRYPT_AEAD
-    gcry_cipher_reset(decoder->evp);
-    ssl_print_data("nonce", nonce, 12);
-    err = gcry_cipher_setiv(decoder->evp, nonce, 12);
-    if (err) {
-        ssl_debug_printf("%s failed to set nonce: %s\n", G_STRFUNC, gcry_strerror(err));
-        return FALSE;
-    }
-
-    if (decoder->cipher_suite->mode == MODE_CCM || decoder->cipher_suite->mode == MODE_CCM_8) {
-        /* size of plaintext, additional authenticated data and auth tag. */
-        guint64 lengths[3] = { ciphertext_len, (guint64)(is_v12 ? 13 : 0), auth_tag_len };
-        gcry_cipher_ctl(decoder->evp, GCRYCTL_SET_CCM_LENGTHS, lengths, sizeof(lengths));
-    }
-
     /* (D)TLS 1.2 needs specific AAD, TLS 1.3 (before -25) uses empty AAD. */
+    guchar aad[13];
+    guint aad_len = 0;
     if (is_v12) {
-        guchar aad[13];
         phton64(aad, decoder->seq);         /* record sequence number */
         if (version == DTLSV1DOT2_VERSION) {
             phton16(aad, decoder->epoch);   /* DTLS 1.2 includes epoch. */
+        } else {
+            if(auth_tag_used_seq) *auth_tag_used_seq = TRUE;
+            _auth_tag_used_seq = true;
         }
         aad[8] = ct;                        /* TLSCompressed.type */
         phton16(aad + 9, record_version);   /* TLSCompressed.version */
         phton16(aad + 11, ciphertext_len);  /* TLSCompressed.length */
-        ssl_print_data("AAD", aad, sizeof(aad));
-        err = gcry_cipher_authenticate(decoder->evp, aad, sizeof(aad));
-        if (err) {
-            ssl_debug_printf("%s failed to set AAD: %s\n", G_STRFUNC, gcry_strerror(err));
-            return FALSE;
-        }
+        aad_len = 13;
     } else if (draft_version >= 25 || draft_version == 0) {
-        guchar aad[5];
         aad[0] = ct;                        /* TLSCiphertext.opaque_type (23) */
         phton16(aad + 1, record_version);   /* TLSCiphertext.legacy_record_version (0x0303) */
         phton16(aad + 3, inl);              /* TLSCiphertext.length */
-        ssl_print_data("AAD", aad, sizeof(aad));
-        err = gcry_cipher_authenticate(decoder->evp, aad, sizeof(aad));
-        if (err) {
-            ssl_debug_printf("%s failed to set AAD: %s\n", G_STRFUNC, gcry_strerror(err));
+        aad_len = 5;
+    }
+
+    ssl_print_data("nonce", nonce, 12);
+    if (aad_len > 0) {
+        ssl_print_data("AAD", aad, aad_len);
+    }
+
+    /* Decrypt and verify authentication tag */
+    int tmp_len = 0, dec_len = 0, final_len = 0;
+    bool auth_check_failed = false;
+    if (cipher_mode == MODE_CCM || cipher_mode == MODE_CCM_8) {
+        if (!EVP_CIPHER_CTX_ctrl(decoder->evp, EVP_CTRL_CCM_SET_TAG, auth_tag_len, (void*)auth_tag_wire) ||
+            !EVP_DecryptInit_ex(decoder->evp, NULL, NULL, NULL, nonce) ||
+            !EVP_DecryptUpdate(decoder->evp, NULL, &tmp_len, NULL, ciphertext_len) ||
+            (aad_len > 0 && !EVP_DecryptUpdate(decoder->evp, NULL, &tmp_len, aad, aad_len))) {
+            ssl_debug_printf("%s failed to set CCM params/AAD\n", G_STRFUNC);
+            ERR_clear_error();
             return FALSE;
         }
-    }
-#else
-    err = gcry_cipher_setctr(decoder->evp, nonce_with_counter, 16);
-    if (err) {
-        ssl_debug_printf("%s failed: failed to set CTR: %s\n", G_STRFUNC, gcry_strerror(err));
-        return FALSE;
-    }
-#endif
-
-    /* Decrypt now that nonce and AAD are set. */
-    err = gcry_cipher_decrypt(decoder->evp, out_str->data(), out_str->data_capacity(), ciphertext, ciphertext_len);
-    if (err) {
-        ssl_debug_printf("%s decrypt failed: %s\n", G_STRFUNC, gcry_strerror(err));
-        return FALSE;
-    }
-
-    /* Check authentication tag for authenticity (replaces MAC) */
-    bool auth_check_failed = false;
-#ifdef HAVE_LIBGCRYPT_AEAD
-    err = gcry_cipher_gettag(decoder->evp, auth_tag_calc, auth_tag_len);
-    if (err == 0 && !memcmp(auth_tag_calc, auth_tag_wire, auth_tag_len)) {
-        ssl_print_data("auth_tag(OK)", auth_tag_calc, auth_tag_len);
-    } else {
-	auth_check_failed = true;
-        if (err) {
-            ssl_debug_printf("%s cannot obtain tag: %s\n", G_STRFUNC, gcry_strerror(err));
-        } else {
-            ssl_debug_printf("%s auth tag mismatch\n", G_STRFUNC);
-            ssl_print_data("auth_tag(expect)", auth_tag_calc, auth_tag_len);
-            ssl_print_data("auth_tag(actual)", auth_tag_wire, auth_tag_len);
-	    if(auth_tag_failed) *auth_tag_failed = TRUE;
+        if (EVP_DecryptUpdate(decoder->evp, out_str->data(), &dec_len, ciphertext, ciphertext_len) <= 0) {
+            auth_check_failed = true;
         }
+    } else {
+        if (!EVP_DecryptInit_ex(decoder->evp, NULL, NULL, NULL, nonce) ||
+            !EVP_CIPHER_CTX_ctrl(decoder->evp, EVP_CTRL_GCM_SET_TAG, auth_tag_len, (void*)auth_tag_wire) ||
+            (aad_len > 0 && !EVP_DecryptUpdate(decoder->evp, NULL, &tmp_len, aad, aad_len)) ||
+            (ciphertext_len > 0 && !EVP_DecryptUpdate(decoder->evp, out_str->data(), &dec_len, ciphertext, ciphertext_len))) {
+            ssl_debug_printf("%s decrypt failed\n", G_STRFUNC);
+            ERR_clear_error();
+            return FALSE;
+        }
+        if (EVP_DecryptFinal_ex(decoder->evp, out_str->data() + dec_len, &final_len) <= 0) {
+            auth_check_failed = true;
+        }
+    }
+
+    if (!auth_check_failed) {
+        ssl_print_data("auth_tag(OK)", auth_tag_wire, auth_tag_len);
+    } else {
+        ERR_clear_error();
+        ssl_debug_printf("%s auth tag mismatch\n", G_STRFUNC);
+        ssl_print_data("auth_tag(actual)", auth_tag_wire, auth_tag_len);
+        if(auth_tag_failed) *auth_tag_failed = TRUE;
+        bool is_ccm = (cipher_mode == MODE_CCM || cipher_mode == MODE_CCM_8);
+        bool nonce_uses_seq = (version == TLSV1DOT3_VERSION || cipher_mode == MODE_POLY1305);
+        bool can_ignore_mac = ignore_mac_failed && !is_ccm && !nonce_uses_seq;
         if (find_valid_mac && _auth_tag_used_seq) {
-            if (ignore_mac_failed) {
+            if (can_ignore_mac) {
                 *outl = ciphertext_len;
             }
             return FALSE;
-        } else if (ignore_mac_failed) {
+        } else if (can_ignore_mac) {
             ssl_debug_printf("%s: auth check failed, but ignored for troubleshooting ;-)\n", G_STRFUNC);
         } else {
             return FALSE;
         }
     }
-#else
-    ssl_debug_printf("Libgcrypt is older than 1.6, unable to verify auth tag!\n");
-#endif
 
     /*
      * Increment the (implicit) sequence number for TLS 1.2/1.3. This is done
@@ -1599,22 +1699,20 @@ tls_check_mac(SslDecoder*decoder, gint ct, gint ver, guint8* data,
         guint32 datalen, guint8* mac)
 {
     SSL_HMAC hm;
-    gint     md;
+    const EVP_MD *md;
     guint32  len;
     guint8   buf[DIGEST_MAX_SIZE];
     gint16   temp;
 
     md=ssl_get_digest_by_name(ssl_cipher_suite_dig(decoder->cipher_suite)->name);
-    ssl_debug_printf("tls_check_mac mac type:%s md %d\n",
-        ssl_cipher_suite_dig(decoder->cipher_suite)->name, md);
+    ssl_debug_printf("tls_check_mac mac type:%s\n",
+        ssl_cipher_suite_dig(decoder->cipher_suite)->name);
 
     if (ssl_hmac_init(&hm,decoder->mac_key.data(),decoder->mac_key.data_len(),md) != 0)
         return -1;
 
     /* hash sequence number */
     phton64(buf, decoder->seq);
-
-    decoder->seq++;
 
     ssl_hmac_update(&hm,buf,8);
 
@@ -1639,7 +1737,7 @@ tls_check_mac(SslDecoder*decoder, gint ct, gint ver, guint8* data,
     ssl_hmac_final(&hm,buf,&len);
     ssl_hmac_cleanup(&hm);
     ssl_print_data("Mac", buf, len);
-    if(memcmp(mac,buf,len))
+    if(!len || memcmp(mac,buf,len))
         return -1;
 
     return 0;
@@ -1650,9 +1748,9 @@ ssl3_check_mac(SslDecoder*decoder,int ct,guint8* data,
         guint32 datalen, guint8* mac)
 {
     SSL_MD  mc;
-    gint    md;
+    const EVP_MD *md;
     guint32 len;
-    guint8  buf[64],dgst[20];
+    guint8  buf[64],dgst[EVP_MAX_MD_SIZE];
     gint    pad_ct;
     gint16  temp;
 
@@ -1672,7 +1770,6 @@ ssl3_check_mac(SslDecoder*decoder,int ct,guint8* data,
 
     /* hash sequence number */
     phton64(buf, decoder->seq);
-    decoder->seq++;
     ssl_md_update(&mc,buf,8);
 
     /* hash content type */
@@ -1690,7 +1787,8 @@ ssl3_check_mac(SslDecoder*decoder,int ct,guint8* data,
     ssl_md_final(&mc,dgst,&len);
     ssl_md_cleanup(&mc);
 
-    ssl_md_init(&mc,md);
+    if (ssl_md_init(&mc,md) != 0)
+        return -1;
 
     /* hash mac key */
     ssl_md_update(&mc,decoder->mac_key.data(),decoder->mac_key.data_len());
@@ -1703,7 +1801,7 @@ ssl3_check_mac(SslDecoder*decoder,int ct,guint8* data,
     ssl_md_final(&mc,dgst,&len);
     ssl_md_cleanup(&mc);
 
-    if(memcmp(mac,dgst,len))
+    if(!len || memcmp(mac,dgst,len))
         return -1;
 
     return(0);
@@ -1714,14 +1812,14 @@ dtls_check_mac(SslDecoder*decoder, gint ct,int ver, guint8* data,
         guint32 datalen, guint8* mac)
 {
     SSL_HMAC hm;
-    gint     md;
+    const EVP_MD *md;
     guint32  len;
     guint8   buf[DIGEST_MAX_SIZE];
     gint16   temp;
 
     md=ssl_get_digest_by_name(ssl_cipher_suite_dig(decoder->cipher_suite)->name);
-    ssl_debug_printf("dtls_check_mac mac type:%s md %d\n",
-        ssl_cipher_suite_dig(decoder->cipher_suite)->name, md);
+    ssl_debug_printf("dtls_check_mac mac type:%s\n",
+        ssl_cipher_suite_dig(decoder->cipher_suite)->name);
 
     if (ssl_hmac_init(&hm,decoder->mac_key.data(),decoder->mac_key.data_len(),md) != 0)
         return -1;
@@ -1751,7 +1849,7 @@ dtls_check_mac(SslDecoder*decoder, gint ct,int ver, guint8* data,
     ssl_hmac_final(&hm,buf,&len);
     ssl_hmac_cleanup(&hm);
     ssl_print_data("Mac", buf, len);
-    if(memcmp(mac,buf,len))
+    if(!len || memcmp(mac,buf,len))
         return -1;
 
     return(0);
@@ -1779,7 +1877,7 @@ DIAG_ON(cast-qual)
             decomp->istream.avail_out = out_str->data_capacity();
             if (inl > 0)
                 err = inflate(&decomp->istream, Z_SYNC_FLUSH);
-            if (err != Z_OK) {
+            if ((err != Z_OK && err != Z_STREAM_END) || decomp->istream.avail_in > 0) {
                 ssl_debug_printf("ssl_decompress_record: inflate() failed - %d\n", err);
                 return -1;
             }
@@ -1808,7 +1906,7 @@ ssl_decrypt_record(SslDecryptSession *ssl, SslDecoder *decoder, guint8 ct, guint
         gboolean find_valid_mac, gboolean ignore_mac_failed,
         const guchar *in, guint16 inl, StringInfo *comp_str, StringInfo *out_str, guint *outl)
 {
-    guint   pad, worklen, uncomplen, maclen, mac_fraglen = 0;
+    guint   pad, worklen = 0, uncomplen, maclen, mac_fraglen = 0;
     guint8 *mac = NULL, *mac_frag = NULL;
     gboolean enable_try_seq = FALSE;
     if(decoder->enable_try_seq_attempts > 0) {
@@ -1854,28 +1952,38 @@ ssl_decrypt_record(SslDecryptSession *ssl, SslDecoder *decoder, guint8 ct, guint
 		guint64 seq_old = decoder->seq;
                 extern int opt_ssl_aead_try_seq_backward;
                 extern int opt_ssl_aead_try_seq_forward;
-		guint try_seq_backward = opt_ssl_aead_try_seq_backward ? opt_ssl_aead_try_seq_backward : TRY_SEQ_BACKWARD;
-		guint try_seq_forward = opt_ssl_aead_try_seq_forward ? opt_ssl_aead_try_seq_forward : TRY_SEQ_FORWARD;
+		guint try_seq_backward = opt_ssl_aead_try_seq_backward > 0 ? opt_ssl_aead_try_seq_backward : TRY_SEQ_BACKWARD;
+		guint try_seq_forward = opt_ssl_aead_try_seq_forward > 0 ? opt_ssl_aead_try_seq_forward : TRY_SEQ_FORWARD;
 		guint64 try_seq_from = decoder->seq > try_seq_backward ? decoder->seq - try_seq_backward : 0;
-		guint64 try_seq_to = decoder->seq + try_seq_forward;
-		for(guint64 try_seq = try_seq_from; try_seq <= try_seq_to && !seq_ok; try_seq++) {
+		guint64 try_seq_to = (G_MAXUINT64 - decoder->seq < try_seq_forward) ? G_MAXUINT64 : (decoder->seq + try_seq_forward);
+		StringInfo try_out;
+		try_out.set_data_capacity(out_str->data_capacity());
+		guint try_worklen = 0;
+		for(guint64 try_seq = try_seq_from; !seq_ok; try_seq++) {
 		    if (try_seq != seq_old) {
 			decoder->seq = try_seq;
-			if (tls_decrypt_aead_record(ssl, decoder, ct, record_version, false, false, in, inl, out_str, &worklen, NULL, NULL)) {
+			if (tls_decrypt_aead_record(ssl, decoder, ct, record_version, false, false, in, inl, &try_out, &try_worklen, NULL, NULL)) {
 			    seq_ok = TRUE;
+			    if (try_worklen) {
+				memcpy(out_str->data(), try_out.data(), try_worklen);
+			    }
+			    worklen = try_worklen;
 			}
+		    }
+		    if (try_seq == try_seq_to) {
+			break;
 		    }
 		}
 		if (!seq_ok) {
 		    decoder->seq = seq_old;
-                    if (!ignore_mac_failed) {
+                    bool is_ccm = (decoder->cipher_suite->mode == MODE_CCM || decoder->cipher_suite->mode == MODE_CCM_8);
+                    bool nonce_uses_seq = (ssl->session.version == TLSV1DOT3_VERSION || decoder->cipher_suite->mode == MODE_POLY1305);
+                    if (!ignore_mac_failed || is_ccm || nonce_uses_seq) {
                         return -1;
                     }
 		}
 	    } else {
-                if (!ignore_mac_failed) {
-                    return -1;
-                }
+                return -1;
 	    }
         }
 
@@ -1896,7 +2004,8 @@ ssl_decrypt_record(SslDecryptSession *ssl, SslDecoder *decoder, guint8 ct, guint
 
     /* (TLS 1.1 and later, DTLS) Extract explicit IV for GenericBlockCipher */
     if (decoder->cipher_suite->mode == MODE_CBC) {
-        guint blocksize = 0;
+        guint blocksize = ssl_get_cipher_blocksize(decoder->cipher_suite);
+        guint iv_len = 0;
 
         switch (ssl->session.version) {
         case TLSV1DOT1_VERSION:
@@ -1904,20 +2013,20 @@ ssl_decrypt_record(SslDecryptSession *ssl, SslDecoder *decoder, guint8 ct, guint
         case DTLSV1DOT0_VERSION:
         case DTLSV1DOT2_VERSION:
         case DTLSV1DOT0_OPENSSL_VERSION:
-            blocksize = ssl_get_cipher_blocksize(decoder->cipher_suite);
-            if (inl < blocksize) {
+            iv_len = blocksize;
+            if (inl < iv_len) {
                 ssl_debug_printf("ssl_decrypt_record failed: input %d has no space for IV %d\n",
-                        inl, blocksize);
+                        inl, iv_len);
                 return -1;
             }
-            pad = gcry_cipher_setiv(decoder->evp, in, blocksize);
-            if (pad != 0) {
-                ssl_debug_printf("ssl_decrypt_record failed: failed to set IV: %s %s\n",
-                        gcry_strsource (pad), gcry_strerror (pad));
+            if (!decoder->evp || !EVP_DecryptInit_ex(decoder->evp, NULL, NULL, NULL, in)) {
+                ssl_debug_printf("ssl_decrypt_record failed: failed to set IV\n");
+                return -1;
             }
+            EVP_CIPHER_CTX_set_padding(decoder->evp, 0);
 
-            inl -= blocksize;
-            in += blocksize;
+            inl -= iv_len;
+            in += iv_len;
             break;
         }
 
@@ -1937,15 +2046,29 @@ ssl_decrypt_record(SslDecryptSession *ssl, SslDecoder *decoder, guint8 ct, guint
             }
             inl -= maclen;
             mac = (guint8 *)in + inl;
-            mac_frag = (guint8 *)in - blocksize;
-            mac_fraglen = blocksize + inl;
+            mac_frag = (guint8 *)in - iv_len;
+            mac_fraglen = iv_len + inl;
+        } else if (inl < maclen + 1) {
+            ssl_debug_printf("ssl_decrypt_record failed: input %d too small for MAC %d + padding\n",
+                    inl, maclen);
+            return -1;
         }
+        if (blocksize == 0 || inl == 0 || (inl % blocksize) != 0) {
+            ssl_debug_printf("ssl_decrypt_record failed: input %d is not a multiple of blocksize %d\n",
+                    inl, blocksize);
+            return -1;
+        }
+    } else if (decoder->cipher_suite->mode == MODE_STREAM &&
+               decoder->cipher_suite->enc != ENC_NULL &&
+               inl < maclen) {
+        ssl_debug_printf("ssl_decrypt_record failed: stream input %d too small for MAC %d\n",
+                inl, maclen);
+        return -1;
     }
 
     /* First decrypt*/
-    if ((pad = ssl_cipher_decrypt(&decoder->evp, out_str->data(), out_str->data_capacity(), in, inl)) != 0) {
-        ssl_debug_printf("ssl_decrypt_record failed: ssl_cipher_decrypt: %s %s\n", gcry_strsource (pad),
-                    gcry_strerror (pad));
+    if (ssl_cipher_decrypt(&decoder->evp, out_str->data(), out_str->data_capacity(), in, inl) != 0) {
+        ssl_debug_printf("ssl_decrypt_record failed: ssl_cipher_decrypt failed\n");
         return -1;
     }
 
@@ -2004,6 +2127,7 @@ ssl_decrypt_record(SslDecryptSession *ssl, SslDecoder *decoder, guint8 ct, guint
         if(ssl3_check_mac(decoder,ct,mac_frag,mac_fraglen,mac) < 0) {
             if(ignore_mac_failed) {
                 ssl_debug_printf("ssl_decrypt_record: mac failed, but ignored for troubleshooting ;-)\n");
+                decoder->seq++;
             }
             else{
                 ssl_debug_printf("ssl_decrypt_record: mac failed\n");
@@ -2012,12 +2136,14 @@ ssl_decrypt_record(SslDecryptSession *ssl, SslDecoder *decoder, guint8 ct, guint
         }
         else{
             ssl_debug_printf("ssl_decrypt_record: mac ok\n");
+            decoder->seq++;
         }
     }
     else if(ssl->session.version==TLSV1_VERSION || ssl->session.version==TLSV1DOT1_VERSION || ssl->session.version==TLSV1DOT2_VERSION){
         if(tls_check_mac(decoder,ct,ssl->session.version,mac_frag,mac_fraglen,mac)< 0) {
             if(ignore_mac_failed) {
                 ssl_debug_printf("ssl_decrypt_record: mac failed, but ignored for troubleshooting ;-)\n");
+                decoder->seq++;
             }
             else{
                 ssl_debug_printf("ssl_decrypt_record: mac failed\n");
@@ -2026,6 +2152,7 @@ ssl_decrypt_record(SslDecryptSession *ssl, SslDecoder *decoder, guint8 ct, guint
         }
         else{
             ssl_debug_printf("ssl_decrypt_record: mac ok\n");
+            decoder->seq++;
         }
     }
     else if(ssl->session.version==DTLSV1DOT0_VERSION ||
@@ -2052,13 +2179,12 @@ skip_mac:
 
     if (decoder->compression > 0) {
         ssl_debug_printf("ssl_decrypt_record: compression method %d\n", decoder->compression);
-        //ssl_data_copy(comp_str, out_str);
-	comp_str = out_str;
-        ssl_print_data("Plaintext compressed", comp_str->data(), worklen);
-        if (!decoder->decomp) {
+        if (!decoder->decomp || !comp_str) {
             ssl_debug_printf("decrypt_ssl3_record: no decoder available\n");
             return -1;
         }
+        comp_str->set(out_str->data(), worklen);
+        ssl_print_data("Plaintext compressed", comp_str->data(), worklen);
         if (ssl_decompress_record(decoder->decomp, comp_str->data(), worklen, out_str, &uncomplen) < 0) return -1;
         ssl_print_data("Plaintext uncompressed", out_str->data(), uncomplen);
         *outl = uncomplen;
@@ -2071,6 +2197,13 @@ skip_mac:
 SslDecoder::~SslDecoder() {
     if (evp)
         ssl_cipher_cleanup(&evp);
+    if (decomp) {
+#ifdef HAVE_ZLIB
+        if (decomp->compression == 1)
+            inflateEnd(&decomp->istream);
+#endif
+        delete decomp;
+    }
 }
 
 
@@ -2078,6 +2211,8 @@ SslDecoder::~SslDecoder() {
 
 
 extern "C" {
+
+void tls_destroy_session(void* dssl_sess);
 
 u_int8_t tls_13_generate_keys(void* dssl_sess, u_int8_t restore_session) {
     if(!isSetKey(&((DSSL_Session*)dssl_sess)->get_keys_rslt_data.client_traffic_secret_0) ||
@@ -2094,12 +2229,12 @@ u_int8_t tls_13_generate_keys(void* dssl_sess, u_int8_t restore_session) {
     if(!cipher_suite) {
         return(0);
     }
+    tls_destroy_session(dssl_sess);
     SslDecryptSession *ssl_ds;
     ssl_ds = new SslDecryptSession;
     ssl_ds->session.version = TLSV1DOT3_VERSION;
     ssl_ds->session.cipher = ((DSSL_Session*)dssl_sess)->cipher_suite;
     ssl_ds->cipher_suite = cipher_suite;
-    ((DSSL_Session*)dssl_sess)->tls_session = ssl_ds;
     StringInfo secret_client, secret_server;
     secret_client.set(((DSSL_Session*)dssl_sess)->get_keys_rslt_data.client_traffic_secret_0.key,
 		      ((DSSL_Session*)dssl_sess)->get_keys_rslt_data.client_traffic_secret_0.length);
@@ -2110,6 +2245,9 @@ u_int8_t tls_13_generate_keys(void* dssl_sess, u_int8_t restore_session) {
     if(rslt_generate_keys) {
 	ssl_ds->server->seq = ((DSSL_Session*)dssl_sess)->tls_session_server_seq;
 	ssl_ds->client->seq = ((DSSL_Session*)dssl_sess)->tls_session_client_seq;
+	((DSSL_Session*)dssl_sess)->tls_session = ssl_ds;
+    } else {
+	delete ssl_ds;
     }
     return(rslt_generate_keys);
 }
@@ -2129,12 +2267,12 @@ u_int8_t tls_12_generate_keys(void* dssl_sess, u_int8_t restore_session) {
     if(!cipher_suite) {
         return(0);
     }
+    tls_destroy_session(dssl_sess);
     SslDecryptSession *ssl_ds;
     ssl_ds = new SslDecryptSession;
     ssl_ds->session.version = ((DSSL_Session*)dssl_sess)->version ? ((DSSL_Session*)dssl_sess)->version : TLSV1DOT2_VERSION;
     ssl_ds->session.cipher = ((DSSL_Session*)dssl_sess)->cipher_suite;
     ssl_ds->cipher_suite = cipher_suite;
-    ((DSSL_Session*)dssl_sess)->tls_session = ssl_ds;
     ssl_ds->client_random.set(((DSSL_Session*)dssl_sess)->client_random, SSL3_RANDOM_SIZE);
     ssl_ds->server_random.set(((DSSL_Session*)dssl_sess)->server_random, SSL3_RANDOM_SIZE);
     if(isSetKey(&((DSSL_Session*)dssl_sess)->get_keys_rslt_data.client_random)) {
@@ -2153,6 +2291,9 @@ u_int8_t tls_12_generate_keys(void* dssl_sess, u_int8_t restore_session) {
 	if(((DSSL_Session*)dssl_sess)->flags  & SSF_ENCRYPT_THEN_MAC) {
 	     ssl_ds->state |= SSL_ENCRYPT_THEN_MAC;
 	}
+	((DSSL_Session*)dssl_sess)->tls_session = ssl_ds;
+    } else {
+	delete ssl_ds;
     }
     return(rslt_generate_keys);
 }
@@ -2171,6 +2312,9 @@ u_int8_t tls_decrypt_record(void* dssl_sess, u_char* data, u_int32_t len,
 	return(0);
     }
     SslDecryptSession *ssl_ds =  (SslDecryptSession*)((DSSL_Session*)dssl_sess)->tls_session;
+    if(!ssl_ds->server || !ssl_ds->client) {
+	return(0);
+    }
     guint outl = 0;
     StringInfo comp_str;
     StringInfo out_str;
@@ -2180,9 +2324,16 @@ u_int8_t tls_decrypt_record(void* dssl_sess, u_char* data, u_int32_t len,
         opt_ssl_find_valid_mac,
 	opt_ssl_ignore_error_invalid_mac,
         data, len, &comp_str, &out_str, &outl) == 0;
-    if(rslt_decrypt && outl <= rslt_max_len) {
-	memcpy(rslt, out_str.data(), outl);
-	*rslt_len = outl;
+    if(rslt_decrypt) {
+	if(outl <= rslt_max_len) {
+	    if(outl) {
+		memcpy(rslt, out_str.data(), outl);
+	    }
+	    *rslt_len = outl;
+	} else {
+	    *rslt_len = 0;
+	    rslt_decrypt = 0;
+	}
     }
     ((DSSL_Session*)dssl_sess)->tls_session_server_seq = ssl_ds->server->seq;
     ((DSSL_Session*)dssl_sess)->tls_session_client_seq = ssl_ds->client->seq;

@@ -54,7 +54,7 @@ public:
 			 vmIP saddr, vmIP daddr, vmPort sport, vmPort dport, 
 			 timeval ts, bool init, class cSslDsslSessions *sessions,
 			 bool forceTryIfExistsError = false);
-	bool isClientHello(char *data, unsigned int datalen, NM_PacketDir dir);
+	bool isClientHello(char *data, unsigned int datalen, NM_PacketDir dir, bool strict = false);
 	void setKeyItems(void *key_items);
 private:
 	NM_PacketDir getDirection(vmIP sip, vmPort sport, vmIP dip, vmPort dport);
@@ -168,6 +168,7 @@ public:
 		u_int32_t ticket_len;
 		u_int32_t lifetime;
 		u_int32_t set_at;
+		u_int32_t created_at;
 	};
 public:
 	cSslDsslSessionKeys();
@@ -216,7 +217,11 @@ public:
 		_tss_force_all = _tss_force | _tss_db | _tss_mem
 	};
 	struct sSessionData {
+		sSessionData() {
+			stored_at = 0;
+		}
 		string data;
+		u_int32_t stored_at;
 	};
 public:
 	cSslDsslSessions();
@@ -224,7 +229,7 @@ public:
 public:
 	void processData(vector<string> *rslt_decrypt, char *data, unsigned int datalen, vmIP saddr, vmIP daddr, vmPort sport, vmPort dport, timeval ts,
 			 bool forceTryIfExistsError = false);
-	void destroySession(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport);
+	void destroySession(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport, bool store_session = true);
 	bool keySet(const char *data, unsigned data_length);
 	bool keySet(const char *type, const char *client_random, const char *key);
 	void keySet(const char *type, u_char *client_random, u_char *key, unsigned key_length);
@@ -234,6 +239,8 @@ public:
 		     cSslDsslSessionKeys::cSslDsslSessionKeyItems **key_items_clone);
 	void keyErase(u_char *client_random);
 	void keysCleanup();
+	void sessionsDbCleanup();
+	void deleteOldSessions(timeval ts, bool lock = false);
 	void setKeysToTicket(u_char *ticket_data, u_int32_t ticket_data_len, u_int32_t ts_s, cSslDsslSessionKeys::cSslDsslSessionKeyItems *key_items);
 	void storeSessions();
 private:
@@ -243,10 +250,9 @@ private:
 	void term();
 	void loadSessions();
 	void setSessionData(vmIP sip, vmPort sport, vmIP cip, vmPort cport, const char *session_data);
-	void deleteOldSessions(timeval ts);
 	string storeSessionsTableName();
 	void lock_sessions() {
-		__SYNC_LOCK(this->_sync_sessions);
+		__SYNC_LOCK_USLEEP(this->_sync_sessions, 100);
 	}
 	void unlock_sessions() {
 		__SYNC_UNLOCK(this->_sync_sessions);
@@ -265,6 +271,7 @@ private:
 	cSslDsslSessionKeys session_keys;
 	SqlDb *sqlDb;
 	u_long last_delete_old_sessions_at;
+	u_int32_t last_cleanup_sessions_db_at;
 	bool exists_sessions_table;
 friend class cSslDsslSession;
 };
@@ -274,14 +281,30 @@ public:
 	cClientRandomServer();
 	~cClientRandomServer();
 	virtual void createConnection(cSocket *socket);
+	void registerConnection(class cClientRandomConnection *connection);
+	void unregisterConnection(class cClientRandomConnection *connection);
+private:
+	void lock_connections() {
+		__SYNC_LOCK_USLEEP(this->_sync_connections, 100);
+	}
+	void unlock_connections() {
+		__SYNC_UNLOCK(this->_sync_connections);
+	}
+	set<class cClientRandomConnection*> connections;
+	volatile int _sync_connections;
+	volatile bool terminate;
 };
 
 class cClientRandomConnection : public cServerConnection {
 public:
-	cClientRandomConnection(cSocket *socket);
+	cClientRandomConnection(cSocket *socket, cClientRandomServer *server);
 	~cClientRandomConnection();
 	virtual void connection_process();
 	virtual void evData(u_char *data, size_t dataLen);
+	void doTerminate();
+private:
+	cClientRandomServer *server;
+	volatile bool terminate;
 };
 
 struct sSslDsslStatsItem_time {
@@ -338,9 +361,10 @@ struct sSslDsslStats {
 
 void ssl_dssl_init();
 void ssl_dssl_clean();
+void ssl_dssl_cleanup();
 void decrypt_ssl_dssl(vector<string> *rslt_decrypt, char *data, unsigned int datalen, vmIP saddr, vmIP daddr, vmPort sport, vmPort dport, timeval ts,
 		      bool forceTryIfExistsError = false);
-void end_decrypt_ssl_dssl(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport);
+void end_decrypt_ssl_dssl(vmIP saddr, vmIP daddr, vmPort sport, vmPort dport, bool store_session = true);
 bool ssl_parse_client_random(u_char *data, unsigned datalen);
 void ssl_parse_client_random(const char *fileName);
 

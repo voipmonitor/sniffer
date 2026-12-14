@@ -87,7 +87,6 @@ static void appendSection(string &out, const string &s) {
 	X(http)              \
 	X(webrtc)            \
 	X(ssl)               \
-	X(ssl_ws)            \
 	X(dtls)              \
 	X(esp)               \
 	X(sip_tcp)           \
@@ -1901,35 +1900,6 @@ void sPcapStatData::sSsl::get_values(vector<sValue> &out) const {
 	out.push_back(sValue("cpu_perc", cpu_perc, "%"));
 }
 
-void sPcapStatData::sSslWs::load() {
-#if defined(HAVE_SSL_WS)
-	extern bool getSslStat(unsigned *calls, unsigned *sessions_size);
-	unsigned c, s;
-	if(getSslStat(&c, &s)) {
-		calls = c;
-		sessions_size = s;
-		valid = true;
-	}
-#endif
-}
-
-string sPcapStatData::sSslWs::render(bool with_title) const {
-	if(!valid) {
-		return("");
-	}
-	string out;
-	if(with_title) out += title() + "[";
-	out += intToString(calls) + "|" + intToString(sessions_size);
-	if(with_title) out += "] ";
-	return(out);
-}
-
-void sPcapStatData::sSslWs::get_values(vector<sValue> &out) const {
-	if(!valid) return;
-	out.push_back(sValue("calls", intToString(calls)));
-	out.push_back(sValue("sessions_size", intToString(sessions_size)));
-}
-
 void sPcapStatData::sDtls::load() {
 	extern link_packets_queue dtls_queue;
 	u_int32_t links = dtls_queue.countLinks();
@@ -3086,12 +3056,6 @@ void sPcapStatData::sSsl::get_help(sHelp &out) const {
 	out.add("packet", "cpu of the packet thread");
 	out.add("cleanup", "cpu of the cleanup thread - printed only when it runs separately");
 	out.add("links", "tcp links held in memory - printed only when there are any");
-}
-
-void sPcapStatData::sSslWs::get_help(sHelp &out) const {
-	out.set("ssl and websocket sessions - format: [<calls>|<sessions>], only in a build with gnutls and ssl websocket support");
-	out.add("calls", "calls carrying ssl or websocket data");
-	out.add("sessions", "ssl sessions being tracked");
 }
 
 void sPcapStatData::sDtls::get_help(sHelp &out) const {

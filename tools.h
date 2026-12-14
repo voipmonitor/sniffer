@@ -3655,6 +3655,7 @@ public:
 	static void stopTimerThread(bool wait = false);
 protected:
 	void addToSaq();
+	void removeFromSaq();
 	virtual void timerEv(u_int64_t time_ms) = 0;
 private:
 	static void timerThread();
@@ -3680,13 +3681,13 @@ public:
 	~SafeAsyncQueue();
 	void push(type_queue_item &item);
 	bool pop(type_queue_item *item, bool remove = true);
+	void shiftPush();
 	u_int32_t getSize() {
 		return(size);
 	}
 protected:
 	void timerEv(u_int64_t time_ms);
 private:
-	void shiftPush();
 	void incSize() {
 		lock_size();
 		__SYNC_INC(size);
@@ -3752,6 +3753,7 @@ SafeAsyncQueue<type_queue_item>::SafeAsyncQueue(unsigned shiftInterval_ms) {
 
 template<class type_queue_item>
 SafeAsyncQueue<type_queue_item>::~SafeAsyncQueue() {
+	removeFromSaq();
 	lock_queue();
 	lock_push_queue();
 	lock_pop_queue();
@@ -3763,8 +3765,11 @@ SafeAsyncQueue<type_queue_item>::~SafeAsyncQueue() {
 		delete push_queue;
 	}
 	if(pop_queue) {
-		delete push_queue;
+		delete pop_queue;
 	}
+	unlock_pop_queue();
+	unlock_push_queue();
+	unlock_queue();
 }
 
 template<class type_queue_item>
@@ -3820,15 +3825,14 @@ void SafeAsyncQueue<type_queue_item>::timerEv(u_int64_t time_ms) {
 
 template<class type_queue_item>
 void SafeAsyncQueue<type_queue_item>::shiftPush() {
+	lock_queue();
+	lock_push_queue();
 	if(push_queue && push_queue->size()) {
-		lock_push_queue();
-		deque<type_queue_item> *_push_queue = push_queue;
+		queueItems.push_back(push_queue);
 		push_queue = NULL;
-		unlock_push_queue();
-		lock_queue();
-		queueItems.push_back(_push_queue);
-		unlock_queue();
 	}
+	unlock_push_queue();
+	unlock_queue();
 }
 
 

@@ -275,7 +275,8 @@ static int ssl2_decode_client_master_key(  DSSL_Session* sess, u_char* data, uin
 		encKeyLen = MAKE_UINT16( data[5], data[6] );
 		keyArgLen = MAKE_UINT16( data[7], data[8] );
 
-		if( len != (uint32_t)clearKeyLen + encKeyLen + keyArgLen + SSL20_CLIENT_MASTER_KEY_MIN_LEN )
+		if( len != (uint32_t)clearKeyLen + encKeyLen + keyArgLen + SSL20_CLIENT_MASTER_KEY_MIN_LEN ||
+		    clearKeyLen > sizeof( sess->master_secret ) )
 		{
 			rc = NM_ERROR( DSSL_E_SSL_INVALID_RECORD_LENGTH );
 		}
@@ -295,27 +296,23 @@ static int ssl2_decode_client_master_key(  DSSL_Session* sess, u_char* data, uin
 
 		if( clearKeyLen ) { memcpy( sess->master_secret, pClearKey, clearKeyLen ); }
 
-		if( sess->ssl_si->pkeys && sess->ssl_si->pkeys_index_ok > 0 && sess->ssl_si->pkeys_index_ok <= sess->ssl_si->pkeys_count)
+		if( sess->ssl_si && sess->ssl_si->pkeys && sess->ssl_si->pkeys_index_ok > 0 && sess->ssl_si->pkeys_index_ok <= sess->ssl_si->pkeys_count)
 		{
 			pk = sess->ssl_si->pkeys[ sess->ssl_si->pkeys_index_ok - 1 ];
 		}
 		
 		/* if SSL server key is not found, try to find a matching one from the key pool */
-		if(pk == NULL) 
+		if(pk == NULL && sess->env && sess->env->key_count) 
 		{
-			u_char buff[1024];
-			_ASSERT( sess->last_packet);
-
-			memcpy(buff, pEncKey, encKeyLen);
 			pk = ssls_try_ssl_keys( sess, pEncKey, encKeyLen );
 
 			/* if a matching key found, register it with the server IP:port */
-			if(pk != NULL)
+			if(pk != NULL && sess->last_packet && sess->last_packet->ip_header)
 			{
 				if( ssls_register_ssl_key( sess, pk ) == DSSL_RC_OK)
 				{
 					/* ssls_register_ssl_key clones the key, query the key back */
-					if( sess->ssl_si->pkeys )
+					if( sess->ssl_si && sess->ssl_si->pkeys )
 					{
 						if( sess->ssl_si->pkeys_index_ok > 0 && sess->ssl_si->pkeys_index_ok <= sess->ssl_si->pkeys_count)
 						{
@@ -336,20 +333,57 @@ static int ssl2_decode_client_master_key(  DSSL_Session* sess, u_char* data, uin
 
 		if( pk )
 		{
-			uint32_t encLen2 = RSA_private_decrypt( encKeyLen, pEncKey, 
-					sess->master_secret + clearKeyLen, EVP_PKEY_get0_RSA( pk ), RSA_PKCS1_PADDING );
-
-			if( clearKeyLen + encLen2 >= sizeof( sess->master_secret ) )
+			if( EVP_PKEY_id( pk ) != EVP_PKEY_RSA )
 			{
-				rc = NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
+				rc = NM_ERROR( DSSL_E_SSL_CANNOT_DECRYPT_NON_RSA );
 			}
+			else
+			{
+				RSA *rsa = (RSA*)EVP_PKEY_get0_RSA( pk );
+				int rsa_size = rsa ? EVP_PKEY_size( pk ) : 0;
+				u_char *dec_buf = NULL;
+				int encLen2 = -1;
 
-			sess->master_key_len = clearKeyLen + encLen2;
+				if( rsa_size <= 0 || encKeyLen > (uint32_t)rsa_size )
+				{
+					rc = NM_ERROR( DSSL_E_SSL_CORRUPTED_PMS );
+				}
+				else
+				{
+					dec_buf = (u_char*)malloc( rsa_size );
+					if( !dec_buf )
+					{
+						rc = NM_ERROR( DSSL_E_OUT_OF_MEMORY );
+					}
+					else
+					{
+						encLen2 = RSA_private_decrypt( (int)encKeyLen, pEncKey, dec_buf, rsa, RSA_PKCS1_PADDING );
+						if( encLen2 < 0 )
+						{
+							rc = NM_ERROR( DSSL_E_SSL_CORRUPTED_PMS );
+						}
+						else if( (size_t)clearKeyLen + (size_t)encLen2 > sizeof( sess->master_secret ) )
+						{
+							rc = NM_ERROR( DSSL_E_SSL_PROTOCOL_ERROR );
+						}
+						else
+						{
+							memcpy( sess->master_secret + clearKeyLen, dec_buf, (size_t)encLen2 );
+							sess->master_key_len = clearKeyLen + (uint32_t)encLen2;
+						}
+						OPENSSL_cleanse( dec_buf, (size_t)rsa_size );
+						free( dec_buf );
+					}
+				}
+			}
 		}
 		else
 		{
 			rc = NM_ERROR( DSSL_E_SSL_SERVER_KEY_UNKNOWN );
-			ssls_register_missing_key_server( sess );
+			if( sess->last_packet && sess->last_packet->ip_header )
+			{
+				ssls_register_missing_key_server( sess );
+			}
 		}
 	}
 

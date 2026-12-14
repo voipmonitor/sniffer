@@ -59,7 +59,7 @@ void dssl_SessionKT_Release( dssl_SessionKeyTable* tbl, u_char* session_id );
 void dssl_SessionKT_CleanSessionCache( dssl_SessionKeyTable* tbl );
 
 DSSL_SessionKeyData* dssl_SessionKT_Find( dssl_SessionKeyTable* tbl, u_char* session_id );
-void dssl_SessionKT_Add( dssl_SessionKeyTable* tbl, DSSL_Session* sess );
+int dssl_SessionKT_Add( dssl_SessionKeyTable* tbl, DSSL_Session* sess );
 void dssl_SessionKT_Remove( dssl_SessionKeyTable* tbl, u_char* session_id );
 void dssl_SessionKT_RemoveAll( dssl_SessionKeyTable* tbl );
 

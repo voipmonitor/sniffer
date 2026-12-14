@@ -27,6 +27,8 @@ extern "C" {
 
 #include "dssl_defs.h"
 
+#define DSSL_DECODER_MAX_BUFFER_LEN (256 * 1024)
+
 typedef int (*sslc_decode_proc)( void* state,
 		NM_PacketDir dir, u_char* data, uint32_t len, uint32_t* processed );
 

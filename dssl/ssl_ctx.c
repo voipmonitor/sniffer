@@ -69,8 +69,9 @@ static int password_cb_direct( char *buf, int size, int rwflag, void *userdata )
 	int len = (int) strlen( pwd );
 
 	//rwflag;
-
-	strncpy( buf, pwd, size );
+	if( size <= 0 ) return 0;
+	if( len > size ) len = size;
+	memcpy( buf, pwd, len );
 	return len;
 }
 
@@ -107,6 +108,7 @@ DSSL_Session* DSSL_EnvCreateSession( DSSL_Env* env, struct in_addr dst_ip, uint1
 	if(!si) si = DSSL_EnvFindServerInfo( env, src_ip, src_port );
 	
 	sess = malloc( sizeof( DSSL_Session) );
+	if( !sess ) return NULL;
 	DSSL_SessionInit( env, sess, si );
 
 	return sess;
@@ -118,9 +120,10 @@ void DSSL_EnvOnSessionClosing( DSSL_Env* env, DSSL_Session* s )
 	_ASSERT( env );
 	_ASSERT( s );
 
-	if( env->session_cache )
+	if( env->session_cache && (s->flags & SSF_SESSION_CACHED) )
 	{
-		dssl_SessionKT_Release( env->session_cache, s->session_id );
+		dssl_SessionKT_Release( env->session_cache, s->cached_session_id );
+		s->flags &= ~SSF_SESSION_CACHED;
 	}
 }
 
@@ -265,6 +268,11 @@ int DSSL_EnvSetServerInfoWithKey( DSSL_Env* env, const struct in_addr* ip_addres
 	server->port = port;
 
 	server->pkeys = (EVP_PKEY**) calloc( 1, sizeof( EVP_PKEY* ) );
+	if( !server->pkeys )
+	{
+		free( server );
+		return NM_ERROR( DSSL_E_OUT_OF_MEMORY );
+	}
 	server->pkeys_count = 1;
 	server->pkeys_index_ok = 0;
 	server->pkeys[0] = pkey;
@@ -273,7 +281,9 @@ int DSSL_EnvSetServerInfoWithKey( DSSL_Env* env, const struct in_addr* ip_addres
 
 	if( rc != DSSL_RC_OK )
 	{
+		server->pkeys[0] = NULL;
 		DSSL_ServerInfoFree( server );
+		return rc;
 	}
 
 	return DSSL_RC_OK;
@@ -299,6 +309,10 @@ int DSSL_EnvSetServerInfo( DSSL_Env* env, const struct in_addr* ip_address, uint
 	}
 
 	rc = DSSL_EnvSetServerInfoWithKey( env, ip_address, port, pkey );
+	if( rc != DSSL_RC_OK )
+	{
+		EVP_PKEY_free( pkey );
+	}
 	return rc;
 }
 
@@ -358,14 +372,24 @@ int DSSL_MoveServerToMissingKeyList( DSSL_Env* env, DSSL_ServerInfo* si )
 	_ASSERT( env );
 
 	if( env->server_count > 1 )
+	{
 		new_servers = (DSSL_ServerInfo**) malloc( (env->server_count - 1)*sizeof(*env->servers) );
+		if( !new_servers ) return 0;
+	}
 
 	for(i = 0, ni = 0; i < env->server_count; i++)
 	{
 		if(!found && env->servers[i] == si)
 		{
-			DSSL_EnvAddMissingKeyServerInfo( env, si );
-			found = 1;
+			if( DSSL_EnvAddMissingKeyServerInfo( env, si ) == DSSL_RC_OK )
+			{
+				found = 1;
+			}
+			else
+			{
+				if( new_servers ) free( new_servers );
+				return 0;
+			}
 		}
 		else if(new_servers && ni < (env->server_count - 1))
 		{

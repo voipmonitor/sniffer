@@ -574,6 +574,7 @@ private:
 			decrypt_local = false;
 			tag_verified = false;
 			last_pkt_decrypted = false;
+			decrypt_tried_full = false;
 			decrypt_index_call_ip_port = -1;
 			decrypt_rtp_attempt[0] = 0;
 			decrypt_rtp_attempt[1] = 0;
@@ -587,6 +588,7 @@ private:
 		bool decrypt_local;
 		bool tag_verified;
 		bool last_pkt_decrypted;
+		bool decrypt_tried_full;
 		int decrypt_index_call_ip_port;
 		unsigned decrypt_rtp_attempt[2];
 		unsigned decrypt_ok;
@@ -1185,6 +1187,7 @@ public:
 	}
 	
 	RTPMAP *get_rtpmap(class Call *call, class CallBranch *c_branch, bool other_side = false);
+	bool is_payload_televent(class Call *call, class CallBranch *c_branch, int payload);
 	
 	bool is_unencrypted_payload(u_char *data, unsigned datalen);
 	

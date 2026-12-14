@@ -30,6 +30,9 @@ int dssl_compr_init( u_char compr_method, void** compr_state )
 {
 	int rc = DSSL_RC_OK;
 
+	if( !compr_state ) return NM_ERROR( DSSL_E_INVALID_PARAMETER );
+	*compr_state = NULL;
+
 	switch( compr_method )
 	{
 	case 0: break;
@@ -37,6 +40,8 @@ int dssl_compr_init( u_char compr_method, void** compr_state )
 		{
 			z_stream * zs = (z_stream*) malloc( sizeof(z_stream) );
 			int err = Z_OK;
+
+			if( !zs ) return NM_ERROR( DSSL_E_OUT_OF_MEMORY );
 
 			zs->zalloc = Z_NULL;
 			zs->zfree = Z_NULL;
@@ -99,8 +104,7 @@ int dssl_decompress( u_char compr_method, void* compr_state, u_char* in_data, ui
 	z_stream * zs = (z_stream*) compr_state;
 	/* right now only DEFLATE method is supported */
 	if( compr_method != COMPRESSION_DEFLATE ) return NM_ERROR( DSSL_E_UNSUPPORTED_COMPRESSION );
-
-	_ASSERT( zs );
+	if( !zs || !out_len ) return NM_ERROR( DSSL_E_DECOMPRESSION_ERROR );
 
 	zs->next_in = in_data;
 	zs->avail_in = in_len;
@@ -110,7 +114,7 @@ int dssl_decompress( u_char compr_method, void* compr_state, u_char* in_data, ui
 	if( in_len > 0 )
 	{
 		int zlib_rc = inflate( zs, Z_SYNC_FLUSH );
-		if( zlib_rc != Z_OK ) { rc = NM_ERROR( DSSL_E_DECOMPRESSION_ERROR ); }
+		if( (zlib_rc != Z_OK && zlib_rc != Z_STREAM_END) || zs->avail_in > 0 ) { rc = NM_ERROR( DSSL_E_DECOMPRESSION_ERROR ); }
 	}
 
 	if( rc == DSSL_RC_OK )

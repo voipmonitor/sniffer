@@ -185,12 +185,6 @@ signal_def signal_data[] =
 };
 #endif
 
-#ifdef HAVE_SSL_WS
-extern void ssl_init();
-extern void ssl_clean();
-#endif
-
-
 using namespace std;
 
 
@@ -591,7 +585,7 @@ bool opt_ssl_unlimited_reassembly_attempts = false;
 bool opt_ssl_destroy_tcp_link_on_rst = false;
 bool opt_ssl_destroy_ssl_session_on_rst = false;
 int opt_ssl_store_sessions = 2;
-int opt_ssl_store_sessions_expiration_hours = 12;
+int opt_ssl_store_sessions_expiration_hours = 72;
 int opt_ssl_aead_try_seq_backward = 0;
 int opt_ssl_aead_try_seq_forward = 0;
 int opt_ssl_enable_dtls_queue = 1;
@@ -5345,15 +5339,9 @@ int main_init_read() {
 		}
 	}
 	if(opt_enable_ssl) {
-		if(opt_enable_ssl == 10) {
-			#if defined(HAVE_SSL_WS)
-			ssl_init();
-			#endif
-		} else {
-			ssl_dssl_init();
-			if(ssl_master_secret_file[0]) {
-				ssl_parse_client_random(ssl_master_secret_file);
-			}
+		ssl_dssl_init();
+		if(ssl_master_secret_file[0]) {
+			ssl_parse_client_random(ssl_master_secret_file);
 		}
 		tcpReassemblySsl = new FILE_LINE(42029) TcpReassembly(TcpReassembly::ssl);
 		tcpReassemblySsl->setEnableIgnorePairReqResp();
@@ -5665,6 +5653,7 @@ int main_init_read() {
 					}
 				}
 				if(opt_enable_ssl) {
+					ssl_dssl_cleanup();
 					if(opt_ssl_enable_dtls_queue == 1) {
 						extern void dtls_queue_cleanup();
 						dtls_queue_cleanup();
@@ -6120,13 +6109,7 @@ void main_term_read() {
 	delete calltable;
 	calltable = NULL;
 	if(opt_enable_ssl) {
-		if(opt_enable_ssl == 10) {
-			#if defined(HAVE_SSL_WS)
-			ssl_clean();
-			#endif
-		} else {
-			ssl_dssl_clean();
-		}
+		ssl_dssl_clean();
 	}
 	if(pii_mask) {
 		delete pii_mask;
@@ -7385,7 +7368,7 @@ void cConfig::addConfigItems() {
 	group("SSL");
 		setDisableIfBegin("sniffer_mode=" + snifferMode_sender_str);
 		addConfigItem((new FILE_LINE(42254) cConfigItem_yesno("ssl", &opt_enable_ssl))
-			->addValues("old:10|only:2"));
+			->addValues("only:2"));
 		addConfigItem((new FILE_LINE(0) cConfigItem_net_port_str_map("ssl_ipport", &ssl_ipport, &ssl_netport))
 			->setEnableZeroIP());
 		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("ssl_ipport_reverse_enable", &opt_ssl_ipport_reverse_enable));
@@ -10190,12 +10173,6 @@ void set_context_config() {
 	
 	fill_ssl_portmatrix();
 	
-	#ifndef HAVE_OPENSSL101
-	if(opt_enable_ssl == 1) {
-		opt_enable_ssl = 10;
-	}
-	#endif //HAVE_OPENSSL101
-	
 	ssl_client_random_portmatrix_set = false;
 	if(ssl_client_random_enable) {
 		for(unsigned i = 0; i < 65537; i++) {
@@ -11165,40 +11142,6 @@ void set_all_ports_for_tcp() {
 	for(unsigned i = 0; i < 0xFFFF; i++) {
 		sipportmatrix[i] = true;
 	}
-}
-
-
-#ifdef HAVE_LIBGCRYPT
-#include <gcrypt.h>
-GCRY_THREAD_OPTION_PTHREAD_IMPL;
-#endif
-volatile int _init_lib_gcrypt_rslt = -1;
-volatile int _init_lib_gcrypt_sync = 0;
-bool init_lib_gcrypt() {
-	if(_init_lib_gcrypt_rslt >= 0) {
-		return(_init_lib_gcrypt_rslt);
-	}
-	__SYNC_LOCK(_init_lib_gcrypt_sync);
-	if(_init_lib_gcrypt_rslt >= 0) {
-		__SYNC_UNLOCK(_init_lib_gcrypt_sync);
-		return(_init_lib_gcrypt_rslt);
-	}
-	bool rslt = false;
-	#ifdef HAVE_LIBGCRYPT
-	gcry_control(GCRYCTL_SET_THREAD_CBS, &gcry_threads_pthread);
-	if(gcry_check_version(GCRYPT_VERSION)) {
-		gcry_control(GCRYCTL_SUSPEND_SECMEM_WARN);
-		gcry_control(GCRYCTL_INIT_SECMEM, 16384, 0);
-		gcry_control(GCRYCTL_RESUME_SECMEM_WARN);
-		gcry_control(GCRYCTL_INITIALIZATION_FINISHED, 0);
-		rslt = true;
-	} else {
-		syslog(LOG_ERR, "libgcrypt version mismatch");
-	}
-	#endif
-	_init_lib_gcrypt_rslt = rslt;
-	__SYNC_UNLOCK(_init_lib_gcrypt_sync);
-	return(_init_lib_gcrypt_rslt);
 }
 
 

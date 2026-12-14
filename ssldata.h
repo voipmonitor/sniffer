@@ -103,6 +103,11 @@ private:
 			   vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
 			   timeval time, u_int32_t ack, u_int32_t seq,
 			   u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid);
+	u_int32_t processWebSocketFrames(u_char *ethHeader, unsigned ethHeaderLength,
+					 u_char *data, unsigned dataLength,
+					 vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
+					 timeval time, u_int32_t ack, u_int32_t seq,
+					 u_int16_t handle_index, int dlt, int sensor_id, vmIP sensor_ip, sPacketInfoData pid);
 	void pushTcpPacket(u_char *ethHeader, unsigned ethHeaderLength,
 			   u_char *data, unsigned dataLength,
 			   vmIP ip_src, vmIP ip_dst, vmPort port_src, vmPort port_dst,
@@ -163,9 +168,9 @@ void ssl_ipport_lock();
 void ssl_ipport_unlock();
 string ssl_ipport_list();
 bool ssl_ipport_set(const char *set);
-bool ssl_ipport_add(const char *add);
+bool ssl_ipport_add(const char *add, bool clear = false);
 bool ssl_ipport_del(const char *del);
-void fill_ssl_portmatrix();
+void fill_ssl_portmatrix(bool lock = true);
 
 
 #endif

@@ -2043,17 +2043,32 @@ bool Call::read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int iscal
 #if not EXPERIMENTAL_LITE_RTP_MOD
 
 void Call::_read_rtp_srtp(CallBranch *c_branch, packet_s_process_0 *packetS, RTP *rtp, int iscaller, bool new_rtp) {
+	bool is_dtmf = false;
+	if(opt_srtp_rtp_dtmf_decrypt && packetS->datalen_() >= 2) {
+		int cur_pt = ((u_char*)packetS->data_())[1] & 0x7f;
+		if(cur_pt >= 96) {
+			is_dtmf = (rtp->media.prev_codec != -1 && rtp->media.prev_payload == cur_pt) ?
+				  (rtp->media.prev_codec == PAYLOAD_TELEVENT) :
+				  rtp->is_payload_televent(this, c_branch, cur_pt);
+		}
+	}
 	bool srtp_decrypt_full = opt_srtp_rtp_decrypt ||
-				 (opt_srtp_rtp_dtmf_decrypt && rtp->media.codec == PAYLOAD_TELEVENT) ||
+				 (opt_srtp_rtp_dtmf_decrypt && is_dtmf) ||
 				 (opt_srtp_rtp_dtls_decrypt && (srtp.exists_fingerprint || !srtp.exists_crypto_config)) ||
-				 (opt_srtp_rtp_audio_decrypt && enable_audio_any(this)) ||
+				 (opt_srtp_rtp_audio_decrypt && (enable_audio_any(this) || ATOMIC_LOAD(this->proc.has_listening_audio))) ||
 				 opt_saveRAW || opt_savewav_force;
+	if(rtp->srtp.decrypt && rtp->srtp.decrypt->isVerifyOnly() && srtp_decrypt_full) {
+		rtp->srtp.decrypt->setVerifyOnly(false);
+	}
 	if((new_rtp ||
 	    (!rtp->srtp.decrypt &&
-	     rtp->sdp.find_by_dest &&
 	     (rtp->link.call_ipport_n_orig != c_branch->ipport_n ||
-	      (opt_srtp_rtp_dtmf_decrypt && rtp->media.codec == PAYLOAD_TELEVENT)))) &&
+	      (srtp_decrypt_full && !rtp->srtp.decrypt_tried_full)))) &&
 	   (srtp_decrypt_full || opt_srtp_rtp_verify_tag)) {
+		rtp->link.call_ipport_n_orig = c_branch->ipport_n;
+		if(srtp_decrypt_full) {
+			rtp->srtp.decrypt_tried_full = true;
+		}
 		int index_call_ip_port_by_src = get_index_by_ip_port_by_src(c_branch, packetS->saddr_(), packetS->source_(), iscaller);
 		CallBranch *rtp_branch = rtp->link.c_branch_created ? rtp->link.c_branch_created : c_branch;
 		if(opt_srtp_rtp_local_instances) {
@@ -2086,6 +2101,8 @@ void Call::_read_rtp_srtp(CallBranch *c_branch, packet_s_process_0 *packetS, RTP
 						syslog(LOG_INFO, "SRTP exists in call %s", id.call_id.c_str());
 						srtp.log_callid = true;
 					}
+				} else if(c_branch->rtp_secure_map[index_call_ip_port_by_src]->isVerifyOnly() && srtp_decrypt_full) {
+					c_branch->rtp_secure_map[index_call_ip_port_by_src]->setVerifyOnly(false);
 				}
 				rtp->setSRtpDecrypt(c_branch->rtp_secure_map[index_call_ip_port_by_src], index_call_ip_port_by_src);
 			}
@@ -2163,6 +2180,7 @@ Call::eExistingRtpStreamResult Call::_read_rtp_existing_stream(CallBranch *c_bra
 	// check if codec did not change (ignore payload 13/19 CNG and TELEVENT)
 	int oldcodec = rtp_i->media.codec;
 	int newcodec = oldcodec;
+	bool codec_mutated = false;
 	if(if_likely(rtp_i->media.payload2 == curpayload || curpayload == 13 || curpayload == 19 || rtp_i->media.codec == PAYLOAD_TELEVENT)) {
 		goto read;
 	} else if((rtp_i->media.payload2 == 0 && curpayload == 8) || (rtp_i->media.payload2 == 8 && curpayload == 0)) {
@@ -2211,6 +2229,7 @@ Call::eExistingRtpStreamResult Call::_read_rtp_existing_stream(CallBranch *c_bra
 		}
 		if(newcodec == PAYLOAD_TELEVENT) {
 			rtp_i->media.codec = newcodec;
+			codec_mutated = true;
 read:
 			if(if_unlikely(srtp.exists)) {
 				_read_rtp_srtp(c_branch, packetS, rtp_i, iscaller, false);
@@ -2240,6 +2259,8 @@ read:
 				if(if_unlikely(stream_in_multiple_calls)) {
 					rtp_i->link.stream_in_multiple_calls = true;
 				}
+			} else if(codec_mutated && rtp_i->media.prev_payload != curpayload) {
+				rtp_i->media.codec = oldcodec;
 			}
 			if(if_unlikely(rtp_stream_analysis_data)) {
 				rtp_i->rtp_stream_analysis_output();
@@ -2259,6 +2280,7 @@ read:
 			this->proc.changing_codec_in_stream = true;
 			if((oldcodec == 0 && newcodec == 8) || (oldcodec == 8 && newcodec == 0)) {
 				rtp_i->media.codec = newcodec;
+				codec_mutated = true;
 				goto read;
 			} else {
 				int fixed_count = rtp_size() < MAX_SSRC_PER_CALL_FIX ? rtp_size() : MAX_SSRC_PER_CALL_FIX;
@@ -2582,10 +2604,6 @@ bool Call::_read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int isca
 		}
 		rtp.cur[iscaller] = rtp_new; 
 		
-		if(srtp.exists) {
-			_read_rtp_srtp(c_branch, packetS, rtp_new, iscaller, true);
-		}
-		
 		if(opt_dscp) {
 			rtp_new->sdp.dscp = packetS->header_ip_()->get_tos() >> 2;
 			if(sverb.dscp) {
@@ -2657,6 +2675,10 @@ bool Call::_read_rtp(CallBranch *c_branch, packet_s_process_0 *packetS, int isca
 			rtp.last_active_caller = rtp_new;
 		} else {
 			rtp.last_active_called = rtp_new;
+		}
+		
+		if(srtp.exists) {
+			_read_rtp_srtp(c_branch, packetS, rtp_new, iscaller, true);
 		}
 		
 		u_int32_t datalen = packetS->datalen_();
@@ -11757,6 +11779,7 @@ void Call::destroyListeningBuffers() {
 
 void Call::disableListeningBuffers() {
 	pthread_mutex_lock(&audio.listening_worker_run_lock);
+	VM_ATOMIC_STORE_RELEASE(proc.has_listening_audio, false);
 	for(int i = 0; i < 2; i++) {
 		if(audio.buffer_data[i].audiobuffer) {
 			audio.buffer_data[i].audiobuffer->clean_and_disable();
