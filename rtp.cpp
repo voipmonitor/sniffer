@@ -1284,149 +1284,143 @@ bool RTP::processDsp(Call *owner, RTP *lastactivertp, u_int64_t pcap_header_us, 
 				      owner && owner->timing.connect_time_us &&
 				      !owner->audio.silence_afteranswer_noise_start_us &&
 				      timing.last_packet_time_us > owner->timing.connect_time_us;
-	if(owner && (opt_inbanddtmf || opt_faxt30detect || do_silencedetect || opt_clippingdetect || do_fasdetect || do_silence_afteranswer || do_energylevels)
-	   && jb.frametype == AST_FRAME_VOICE && (media.codec == 0 || media.codec == 8) && pkt.payload_len > 0) {
-		int res;
-		if(!jb.DSP) {
-			jb.DSP = dsp_new();
-			if(jb.DSP) {
-				int features = 0;
-				if(opt_inbanddtmf) {
-					features |= DSP_FEATURE_DIGIT_DETECT;
-				}
-				if(opt_faxt30detect) {
-					features |= DSP_FEATURE_FAX_DETECT;
-				}
-				if(do_silencedetect) {
-					features |= DSP_FEATURE_SILENCE_SUPPRESS;
-				}
-				dsp_set_features(jb.DSP, features);
-			}
-		}
-
-		if(jb.DSP) {
-			if(do_fasdetect) {
-				dsp_set_feature(jb.DSP, DSP_FEATURE_CALL_PROGRESS);
-			} else {
-				dsp_clear_feature(jb.DSP, DSP_FEATURE_CALL_PROGRESS);
-			}
-			if(do_energylevels) {
-				dsp_set_feature(jb.DSP, DSP_FEATURE_ENERGYLEVEL);
-			} else {
-				dsp_clear_feature(jb.DSP, DSP_FEATURE_ENERGYLEVEL);
-			}
-			if(do_silencedetect || do_silence_afteranswer) {
-				dsp_set_feature(jb.DSP, DSP_FEATURE_SILENCE_SUPPRESS);
-			} else {
-				dsp_clear_feature(jb.DSP, DSP_FEATURE_SILENCE_SUPPRESS);
-			}
-		}
-
-		char event_digit;
-		int event_len;
-		short int sdata_stack[1024];
-		short int *sdata = (pkt.payload_len <= 1024) ? sdata_stack : new FILE_LINE(24008) short int[pkt.payload_len];
-		if(!sdata) {
-			syslog(LOG_ERR, "sdata malloc failed [%u]\n", (unsigned int)(pkt.payload_len * 2));
-			return(false);
-		}
-		if(media.codec == 0) {
+	bool do_faxdetect = opt_faxt30detect && owner && owner->fax.isfax != T30FAX;
+	bool do_clippingdetect = opt_clippingdetect && this == lastactivertp;
+	bool need_dsp = owner && (opt_inbanddtmf || do_faxdetect || do_silencedetect || do_fasdetect || do_silence_afteranswer || do_energylevels);
+	if(owner && (need_dsp || do_clippingdetect)
+	   && jb.frametype == AST_FRAME_VOICE && (media.codec == PAYLOAD_PCMU || media.codec == PAYLOAD_PCMA) && pkt.payload_len > 0) {
+		if(do_clippingdetect) {
+			unsigned int clip_cnt = 0;
+			const unsigned char *p = (const unsigned char *)pkt.payload_data;
+			unsigned char clip_val = (media.codec == PAYLOAD_PCMU) ? 0x00 : 0x2A;
 			for(int i = 0; i < pkt.payload_len; i++) {
-				sdata[i] = ULAW((unsigned char)pkt.payload_data[i]);
-				if(opt_clippingdetect && this == lastactivertp && ((abs(sdata[i])) >= 32124)) {
-					if(id.iscaller) {
-						owner->audio.caller_clipping_8k++;
-					} else {
-						owner->audio.called_clipping_8k++;
-					}
+				if((p[i] & 0x7F) == clip_val) {
+					clip_cnt++;
 				}
 			}
-		} else if(media.codec == 8) {
-			for(int i = 0; i < pkt.payload_len; i++) {
-				sdata[i] = ALAW((unsigned char)pkt.payload_data[i]);
-				if(opt_clippingdetect && this == lastactivertp && ((abs(sdata[i])) >= 32256)) {
-					if(id.iscaller) {
-						owner->audio.caller_clipping_8k++;
-					} else {
-						owner->audio.called_clipping_8k++;
-					}
-				}
-			}
-		}
-		if(opt_inbanddtmf || opt_faxt30detect || do_silencedetect || do_fasdetect || do_silence_afteranswer || do_energylevels) {
-			int silence0 = 0;
-			int totalsilence = 0;
-			int totalnoise = 0;
-			int res_call_progress = 0;
-			u_int16_t energylevel = 0;
-			jb.DSP->codec = media.codec;
-			res = dsp_process(jb.DSP, sdata, pkt.payload_len, &event_digit, &event_len, &silence0, &totalsilence, &totalnoise, &res_call_progress, &energylevel);
-			if(do_silencedetect) {
-				if(silence0) {
-					if(!silence.last_was_silence) {
-						silence.sum_changes++;
-					}
-					if(id.iscaller) {
-						owner->audio.caller_lastsilence += pkt.payload_len / 8;
-						owner->audio.caller_silence += pkt.payload_len / 8;
-					} else {
-						owner->audio.called_lastsilence += pkt.payload_len / 8;
-						owner->audio.called_silence += pkt.payload_len / 8;
-					}
-					silence.last_was_silence = true;
+			if(clip_cnt) {
+				if(id.iscaller) {
+					owner->audio.caller_clipping_8k += clip_cnt;
 				} else {
-					if(id.iscaller) {
-						owner->audio.caller_lastsilence = 0;
-						owner->audio.caller_noise += pkt.payload_len / 8;
-					} else {
-						owner->audio.called_lastsilence = 0;
-						owner->audio.called_noise += pkt.payload_len / 8;
-					}
-					silence.last_was_silence = false;
+					owner->audio.called_clipping_8k += clip_cnt;
 				}
-			}
-			if(do_silence_afteranswer) {
-				if(!owner->audio.silence_afteranswer_rtp_seen) {
-					//guarded to avoid a per-packet store into the shared Call
-					owner->audio.silence_afteranswer_rtp_seen = true;
-				}
-				if(!silence0 && totalnoise >= SILENCE_AFTERANSWER_MIN_NOISE_MS) {
-					//dead air from the called party ended; backdate to the
-					//start of the noise run (totalnoise includes this packet)
-					u_int64_t prev_noise_us = totalnoise > pkt.payload_len / 8 ?
-								  TIME_MS_TO_US(totalnoise - pkt.payload_len / 8) : 0;
-					u_int64_t noise_start_us = timing.last_packet_time_us > prev_noise_us ?
-								   timing.last_packet_time_us - prev_noise_us : timing.last_packet_time_us;
-					if(noise_start_us <= owner->timing.connect_time_us) {
-						//noise run already in progress at connect - dead air is zero
-						//(+1 keeps the latch distinguishable from the unset 0)
-						noise_start_us = owner->timing.connect_time_us + 1;
-					}
-					owner->audio.silence_afteranswer_noise_start_us = noise_start_us;
-				}
-			}
-			if(res) {
-				if(opt_faxt30detect && (event_digit == 'f' || event_digit == 'e')) {
-					owner->fax.isfax = T30FAX;
-				} else if(opt_inbanddtmf && (res & DSP_PROCESS_RES_DTMF) && event_digit >= 20 && event_digit <= 127) {
-					owner->handle_dtmf(event_digit, ts2double(header->ts.tv_sec, header->ts.tv_usec), saddr, daddr, s_dtmf::inband);
-				}
-				if(do_fasdetect && (res & DSP_PROCESS_RES_CALL_PROGRESSS)) {
-					//update only on call progress events; other features
-					//(silencedetect, inbanddtmf, faxdetect) set res on ordinary
-					//packets and would wipe the flag after the last ring burst
-					owner->media.is_fas_detected = (res_call_progress == AST_CONTROL_RINGING) ? true : false;
-				}
-			}
-			if(do_energylevels) {
-				this->addEnergyLevel(energylevel, pkt.seq);
 			}
 		}
+		if(need_dsp) {
+			int res;
+			if(!jb.DSP) {
+				jb.DSP = dsp_new();
+				if(jb.DSP) {
+					int features = 0;
+					if(opt_inbanddtmf) {
+						features |= DSP_FEATURE_DIGIT_DETECT;
+					}
+					if(do_faxdetect) {
+						features |= DSP_FEATURE_FAX_DETECT;
+					}
+					if(do_silencedetect) {
+						features |= DSP_FEATURE_SILENCE_SUPPRESS;
+					}
+					dsp_set_features(jb.DSP, features);
+				}
+			}
 
-		if(sdata != sdata_stack) {
-			delete [] sdata;
+			if(jb.DSP) {
+				if(do_faxdetect) {
+					dsp_set_feature(jb.DSP, DSP_FEATURE_FAX_DETECT);
+				} else {
+					dsp_clear_feature(jb.DSP, DSP_FEATURE_FAX_DETECT);
+				}
+				if(do_fasdetect) {
+					dsp_set_feature(jb.DSP, DSP_FEATURE_CALL_PROGRESS);
+				} else {
+					dsp_clear_feature(jb.DSP, DSP_FEATURE_CALL_PROGRESS);
+				}
+				if(do_energylevels) {
+					dsp_set_feature(jb.DSP, DSP_FEATURE_ENERGYLEVEL);
+				} else {
+					dsp_clear_feature(jb.DSP, DSP_FEATURE_ENERGYLEVEL);
+				}
+				if(do_silencedetect || do_silence_afteranswer) {
+					dsp_set_feature(jb.DSP, DSP_FEATURE_SILENCE_SUPPRESS);
+				} else {
+					dsp_clear_feature(jb.DSP, DSP_FEATURE_SILENCE_SUPPRESS);
+				}
+
+				char event_digit;
+				int event_len;
+				int silence0 = 0;
+				int totalsilence = 0;
+				int totalnoise = 0;
+				int res_call_progress = 0;
+				u_int16_t energylevel = 0;
+				res = dsp_process_g711(jb.DSP, (const unsigned char *)pkt.payload_data, pkt.payload_len, media.codec, &event_digit, &event_len, &silence0, &totalsilence, &totalnoise, &res_call_progress, &energylevel);
+				if(do_silencedetect) {
+					if(silence0) {
+						if(!silence.last_was_silence) {
+							silence.sum_changes++;
+						}
+						if(id.iscaller) {
+							owner->audio.caller_lastsilence += pkt.payload_len / 8;
+							owner->audio.caller_silence += pkt.payload_len / 8;
+						} else {
+							owner->audio.called_lastsilence += pkt.payload_len / 8;
+							owner->audio.called_silence += pkt.payload_len / 8;
+						}
+						silence.last_was_silence = true;
+					} else {
+						if(id.iscaller) {
+							owner->audio.caller_lastsilence = 0;
+							owner->audio.caller_noise += pkt.payload_len / 8;
+						} else {
+							owner->audio.called_lastsilence = 0;
+							owner->audio.called_noise += pkt.payload_len / 8;
+						}
+						silence.last_was_silence = false;
+					}
+				}
+				if(do_silence_afteranswer) {
+					if(!owner->audio.silence_afteranswer_rtp_seen) {
+						//guarded to avoid a per-packet store into the shared Call
+						owner->audio.silence_afteranswer_rtp_seen = true;
+					}
+					if(!silence0 && totalnoise >= SILENCE_AFTERANSWER_MIN_NOISE_MS) {
+						//dead air from the called party ended; backdate to the
+						//start of the noise run (totalnoise includes this packet)
+						u_int64_t prev_noise_us = totalnoise > pkt.payload_len / 8 ?
+									  TIME_MS_TO_US(totalnoise - pkt.payload_len / 8) : 0;
+						u_int64_t noise_start_us = timing.last_packet_time_us > prev_noise_us ?
+									   timing.last_packet_time_us - prev_noise_us : timing.last_packet_time_us;
+						if(noise_start_us <= owner->timing.connect_time_us) {
+							//noise run already in progress at connect - dead air is zero
+							//(+1 keeps the latch distinguishable from the unset 0)
+							noise_start_us = owner->timing.connect_time_us + 1;
+						}
+						owner->audio.silence_afteranswer_noise_start_us = noise_start_us;
+					}
+				}
+				if(res) {
+					if(opt_faxt30detect && (event_digit == 'f' || event_digit == 'e')) {
+						owner->fax.isfax = T30FAX;
+					} else if(opt_inbanddtmf && (res & DSP_PROCESS_RES_DTMF) && event_digit >= 20 && event_digit <= 127) {
+						owner->handle_dtmf(event_digit, ts2double(header->ts.tv_sec, header->ts.tv_usec), saddr, daddr, s_dtmf::inband);
+					}
+					if(do_fasdetect && (res & DSP_PROCESS_RES_CALL_PROGRESSS)) {
+						//update only on call progress events; other features
+						//(silencedetect, inbanddtmf, faxdetect) set res on ordinary
+						//packets and would wipe the flag after the last ring burst
+						owner->media.is_fas_detected = (res_call_progress == AST_CONTROL_RINGING) ? true : false;
+					}
+				}
+				if(do_energylevels) {
+					this->addEnergyLevel(energylevel, pkt.seq);
+				}
+			}
+		} else if(jb.DSP) {
+			dsp_free(jb.DSP);
+			jb.DSP = NULL;
 		}
-	} else if(jb.DSP) {
+	} else if(jb.DSP && (!need_dsp || (jb.frametype == AST_FRAME_VOICE && media.codec != PAYLOAD_PCMU && media.codec != PAYLOAD_PCMA))) {
 		dsp_free(jb.DSP);
 		jb.DSP = NULL;
 	}
@@ -1444,30 +1438,26 @@ void RTP::processIvrDetect(Call *owner) {
 	   (media.codec == PAYLOAD_PCMU || media.codec == PAYLOAD_PCMA) && pkt.payload_len > 0) {
 		if(!jb.DSP_ivr) {
 			jb.DSP_ivr = dsp_new();
-			//replaces the dsp_new defaults (digit detection would need the event arguments);
-			//ringing is the only call progress event enabled - talk / busy events
-			//would make the dsp switch call progress off
-			dsp_set_features(jb.DSP_ivr, DSP_PROGRESS_RINGING | DSP_FEATURE_SILENCE_SUPPRESS);
+			if(jb.DSP_ivr) {
+				//replaces the dsp_new defaults (digit detection would need the event arguments);
+				//ringing is the only call progress event enabled - talk / busy events
+				//would make the dsp switch call progress off
+				dsp_set_features(jb.DSP_ivr, DSP_PROGRESS_RINGING | DSP_FEATURE_SILENCE_SUPPRESS);
+			}
 		}
-		short int sdata_ivr_stack[1024];
-		short int *sdata_ivr = (pkt.payload_len <= 1024) ? sdata_ivr_stack : new FILE_LINE(0) short int[pkt.payload_len];
-		for(int i = 0; i < pkt.payload_len; i++) {
-			sdata_ivr[i] = media.codec == PAYLOAD_PCMU ? ULAW((unsigned char)pkt.payload_data[i]) : ALAW((unsigned char)pkt.payload_data[i]);
-		}
-		int silence_ivr = 0;
-		int res_call_progress_ivr = 0;
-		dsp_process(jb.DSP_ivr, sdata_ivr, pkt.payload_len, NULL, NULL, &silence_ivr, NULL, NULL, &res_call_progress_ivr, NULL);
-		if(sdata_ivr != sdata_ivr_stack) {
-			delete [] sdata_ivr;
-		}
-		int tstate_ivr = dsp_get_tstate(jb.DSP_ivr);
-		if(res_call_progress_ivr == AST_CONTROL_RINGING) {
-			owner->audio.ivr_ringback_detected = true;
-		} else if(!silence_ivr && tstate_ivr != DSP_TONE_STATE_RINGING &&
-			  tstate_ivr != DSP_TONE_STATE_BUSY && tstate_ivr != DSP_TONE_STATE_DIALTONE) {
-			owner->audio.ivr_voice_ms += pkt.payload_len / 8;
-			if(!owner->audio.ivr_voice_reached_us && owner->audio.ivr_voice_ms >= IVRDETECT_MIN_VOICE_MS) {
-				owner->audio.ivr_voice_reached_us = timing.last_packet_time_us;
+		if(jb.DSP_ivr) {
+			int silence_ivr = 0;
+			int res_call_progress_ivr = 0;
+			dsp_process_g711(jb.DSP_ivr, (const unsigned char *)pkt.payload_data, pkt.payload_len, media.codec, NULL, NULL, &silence_ivr, NULL, NULL, &res_call_progress_ivr, NULL);
+			int tstate_ivr = dsp_get_tstate(jb.DSP_ivr);
+			if(res_call_progress_ivr == AST_CONTROL_RINGING) {
+				owner->audio.ivr_ringback_detected = true;
+			} else if(!silence_ivr && tstate_ivr != DSP_TONE_STATE_RINGING &&
+				  tstate_ivr != DSP_TONE_STATE_BUSY && tstate_ivr != DSP_TONE_STATE_DIALTONE) {
+				owner->audio.ivr_voice_ms += pkt.payload_len / 8;
+				if(!owner->audio.ivr_voice_reached_us && owner->audio.ivr_voice_ms >= IVRDETECT_MIN_VOICE_MS) {
+					owner->audio.ivr_voice_reached_us = timing.last_packet_time_us;
+				}
 			}
 		}
 	} else if(!do_ivrdetect && jb.DSP_ivr) {
@@ -4002,11 +3992,27 @@ RTPstat::flush() {
 
 u_int16_t get_energylevel(u_char *data, int datalen, int codec) {
 	if((codec == PAYLOAD_PCMU || codec == PAYLOAD_PCMA) && data && datalen > 0) {
+		const unsigned short *abs_lut = (codec == PAYLOAD_PCMU) ? __ulaw_abs : __alaw_abs;
+		if(datalen <= 65535) {
+			unsigned int a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+			int i = 0;
+			for(; i + 4 <= datalen; i += 4) {
+				a0 += abs_lut[data[i + 0]];
+				a1 += abs_lut[data[i + 1]];
+				a2 += abs_lut[data[i + 2]];
+				a3 += abs_lut[data[i + 3]];
+			}
+			unsigned int accum = a0 + a1 + a2 + a3;
+			for(; i < datalen; i++) {
+				accum += abs_lut[data[i]];
+			}
+			return((u_int16_t)(datalen == 160 ? (accum / 160U) : (accum / (unsigned int)datalen)));
+		}
 		u_int64_t accum = 0;
 		for(int i = 0; i < datalen; i++) {
-			accum += abs((int16_t)(codec == PAYLOAD_PCMU ? ULAW((data)[i]) : ALAW((data)[i])));
+			accum += abs_lut[data[i]];
 		}
-		return((u_int16_t)(accum / datalen));
+		return((u_int16_t)(accum / (u_int64_t)datalen));
 	}
 	return(0);
 }

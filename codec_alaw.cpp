@@ -2,8 +2,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include "codec_alaw.h"
+#include "sync.h"
 
 short __alaw[256];
+unsigned short __alaw_abs[256];
+float __alaw_f[256];
+static volatile int __alaw_initialized = 0;
+static volatile int __alaw_init_sync = 0;
 
 static inline short int alaw2linear (unsigned char alaw)
 {
@@ -20,11 +25,22 @@ static inline short int alaw2linear (unsigned char alaw)
 
 void alaw_init(void)
 {
-        int i;
-        /*
-         *  Set up a-law conversion table
-         */
-        for(i = 0;i < 256;i++) {
-		__alaw[i] = alaw2linear(i);
-	}
+        if (VM_ATOMIC_LOAD_ACQUIRE(__alaw_initialized)) {
+                return;
+        }
+        __SYNC_LOCK(__alaw_init_sync);
+        if (!__alaw_initialized) {
+                int i;
+                /*
+                 *  Set up a-law conversion table
+                 */
+                for(i = 0;i < 256;i++) {
+                        short v = alaw2linear(i);
+                        __alaw[i] = v;
+                        __alaw_abs[i] = (unsigned short)(v < 0 ? -v : v);
+                        __alaw_f[i] = (float)v;
+                }
+                VM_ATOMIC_STORE_RELEASE(__alaw_initialized, 1);
+        }
+        __SYNC_UNLOCK(__alaw_init_sync);
 }

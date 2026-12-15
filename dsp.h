@@ -127,7 +127,7 @@ enum gsamp_thresh {
 	THRESH_RING2ANSWER = 300	/*!< Timeout from start of ring to answer (about 6600 ms) */
 };
 
-#define	MAX_DTMF_DIGITS		128
+#define	MAX_DTMF_DIGITS		16
 
 /* Basic DTMF (AT&T) specs:
  *
@@ -204,10 +204,9 @@ enum gsamp_thresh {
 #define DEF_DTMF_MISSES_TO_END	3
 
 typedef struct {
-	int v2;
-	int v3;
-	int chunky;
-	int fac;
+	float v2;
+	float v3;
+	float fac;
 } goertzel_state_t;
 
 typedef struct {
@@ -231,29 +230,35 @@ typedef struct
 	int hit_count;		/* How many successive blocks we consider tone present */
 	int nohit_count;
 	int lhit;		/* Indicates if the last processed block was a hit */
+	bool zero_state;	/* True when Goertzel state (v2, v3) is zero */
 
 } tone_detect_state_t;
 
 typedef struct
 {
-	goertzel_state_t row_out[4];
-	goertzel_state_t col_out[4];
+	float v2[8];		/* row[0..3], col[0..3] */
+	float v3[8];
+	float fac[8];
+	float energy;
 	int hits;			/* How many successive hits we have seen already */
 	int misses;			/* How many successive misses we have seen already */
 	int lasthit;
 	int current_hit;
-	float energy;
 	int current_sample;
 	int mute_samples;
+	bool zero_state;
 } dtmf_detect_state_t;
 
 typedef struct
 {
-	goertzel_state_t tone_out[6];
+	float v2[8];		/* 6 MF tones + 2 padding lanes for SIMD */
+	float v3[8];
+	float fac[8];
 	int current_hit;
 	int hits[5];
 	int current_sample;
 	int mute_samples;
+	bool zero_state;
 } mf_detect_state_t;
 
 typedef struct
@@ -296,42 +301,51 @@ typedef struct {
 */
 
 struct dsp {
-	//struct frame f;
+	/* Hot control, silence, energy, and MOS silence-loss state */
+	int features;
 	int threshold;
 	int totalsilence;
 	int totalnoise;
-	int features;
-	int ringtimeout;
-	int busymaybe;
-	int busycount;
-	struct dsp_busy_pattern busy_cadence;
-	int historicnoise[DSP_HISTORY];
-	int historicsilence[DSP_HISTORY];
-	goertzel_state_t freqs[10];
+	unsigned int sample_rate;
+	int codec;
+	unsigned int counter;
+	unsigned int loss;
+	unsigned int received;
+	bool last_zero;
+	bool gzero;		/* True when call-progress Goertzel state is all zero */
+	/* Hot call-progress state */
 	int freqcount;
 	int gsamps;
 	enum gsamp_size gsamp_size;
 	enum prog_mode progmode;
 	int tstate;
 	int tcount;
+	int ringtimeout;
+	float genergy;
+	/* Mode flags */
 	int digitmode;
 	int faxmode;
 	int dtmf_began;
 	int display_inband_dtmf_warning;
-	float genergy;
 	int mute_fragments;
-	unsigned int sample_rate;
-	fragment_t mute_data[5];
-	digit_detect_state_t digit_state;
-	tone_detect_state_t cng_tone_state;
-	tone_detect_state_t ced_tone_state;
-	unsigned int counter;
-	bool last_zero;
-	unsigned int loss;
+	/* MOS silence-loss histograms */
 	unsigned short int loss_hist[32];
 	unsigned short int last_interval_loss_hist[32];
-	unsigned int received;
-	int codec;
+	/* Call-progress Goertzel SoA state (up to 10 freqs, padded to 12 for SIMD) */
+	float freqs_v2[12];
+	float freqs_v3[12];
+	float freqs_fac[12];
+	/* Tone & digit detectors */
+	tone_detect_state_t cng_tone_state;
+	tone_detect_state_t ced_tone_state;
+	digit_detect_state_t digit_state;
+	/* Cold busy-detect & mute state */
+	int busymaybe;
+	int busycount;
+	struct dsp_busy_pattern busy_cadence;
+	int historicnoise[DSP_HISTORY];
+	int historicsilence[DSP_HISTORY];
+	fragment_t mute_data[5];
 };
 
 enum threshold {
@@ -373,7 +387,7 @@ void dsp_set_busy_count(struct dsp *dsp, int cadences);
 void dsp_set_busy_pattern(struct dsp *dsp, const struct dsp_busy_pattern *cadence);
 
 /*! \brief Scans for progress indication in audio */
-int dsp_call_progress(struct dsp *dsp, struct frame *inf);
+int dsp_call_progress(struct dsp *dsp, short *data, int samples);
 
 /*! \brief Set zone for doing progress detection */
 int dsp_set_call_progress_zone(struct dsp *dsp, char *zone);
@@ -382,6 +396,9 @@ int dsp_set_call_progress_zone(struct dsp *dsp, char *zone);
    busies, and call progress, all dependent upon which features are enabled */
 int dsp_process(struct dsp *dsp, short *data, int len, char *event_digit, int *event_len, int *silence, int *totalsilence, int *totalnoise, int *res_call_progress, u_int16_t *energylevel);
 
+/*! \brief Direct G.711 (PCMU/PCMA) variant of dsp_process avoiding PCM16 decode */
+int dsp_process_g711(struct dsp *dsp, const unsigned char *payload, int len, int codec, char *event_digit, int *event_len, int *silence, int *totalsilence, int *totalnoise, int *res_call_progress, u_int16_t *energylevel);
+
 /*! \brief Return non-zero if this is silence.  Updates "totalsilence" with the total
    number of seconds of silence  */
 int dsp_silence(struct dsp *dsp, short *data, int len, int *totalsilence);
@@ -389,7 +406,7 @@ int dsp_silence(struct dsp *dsp, short *data, int len, int *totalsilence);
 /*! \brief Return non-zero if this is silence.  Updates "totalsilence" with the total
    number of seconds of silence. Returns the average energy of the samples in the frame
    in frames_energy variable. */
-int dsp_silence_with_energy(struct dsp *dsp, short *data, int len, int *totalsilence, int *frames_energy);
+int dsp_silence_with_energy(struct dsp *dsp, short *data, int len, int *totalsilence, u_int16_t *frames_energy);
 
 /*!
  * \brief Return non-zero if this is noise.  Updates "totalnoise" with the total
