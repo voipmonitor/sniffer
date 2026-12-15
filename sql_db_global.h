@@ -247,7 +247,6 @@ bool isTypeDb(const char *typeDb, const char *checkSqlDriver = NULL, const char 
 
 void fillEscTables();
 string _sqlEscapeString(const char *inputString, int length, const char *typeDb, bool checkUtf = false);
-void _sqlEscapeString(const char *inputStr, int length, char *outputStr, const char *typeDb, bool checkUtf = false);
 
 inline bool checkNeedEscape(const char *inputStr, int length) {
 	for(int i = 0; i < length; i++) {

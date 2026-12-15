@@ -922,48 +922,6 @@ string _sqlEscapeString(const char *inputStr, int length, const char *typeDb, bo
 	return(rsltString);
 }
 
-void _sqlEscapeString(const char *inputStr, int length, char *outputStr, const char *typeDb, bool checkUtf) {
-	bool mysql = false;
-	unsigned char (*escTable)[2] = NULL;
-	if(!typeDb || isTypeDb("mysql", typeDb)) {
-		mysql = true;
-		escTable = escTableMysql;
-	} else if(isTypeDb("odbc", typeDb)) {
-		escTable = escTableOdbc;
-	}
-	if(!length) {
-		length = strlen(inputStr);
-	}
-	if(!escTable) {
-		strncpy(outputStr, inputStr, length);
-		outputStr[length] = 0;
-		return;
-	}
-	unsigned posOutputString = 0;
-	for(int posInputString = 0; posInputString < length; posInputString++) {
-		if(escTable[(unsigned char)inputStr[posInputString]][0]) {
-			if(mysql) {
-				if(escTable[(unsigned char)inputStr[posInputString]][1]) {
-					outputStr[posOutputString++] = '\\';
-					outputStr[posOutputString++] = (char)escTable[(unsigned char)inputStr[posInputString]][1];
-				}
-			} else {
-				if(escTable[(unsigned char)inputStr[posInputString]][1] == 2) {
-					outputStr[posOutputString++] = inputStr[posInputString];
-					outputStr[posOutputString++] = inputStr[posInputString];
-				}
-			}
-		} else {
-			outputStr[posOutputString++] = inputStr[posInputString];
-		}
-	}
-	outputStr[posOutputString] = 0;
-	extern cUtfConverter utfConverter;
-	if(checkUtf && !utfConverter.check(outputStr)) {
-		utfConverter._remove_no_ascii(outputStr);
-	}
-}
-
 string _sqlUnescapeString(const char *inputStr, int length) {
 	string rslt;
 	rslt.reserve(length);
