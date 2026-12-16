@@ -127,6 +127,7 @@ extern int opt_ss7timeout_rel;
 extern int opt_ss7timeout;
 extern unsigned opt_max_sip_packets_in_call;
 extern unsigned opt_max_invite_packets_in_call;
+extern unsigned opt_dtmf_max_in_call;
 extern unsigned int gthread_num;
 extern volatile int num_threads_active;
 extern int opt_printinsertid;
@@ -15149,7 +15150,7 @@ Call::handle_dtmf(char dtmf, double dtmf_time, vmIP saddr, vmIP daddr, s_dtmf::e
  
 	__SYNC_LOCK_USLEEP(this->dtmf.sync, 50);
 
-	if(enable_save_dtmf_db) {
+	if(enable_save_dtmf_db && (!opt_dtmf_max_in_call || this->dtmf.history.size() < opt_dtmf_max_in_call)) {
 		s_dtmf q;
 		q.dtmf = dtmf;
 		q.ts = dtmf_time - TIME_US_TO_SF(first_packet_time_us);

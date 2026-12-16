@@ -1259,6 +1259,9 @@ private:
 		void lock() {
 			__SYNC_LOCK_USLEEP(_sync, 10);
 		}
+		bool trylock() {
+			return(!__SYNC_TEST_LOCK(_sync));
+		}
 		void unlock() {
 			__SYNC_UNLOCK(_sync);
 		}
@@ -1287,7 +1290,7 @@ private:
 		bool enable;
 		bool enable_charts;
 		bool enable_charts_remote;
-		bool terminate;
+		volatile bool terminate;
 		string directory;
 		int period;
 		bool inotify;

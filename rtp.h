@@ -1256,6 +1256,8 @@ friend class RTPsecure;
 #endif // EXPERIMENTAL_LITE_RTP_MOD
 
 
+class SqlDb;
+
 class RTPstat {
 	typedef struct {
 		uint32_t 	time;		// seconds since unix epoch of the last update 
@@ -1275,20 +1277,30 @@ class RTPstat {
 public:
 	RTPstat() {
 		lasttime1 = lasttime2 = 0;
-		pthread_mutex_init(&mlock, NULL);
+		_sync = 0;
+		_sync_flush = 0;
 		mod = 10;
 		maps[0] = &saddr_map[0];
 		maps[1] = &saddr_map[1];
+		sqlDb = NULL;
+		counterSqlStore = 0;
 	}
 	~RTPstat() {
-		pthread_mutex_destroy(&mlock);
+		deleteSqlDb();
 	}
 	void lock() {
-		pthread_mutex_lock(&mlock);
+		__SYNC_LOCK(_sync);
 	}
 	void unlock() {
-		pthread_mutex_unlock(&mlock);
+		__SYNC_UNLOCK(_sync);
 	}
+	void flush_lock() {
+		__SYNC_LOCK_USLEEP(_sync_flush, 10);
+	}
+	void flush_unlock() {
+		__SYNC_UNLOCK(_sync_flush);
+	}
+	void deleteSqlDb();
 	void update(vmIP saddr, uint32_t time, uint8_t mosf1, uint8_t mosf2, uint8_t mosAD, uint16_t jitter, double loss);
 	void flush_and_clean(map<vmIP, node_t> *map, bool needLock = true);
 	void flush();
@@ -1297,7 +1309,10 @@ private:
 	map<vmIP, node_t> saddr_map[2];
 	map<vmIP, node_t> *maps[2];
 	int mod;
-	pthread_mutex_t mlock;
+	volatile int _sync;
+	volatile int _sync_flush;
+	SqlDb *sqlDb;
+	unsigned int counterSqlStore;
 	uint32_t lasttime1;
 	uint32_t lasttime2;
 };

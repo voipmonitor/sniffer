@@ -504,7 +504,7 @@ unsigned int opt_push_batch_limit_ms = 100;
 unsigned int opt_push_batch_limit_for_traffic_lt_mb_s = 0;
 bool use_push_batch_limit_ms = true;
 unsigned int opt_batch_length_sip_high_traffic = 5000;
-unsigned int opt_batch_length_rtp_high_traffic = 40000;
+unsigned int opt_batch_length_rtp_high_traffic = 5000;
 bool batch_length_high_traffic_need = false;
 int opt_use_sem_sync = 0;
 int opt_use_pcap_queue_sem_sync = 0;
@@ -1379,6 +1379,8 @@ vector<vmIPmask> webrtcnet;
 bool opt_sip_only_tcp = false;
 unsigned opt_max_sip_packets_in_call = 20000;
 unsigned opt_max_invite_packets_in_call = 10000;
+unsigned opt_sip_history_max_in_call = 1000;
+unsigned opt_dtmf_max_in_call = 1000;
 int opt_enable_semicolon_in_number = false;
 bool opt_response_time_from_first_invite = false;
 bool opt_redirect_publish_to_call = true;
@@ -7552,6 +7554,7 @@ void cConfig::addConfigItems() {
 				addConfigItem(new FILE_LINE(42288) cConfigItem_yesno("save_sip_responses", &opt_cdr_sipresp));
 				addConfigItem((new FILE_LINE(42289) cConfigItem_string("save_sip_history", &opt_save_sip_history))
 					->addStringItems("invite|bye|cancel|register|message|info|subscribe|options|notify|ack|prack|publish|refer|update|REQUESTS|RESPONSES|ALL"));
+				addConfigItem(new FILE_LINE(0) cConfigItem_integer("sip_history_max_in_call", &opt_sip_history_max_in_call));
 				addConfigItem(new FILE_LINE(0) cConfigItem_yesno("active_call_info", &opt_active_call_info));
 				addConfigItem(new FILE_LINE(0) cConfigItem_yesno("disable_sdp_multiplication_warning", &opt_disable_sdp_multiplication_warning));
 				addConfigItem(new FILE_LINE(0) cConfigItem_yesno("enable_content_type_application_csta_xml", &opt_enable_content_type_application_csta_xml));
@@ -7671,6 +7674,9 @@ void cConfig::addConfigItems() {
 			addConfigItem(new FILE_LINE(42310) cConfigItem_yesno("rtp-firstleg", &opt_rtp_firstleg));
 			addConfigItem(new FILE_LINE(42311) cConfigItem_yesno("saverfc2833", &opt_saverfc2833));
 			addConfigItem(new FILE_LINE(42312) cConfigItem_yesno("dtmf2db", &opt_dbdtmf));
+				advanced();
+				addConfigItem(new FILE_LINE(0) cConfigItem_integer("dtmf_max_in_call", &opt_dtmf_max_in_call));
+			normal();
 			addConfigItem(new FILE_LINE(42312) cConfigItem_yesno("dtmf2pcap", &opt_pcapdtmf));
 			addConfigItem(new FILE_LINE(42313) cConfigItem_yesno("inbanddtmf", &opt_inbanddtmf));
 			addConfigItem(new FILE_LINE(42314) cConfigItem_integer("silencethreshold", &opt_silencethreshold));
@@ -10045,7 +10051,7 @@ void set_context_config() {
 			opt_preprocess_packets_qring_item_length = default_preprocess_packets_qring_item_length;
 		}
 		if(!CONFIG.isSet("process_rtp_packets_qring_length")) {
-			opt_process_rtp_packets_qring_length = 4;
+			opt_process_rtp_packets_qring_length = opt_t2_boost == 2 ? 8 : 4;
 		}
 		if(!CONFIG.isSet("process_rtp_packets_qring_item_length")) {
 			opt_process_rtp_packets_qring_item_length = default_preprocess_packets_qring_item_length;

@@ -594,6 +594,7 @@ extern bool opt_ssl_dtls_queue_keep;
 extern int opt_ssl_dtls_handshake_safe;
 extern unsigned opt_max_sip_packets_in_call;
 extern unsigned opt_max_invite_packets_in_call;
+extern unsigned opt_sip_history_max_in_call;
 extern int opt_enable_semicolon_in_number;
 extern bool opt_redirect_publish_to_call;
 extern bool opt_keep_final_last_sip_response;
@@ -7218,7 +7219,7 @@ endsip:
 			   (_lastSIPresponse && _lastSIPresponse[0]) ||
 			   _lastSIPresponseNum) {
 				c_branch->sip_resp_hist_lock();
-				if(c_branch->SIPhistory.size() < 1000) {
+				if(!opt_sip_history_max_in_call || c_branch->SIPhistory.size() < opt_sip_history_max_in_call) {
 					c_branch->SIPhistory.push_back(Call::sSipHistory(
 						packet_time_us,
 						_request,

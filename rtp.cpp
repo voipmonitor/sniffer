@@ -3826,9 +3826,21 @@ int calculate_mos_fromrtp(RTP *rtp, int jittertype, int lastinterval) {
 }       
 
 void
+RTPstat::deleteSqlDb() {
+	if(sqlDb) {
+		delete sqlDb;
+		sqlDb = NULL;
+	}
+}
+
+void
 RTPstat::update(vmIP saddr, uint32_t time, uint8_t mosf1, uint8_t mosf2, uint8_t mosAD, uint16_t jitter, double loss) {
 
 	uint32_t curtime = time / mod;
+	map<vmIP, node_t> flush_map;
+	bool do_flush = false;
+
+	lock();
 
 	if(lasttime1 == 0) {
 		lasttime1 = curtime;
@@ -3837,10 +3849,9 @@ RTPstat::update(vmIP saddr, uint32_t time, uint8_t mosf1, uint8_t mosf2, uint8_t
 
 	if(curtime < lasttime1) {
 		// update time is too old - discard
+		unlock();
 		return;
 	}
-	
-	lock();
 	
 	map<vmIP, node_t> *cmap;
 	if(curtime < lasttime2) {
@@ -3853,7 +3864,8 @@ RTPstat::update(vmIP saddr, uint32_t time, uint8_t mosf1, uint8_t mosf2, uint8_t
 		// update time is new - shift maps left and flush the left one 
 		lasttime1 = lasttime2;
 		lasttime2 = curtime;
-		flush_and_clean(maps[0], false);
+		flush_map.swap(*maps[0]);
+		do_flush = !flush_map.empty();
 		// swap maps 
 		map<vmIP, node_t> *saddr_map_tmp =maps[0];
 		maps[0] = maps[1];
@@ -3891,7 +3903,7 @@ RTPstat::update(vmIP saddr, uint32_t time, uint8_t mosf1, uint8_t mosf2, uint8_t
 		if(node->mosf2_min > mosf2) {
 			node->mosf2_min = mosf2;
 		}
-		node->mosf1_avg = ((node->mosf1_avg * node->counter ) + mosf1) / (node->counter + 1);
+		node->mosf2_avg = ((node->mosf2_avg * node->counter ) + mosf2) / (node->counter + 1);
 		if(node->mosAD_min > mosAD) {
 			node->mosAD_min = mosAD;
 		}
@@ -3911,6 +3923,10 @@ RTPstat::update(vmIP saddr, uint32_t time, uint8_t mosf1, uint8_t mosf2, uint8_t
 	}
 
 	unlock();
+
+	if(do_flush) {
+		flush_and_clean(&flush_map, false);
+	}
 }
 
 /*
@@ -3920,16 +3936,27 @@ walk through saddr_map (all RTP source IPs) and store result to the datbase
 */
 void
 RTPstat::flush_and_clean(map<vmIP, node_t> *cmap, bool needLock) {
-	if(needLock) lock();
+	map<vmIP, node_t> local_map;
+	if(needLock) {
+		lock();
+		local_map.swap(*cmap);
+		unlock();
+		cmap = &local_map;
+	}
+	if(cmap->empty()) {
+		return;
+	}
 
 	extern int opt_nocdr;
 	string query_str;
+	unsigned int store_id_2 = 0;
 	if(!opt_nocdr && !sverb.disable_store_rtp_stat) {
 		map<vmIP, node_t>::iterator it;
 
-		if(!sqlDbSaveCall) {
-			sqlDbSaveCall = createSqlObject();
-			sqlDbSaveCall->setEnableSqlStringInContent(true);
+		flush_lock();
+		if(!sqlDb) {
+			sqlDb = createSqlObject();
+			sqlDb->setEnableSqlStringInContent(true);
 		}
 
 		string rtp_stat_table = "rtp_stat";
@@ -3940,8 +3967,7 @@ RTPstat::flush_and_clean(map<vmIP, node_t> *cmap, bool needLock) {
 			// create queries 
 			rtp_stat.add(opt_id_sensor > 0 ? opt_id_sensor : 0, "id_sensor");
 			rtp_stat.add(sqlDateTimeString(node->time), "time");
-			rtp_stat.add(sqlDateTimeString(node->time), "time");
-			rtp_stat.add(it->first, "saddr", false, sqlDbSaveCall, rtp_stat_table.c_str());
+			rtp_stat.add(it->first, "saddr", false, sqlDb, rtp_stat_table.c_str());
 			rtp_stat.add(node->mosf1_min, "mosf1_min");
 			rtp_stat.add((int)(node->mosf1_avg), "mosf1_avg");
 			rtp_stat.add(node->mosf2_min, "mosf2_min");
@@ -3957,29 +3983,28 @@ RTPstat::flush_and_clean(map<vmIP, node_t> *cmap, bool needLock) {
 				rtp_stat_rows.push_back(rtp_stat);
 			} else {
 				query_str += MYSQL_ADD_QUERY_END(MYSQL_MAIN_INSERT_GROUP +
-					     sqlDbSaveCall->insertQuery(rtp_stat_table, rtp_stat, false, false, true));
+					     sqlDb->insertQuery(rtp_stat_table, rtp_stat, false, false, true));
 			}
 		}
 		if(opt_mysql_enable_multiple_rows_insert && rtp_stat_rows.size()) {
 			query_str += MYSQL_ADD_QUERY_END(MYSQL_MAIN_INSERT_GROUP +
-				     sqlDbSaveCall->insertQueryWithLimitMultiInsert(rtp_stat_table, &rtp_stat_rows, opt_mysql_max_multiple_rows_insert, 
+				     sqlDb->insertQueryWithLimitMultiInsert(rtp_stat_table, &rtp_stat_rows, opt_mysql_max_multiple_rows_insert, 
 										    MYSQL_QUERY_END.c_str(), MYSQL_QUERY_END_SUBST.c_str(), false, false, true), false);
 		}
+		store_id_2 = counterSqlStore++;
+		flush_unlock();
 	}
 
 	cmap->clear();
-	if(needLock) unlock();
 
 	//TODO enableBatchIfPossible
 	if(!opt_nocdr && isSqlDriver("mysql") && !query_str.empty()) {
-		static unsigned int counterSqlStore = 0;
 		sqlStore->query_lock(query_str.c_str(),
 				     STORE_PROC_ID_CDR,
 				     opt_mysqlstore_max_threads_cdr > 1 &&
 				     sqlStore->getSize(STORE_PROC_ID_CDR, 0) > 1000 ?
-				      counterSqlStore % opt_mysqlstore_max_threads_cdr :
+				      store_id_2 % opt_mysqlstore_max_threads_cdr :
 				      0);
-		++counterSqlStore;
 	}
 }
 
@@ -3987,6 +4012,9 @@ void
 RTPstat::flush() {
 	flush_and_clean(maps[0]);
 	flush_and_clean(maps[1]);
+	flush_lock();
+	deleteSqlDb();
+	flush_unlock();
 }
 
 

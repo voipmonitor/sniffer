@@ -34,13 +34,23 @@ string cLogBuffer_item::getStr() {
 
 
 void cLogBuffer::apply() {
-	lock();
-	for(unsigned i = 0; i < min(count, (unsigned)(sizeof(items) / sizeof(items[0]))); i++) {
-		syslog(items[i].type, "%s", items[i].getStr().c_str());
+	if(!ATOMIC_LOAD(count)) {
+		return;
 	}
-	if(count > (unsigned)(sizeof(items) / sizeof(items[0]))) {
-		syslog(LOG_NOTICE, "hidden %u logs", (unsigned)(count - sizeof(items) / sizeof(items[0])));
+	cLogBuffer_item local_items[sizeof(items) / sizeof(items[0])];
+	unsigned local_count;
+	lock();
+	local_count = count;
+	unsigned copy_count = min(local_count, (unsigned)(sizeof(items) / sizeof(items[0])));
+	for(unsigned i = 0; i < copy_count; i++) {
+		local_items[i] = items[i];
 	}
 	count = 0;
 	unlock();
+	for(unsigned i = 0; i < copy_count; i++) {
+		syslog(local_items[i].type, "%s", local_items[i].getStr().c_str());
+	}
+	if(local_count > (unsigned)(sizeof(items) / sizeof(items[0]))) {
+		syslog(LOG_NOTICE, "hidden %u logs", (unsigned)(local_count - sizeof(items) / sizeof(items[0])));
+	}
 }

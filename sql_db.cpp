@@ -5023,8 +5023,10 @@ MySqlStore::~MySqlStore() {
 		}
 	}
 	if(qfileConfig.enableAny()) {
+		qfileConfig.terminate = true;
 		if(this->qfilesCheckperiodThread) {
 			pthread_join(this->qfilesCheckperiodThread, NULL);
+			this->qfilesCheckperiodThread = 0;
 		}
 		closeAllQFiles();
 		clearAllQFiles();
@@ -5071,6 +5073,10 @@ void MySqlStore::queryToFilesTerminate() {
 	if(qfileConfig.enableAny()) {
 		qfileConfig.terminate = true;
 		USLEEP(250000);
+		if(this->qfilesCheckperiodThread) {
+			pthread_join(this->qfilesCheckperiodThread, NULL);
+			this->qfilesCheckperiodThread = 0;
+		}
 		closeAllQFiles();
 		clearAllQFiles();
 	}
@@ -5229,6 +5235,14 @@ void MySqlStore::query_to_file(const char *query_str, int id_main) {
 	if(qfileConfig.terminate) {
 		return;
 	}
+	string query = query_str;
+	find_and_replace(query, "__ENDL__", "__endl__");
+	find_and_replace(query, "\n", "__ENDL__");
+	unsigned int query_length = query.length();
+	query.append("\n");
+	char buffIdLength[100];
+	snprintf(buffIdLength, sizeof(buffIdLength), "%i/%u:", id_main, query_length);
+	size_t buffIdLengthLen = strlen(buffIdLength);
 	int idc = !isCloud() ? id_main : 1;
 	QFile *qfile;
 	lock_qfiles();
@@ -5267,14 +5281,7 @@ void MySqlStore::query_to_file(const char *query_str, int id_main) {
 		}
 	}
 	if(qfile->fileZipHandler) {
-		string query = query_str;
-		find_and_replace(query, "__ENDL__", "__endl__");
-		find_and_replace(query, "\n", "__ENDL__");
-		unsigned int query_length = query.length();
-		query.append("\n");
-		char buffIdLength[100];
-		snprintf(buffIdLength, sizeof(buffIdLength), "%i/%u:", id_main, query_length);
-		qfile->fileZipHandler->write(buffIdLength, strlen(buffIdLength));
+		qfile->fileZipHandler->write(buffIdLength, buffIdLengthLen);
 		qfile->fileZipHandler->write((char*)query.c_str(), query.length());
 		u_int64_t actTimeMS = getTimeMS();
 		if(max(qfile->flushAt, qfile->createAt) < actTimeMS - 1000) {
@@ -6310,21 +6317,30 @@ bool MySqlStore::isRedirectStoreId(int id_main) {
 
 void *MySqlStore::threadQFilesCheckPeriod(void *arg) {
 	MySqlStore *me = (MySqlStore*)arg;
-	while(!is_terminating()) {
+	vector<QFile*> qfiles_for_check;
+	while(!is_terminating() && !me->qfileConfig.terminate) {
+		qfiles_for_check.clear();
 		me->lock_qfiles();
+		qfiles_for_check.reserve(me->qfiles.size());
 		for(map<int, QFile*>::iterator iter = me->qfiles.begin(); iter != me->qfiles.end(); iter++) {
-			iter->second->lock();
-			if(iter->second->isOpen() &&
-			   iter->second->isExceedPeriod(me->qfileConfig.period)) {
-				if(sverb.qfiles) {
-					cout << "*** CLOSE FROM THREAD QFilesCheckPeriod " << iter->second->filename
-					     << " - time: " << sqlDateTimeString(time(NULL)) << endl;
-				}
-				iter->second->close();
-			}
-			iter->second->unlock();
+			qfiles_for_check.push_back(iter->second);
 		}
 		me->unlock_qfiles();
+		for(size_t i = 0; i < qfiles_for_check.size(); i++) {
+			QFile *qfile = qfiles_for_check[i];
+			if(!qfile->trylock()) {
+				continue;
+			}
+			if(qfile->isOpen() &&
+			   qfile->isExceedPeriod(me->qfileConfig.period)) {
+				if(sverb.qfiles) {
+					cout << "*** CLOSE FROM THREAD QFilesCheckPeriod " << qfile->filename
+					     << " - time: " << sqlDateTimeString(time(NULL)) << endl;
+				}
+				qfile->close();
+			}
+			qfile->unlock();
+		}
 		USLEEP(250000);
 	}
 	return(NULL);

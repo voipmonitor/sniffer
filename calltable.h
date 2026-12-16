@@ -1555,6 +1555,9 @@ public:
 	int user_data_type;
 	string force_spool_path;
 	char fbasename[MAX_FNAME];
+	// Separate Call's hot CLs (proc/queue/timing) from RTP's hot 0x200..0x308 cache sets
+	// (both Call and RTP are 4 KiB-aligned by tcmalloc)
+	char _cache_set_pad[MAX_FNAME];
 protected:
 	list<u_int64_t> tarPosSip;
 	list<u_int64_t> tarPosRtp;
@@ -2275,21 +2278,8 @@ public:
 		bool hold_status;		//!< hold status var
 	} media __attribute__((aligned(64)));
 
-	/* DTLS context & SRTP key queue */
-	struct s_dtls {
-		void init() {
-			ctx = NULL;
-			exists = false;
-			queue_sync = 0;
-			keys_sync = 0;
-		}
-		cDtls *ctx;
-		bool exists;
-		volatile int queue_sync;
-		volatile int keys_sync;
-		map<d_item<vmIPport>, u_int64_t> queue_move;
-		vector<cDtlsLink::sSrtpKeys*> keys;
-	} dtls;
+	// Keep Call::rtp at 0x540 and Call::branches at 0x8c0 (avoids LLC set conflicts with RTP)
+	char _rtp_cache_set_pad[64];
 
 	/* RTP streams array, inline SSRC/port lookup slots, active cursors and per-packet counters (aligned 64B) */
 	struct s_rtp {
@@ -2392,6 +2382,22 @@ public:
 	// =========================================================================
 	// ZONE 2: COLD substructures (SIP / Audio / DTMF / Lifecycle / CDR)
 	// =========================================================================
+
+	/* DTLS context & SRTP key queue */
+	struct s_dtls {
+		void init() {
+			ctx = NULL;
+			exists = false;
+			queue_sync = 0;
+			keys_sync = 0;
+		}
+		cDtls *ctx;
+		bool exists;
+		volatile int queue_sync;
+		volatile int keys_sync;
+		map<d_item<vmIPport>, u_int64_t> queue_move;
+		vector<cDtlsLink::sSrtpKeys*> keys;
+	} dtls;
 
 	/* Call-ID identity, alternative IDs and monotonic call counter */
 	struct s_id {

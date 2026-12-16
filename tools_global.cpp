@@ -1784,14 +1784,36 @@ string &find_and_replace(string &source, const string find, string replace, unsi
 	if(counter_replace) {
 		*counter_replace = 0;
 	}
- 	size_t j = 0;
-	for ( ; (j = source.find( find, j )) != string::npos ; ) {
-		source.replace( j, find.length(), replace );
-		j += replace.length();
+	if(find.empty()) {
+		return(source);
+	}
+	size_t pos = source.find(find, 0);
+	if(pos == string::npos) {
+		return(source);
+	}
+	if(find.length() == replace.length()) {
+		do {
+			source.replace(pos, find.length(), replace);
+			pos += replace.length();
+			if(counter_replace) {
+				++*counter_replace;
+			}
+		} while((pos = source.find(find, pos)) != string::npos);
+		return(source);
+	}
+	string result;
+	result.reserve(replace.length() > find.length() ? source.length() + (source.length() >> 3) : source.length());
+	size_t last = 0;
+	do {
+		result.append(source, last, pos - last);
+		result.append(replace);
+		last = pos + find.length();
 		if(counter_replace) {
 			++*counter_replace;
 		}
-	}
+	} while((pos = source.find(find, last)) != string::npos);
+	result.append(source, last, source.length() - last);
+	source.swap(result);
 	return(source);
 }
 

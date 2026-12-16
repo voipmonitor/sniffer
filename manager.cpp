@@ -745,6 +745,7 @@ public:
 	};
 public:
 	c_listening_clients() {
+		clients_count = 0;
 		_sync = 0;
 		_sync_map = 0;
 	}
@@ -754,14 +755,25 @@ public:
 			map<string, s_client*>::iterator iter = clients.begin();
 			delete iter->second;
 			clients.erase(iter++);
+			__SYNC_DEC(clients_count);
 		}
 		unlock_map();
+	}
+	bool empty() {
+		return(ATOMIC_LOAD(clients_count) == 0);
 	}
 	s_client *add(const char *id, Call *call) {
 		s_client *client = new FILE_LINE(13001) s_client(id, call);
 		string cid = string(id) + '/' + intToString((long long)call);
 		lock_map();
-		clients[cid] = client;
+		map<string, s_client*>::iterator iter = clients.find(cid);
+		if(iter != clients.end()) {
+			delete iter->second;
+			iter->second = client;
+		} else {
+			clients[cid] = client;
+			__SYNC_INC(clients_count);
+		}
 		unlock_map();
 		return(client);
 	}
@@ -784,6 +796,7 @@ public:
 		if(iter != clients.end()) {
 			delete iter->second;
 			clients.erase(iter);
+			__SYNC_DEC(clients_count);
 		}
 		unlock_map();
 	}
@@ -797,6 +810,7 @@ public:
 			if(iter->second->last_activity_time < actTime - 10) {
 				delete iter->second;
 				clients.erase(iter++);
+				__SYNC_DEC(clients_count);
 			} else {
 				iter++;
 			}
@@ -839,6 +853,7 @@ public:
 	}
 private:
 	map<string, s_client*> clients;
+	volatile int clients_count;
 	volatile int _sync;
 	volatile int _sync_map;
 } listening_clients;
@@ -867,6 +882,7 @@ public:
 		volatile bool stop;
 	};
 	c_listening_workers() {
+		workers_count = 0;
 		_sync = 0;
 		_sync_map = 0;
 	}
@@ -876,13 +892,24 @@ public:
 			map<Call*, s_worker*>::iterator iter = workers.begin();
 			delete iter->second;
 			workers.erase(iter++);
+			__SYNC_DEC(workers_count);
 		}
 		unlock_map();
+	}
+	bool empty() {
+		return(ATOMIC_LOAD(workers_count) == 0);
 	}
 	s_worker *add(Call *call) {
 		s_worker *worker = new FILE_LINE(13003) s_worker(call);
 		lock_map();
-		workers[call] = worker;
+		map<Call*, s_worker*>::iterator iter = workers.find(call);
+		if(iter != workers.end()) {
+			delete iter->second;
+			iter->second = worker;
+		} else {
+			workers[call] = worker;
+			__SYNC_INC(workers_count);
+		}
 		unlock_map();
 		return(worker);
 	}
@@ -908,8 +935,22 @@ public:
 			iter->second->call->disableListeningBuffers();
 			delete iter->second;
 			workers.erase(iter);
+			__SYNC_DEC(workers_count);
 		}
 		unlock_map();
+	}
+	s_worker *detach(Call *call) {
+		s_worker *worker = NULL;
+		lock_map();
+		map<Call*, s_worker*>::iterator iter = workers.find(call);
+		if(iter != workers.end()) {
+			worker = iter->second;
+			stop(worker);
+			workers.erase(iter);
+			__SYNC_DEC(workers_count);
+		}
+		unlock_map();
+		return(worker);
 	}
 	void remove(s_worker *worker) {
 		remove(worker->call);
@@ -931,14 +972,12 @@ public:
 		for(map<Call*, s_worker*>::iterator iter = workers.begin(); iter != workers.end(); ) {
 			if(!listening_clients.exists(iter->second->call)) {
 				stop(iter->second);
-				while(iter->second->running) {
-					USLEEP(100);
-				}
 			}
 			if(!iter->second->running) {
 				iter->second->call->disableListeningBuffers();
 				delete iter->second;
 				workers.erase(iter++);
+				__SYNC_DEC(workers_count);
 			} else {
 				iter++;
 			}
@@ -958,6 +997,7 @@ public:
 	}
 private:
 	map<Call*, s_worker*> workers;
+	volatile int workers_count;
 	volatile int _sync;
 	volatile int _sync_map;
 } listening_workers;
@@ -1004,7 +1044,7 @@ void* c_listening_workers::worker_thread_function(void *arguments) {
 	unsigned int period_samples = 8000 * period_msec / 1000;
 	u_char *spybufferchunk = new FILE_LINE(13004) u_char[period_samples * 2];
 	u_int32_t len1, len2;
-	short int r1, r2;
+	short int r1 = 0, r2 = 0;
 	char *s16char;
 	
         while(call->audio.listening_worker_run && !worker->stop) {
@@ -1015,11 +1055,13 @@ void* c_listening_workers::worker_thread_function(void *arguments) {
 		}
 		*/
 	 
-		prev_process_time_us = end_time_us - begin_time_us;
-
-		tvwait.tv_sec = 0;
-		tvwait.tv_usec = 1000 * period_msec - prev_process_time_us;
-		select(0, NULL, NULL, NULL, &tvwait);
+		prev_process_time_us = end_time_us > begin_time_us ? end_time_us - begin_time_us : 0;
+		unsigned int period_usec = 1000 * period_msec;
+		if(prev_process_time_us < period_usec) {
+			tvwait.tv_sec = 0;
+			tvwait.tv_usec = period_usec - prev_process_time_us;
+			select(0, NULL, NULL, NULL, &tvwait);
+		}
 
 		begin_time_us = getTimeUS();
 		
@@ -1047,13 +1089,19 @@ void* c_listening_workers::worker_thread_function(void *arguments) {
 					case 8:
 						r1 = ALAW(read1[i]);
 						break;
+					default:
+						r1 = 0;
+						break;
 					}
-					switch(call->media.codec_caller) {
+					switch(call->media.codec_called) {
 					case 0:
 						r2 = ULAW(read2[i]);
 						break;
 					case 8:
 						r2 = ALAW(read2[i]);
+						break;
+					default:
+						r2 = 0;
 						break;
 					}
 					s16char = (char *)&r1;
@@ -1070,12 +1118,15 @@ void* c_listening_workers::worker_thread_function(void *arguments) {
 				len2 = period_samples;
 				unsigned char *read2 = call->audio.buffer_data[1].audiobuffer->pop(&len2);
 				for(unsigned int i = 0; i < len2; i++) {
-					switch(call->media.codec_caller) {
+					switch(call->media.codec_called) {
 					case 0:
 						r2 = ULAW(read2[i]);
 						break;
 					case 8:
 						r2 = ALAW(read2[i]);
+						break;
+					default:
+						r2 = 0;
 						break;
 					}
 					if(sverb.call_listening) {
@@ -1096,6 +1147,9 @@ void* c_listening_workers::worker_thread_function(void *arguments) {
 						break;
 					case 8:
 						r1 = ALAW(read1[i]);
+						break;
+					default:
+						r1 = 0;
 						break;
 					}
 					if(sverb.call_listening) {
@@ -1150,6 +1204,9 @@ void listening_master_unlock() {
 }
 
 void listening_cleanup() {
+	if(listening_clients.empty() && listening_workers.empty()) {
+		return;
+	}
 	listening_master_lock();
 	listening_clients.cleanup();
 	listening_workers.cleanup();
@@ -1157,9 +1214,19 @@ void listening_cleanup() {
 }
 
 void listening_remove_worker(Call *call) {
+	if(listening_workers.empty()) {
+		return;
+	}
 	listening_master_lock();
-	listening_workers.remove(call);
+	c_listening_workers::s_worker *worker = listening_workers.detach(call);
 	listening_master_unlock();
+	if(worker) {
+		while(worker->running) {
+			USLEEP(100);
+		}
+		worker->call->disableListeningBuffers();
+		delete worker;
+	}
 }
 
 void try_ip_mask(vmIP &addr, vmIP &mask, string &ipstr) {
@@ -3943,10 +4010,9 @@ int Mgmt_listen_stop(Mgmt_params *params) {
 	c_listening_workers::s_worker *l_worker = listening_workers.get((Call*)callreference);
 	if(l_worker && !listening_clients.exists(l_worker->call)) {
 		listening_workers.stop(l_worker);
-		while(l_worker->running) {
-			USLEEP(100);
+		if(!l_worker->running) {
+			listening_workers.remove(l_worker);
 		}
-		listening_workers.remove(l_worker);
 	}
 	listening_master_unlock();
 	return(0);
@@ -3972,30 +4038,53 @@ int Mgmt_listen(Mgmt_params *params) {
 			listen_id[0] = 0;
 			sscanf(params->buf, "listen %llx %19s", &callreference, listen_id);
 		}
-		listening_master_lock();
-		Call *call = calltable->find_by_reference(callreference, false);
-		if(call) {
-			bool newWorker = false;
-			string rslt_str = "success";
-			c_listening_workers::s_worker *l_worker = listening_workers.get(call);
-			if(l_worker) {
-				rslt_str = "call already listening";
+		string rslt_str;
+		for(int retry = 0; retry < 500; retry++) {
+			bool retry_wait = false;
+			listening_master_lock();
+			Call *call = calltable->find_by_reference(callreference, false);
+			if(call) {
+				bool newWorker = false;
+				c_listening_workers::s_worker *l_worker = listening_workers.get(call);
+				if(l_worker && l_worker->stop) {
+					if(!l_worker->running) {
+						listening_workers.remove(l_worker);
+						l_worker = NULL;
+					} else {
+						retry_wait = true;
+					}
+				}
+				if(!retry_wait) {
+					rslt_str = "success";
+					if(l_worker) {
+						rslt_str = "call already listening";
+					} else {
+						l_worker = listening_workers.add(call);
+						listening_workers.run(l_worker);
+						newWorker = true;
+					}
+					c_listening_clients::s_client *l_client = listening_clients.add(listen_id, call);
+					if(!newWorker) {
+						l_client->spybuffer_start_pos = l_worker->spybuffer->size_all_with_freed_pos();
+					}
+				}
 			} else {
-				l_worker = listening_workers.add(call);
-				listening_workers.run(l_worker);
-				newWorker = true;
+				error = "call not found";
 			}
-			c_listening_clients::s_client *l_client = listening_clients.add(listen_id, call);
-			if(!newWorker) {
-				l_client->spybuffer_start_pos = l_worker->spybuffer->size_all_with_freed_pos();
+			listening_master_unlock();
+			if(!retry_wait) {
+				break;
 			}
+			USLEEP(1000);
+		}
+		if(rslt_str.empty() && error.empty()) {
+			error = "worker is stopping";
+		}
+		if(!rslt_str.empty()) {
 			if(params->sendString(&rslt_str) == -1) {
 				rslt = -1;
 			}
-		} else {
-			error = "call not found";
 		}
-		listening_master_unlock();
 	} else {
 		error = "liveaudio is disabled";
 	}
@@ -4026,6 +4115,8 @@ int Mgmt_readaudio(Mgmt_params *params) {
 		listen_id[0] = 0;
 		sscanf(params->buf, "readaudio %llx %19s", &callreference, listen_id);
 	}
+	u_char *buff = NULL;
+	u_int32_t bsize = 0;
 	listening_master_lock();
 	Call *call = calltable->find_by_reference(callreference, false);
 	if(call) {
@@ -4033,11 +4124,10 @@ int Mgmt_readaudio(Mgmt_params *params) {
 		if(l_worker) {
 			c_listening_clients::s_client *l_client = listening_clients.get(listen_id, call);
 			if(l_client) {
-				u_int32_t bsize = 0;
 				u_int32_t from_pos = max(l_client->spybuffer_start_pos, l_client->spybuffer_last_send_pos);
 				//cout << "pos: " << from_pos << " / " << l_worker->spybuffer->size_all_with_freed_pos() << endl;
 				l_worker->spybuffer->lock_master();
-				u_char *buff = l_worker->spybuffer->get_from_pos(&bsize, from_pos);
+				buff = l_worker->spybuffer->get_from_pos(&bsize, from_pos);
 				if(buff) {
 					//cout << "bsize: " << bsize << endl;
 					l_client->spybuffer_last_send_pos = from_pos + bsize;
@@ -4046,10 +4136,6 @@ int Mgmt_readaudio(Mgmt_params *params) {
 						l_worker->spybuffer->free_pos(min_use_spybuffer_sample);
 					}
 					l_worker->spybuffer->unlock_master();
-					if(params->sendString((char*)buff, bsize) == -1) {
-						rslt = -1;
-					}
-					delete [] buff;
 				} else {
 					l_worker->spybuffer->unlock_master();
 					information = "wait for data";
@@ -4065,6 +4151,12 @@ int Mgmt_readaudio(Mgmt_params *params) {
 		error = "call not found";
 	}
 	listening_master_unlock();
+	if(buff) {
+		if(params->sendString((char*)buff, bsize) == -1) {
+			rslt = -1;
+		}
+		delete [] buff;
+	}
 	if(!error.empty() || !information.empty()) {
 		string data = !error.empty() ?
 			"error: " + error :
@@ -4106,6 +4198,7 @@ int Mgmt_active_call_info(Mgmt_params *params) {
 		sscanf(callreference_str.c_str(), "%llx", &callreference);
 	}
 	params->zip = zip;
+	string json_rslt;
 	calltable->lock_calls_listMAP();
 	Call *call = calltable->find_by_reference(callreference, false);
 	if(call) {
@@ -4120,14 +4213,16 @@ int Mgmt_active_call_info(Mgmt_params *params) {
 		}
 		string rtp_streams = call->get_rtp_streams_info_json();
 		json_export.addJson("rtp_streams", rtp_streams);
-		string json_rslt = json_export.getJson();
-		if(params->sendString(&json_rslt) == -1) {
-			rslt = -1;
-		}
+		json_rslt = json_export.getJson();
 	} else {
 		error = "call not found";
 	}
 	calltable->unlock_calls_listMAP();
+	if(!json_rslt.empty()) {
+		if(params->sendString(&json_rslt) == -1) {
+			rslt = -1;
+		}
+	}
 	if(!error.empty()) {
 		if(params->sendString(&error) == -1) {
 			rslt = -1;
