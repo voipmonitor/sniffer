@@ -1543,7 +1543,7 @@ Call *handle_skinny2(pcap_pkthdr *header, const u_char *packet, vmIP saddr, vmPo
 			c_branch->lastSIPresponse = "CONNECTED";
 			c_branch->lastSIPresponseNum = 200;
 			if(!call->timing.connect_time_us) {
-				call->timing.connect_time_us = getTimeUS(header);
+				call->set_connect_time_us(getTimeUS(header));
 			}
 			if(call->timing.destroy_call_at) {
 				call->timing.destroy_call_at = 0;

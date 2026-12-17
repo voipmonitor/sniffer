@@ -13,6 +13,12 @@
 
 #include <queue>
 #include <map>
+#if __cplusplus >= 201103L
+#include <unordered_map>
+#endif
+#if __cplusplus >= 202002L
+#include <string_view>
+#endif
 #include <list>
 #include <set>
 #include <deque>
@@ -2105,6 +2111,8 @@ public:
 			rtp_fragmented = false;
 			use_rtcp_mux = false;
 			has_listening_audio = false;
+			is_connected = false;
+			has_multibranch = false;
 			#if CALL_DEBUG_RTP
 			debug_rtp = false;
 			#endif
@@ -2126,6 +2134,8 @@ public:
 		bool rtp_fragmented;
 		bool use_rtcp_mux;
 		volatile bool has_listening_audio;
+		volatile bool is_connected;
+		volatile bool has_multibranch;
 		#if CALL_DEBUG_RTP
 		volatile int8_t debug_rtp;
 		#endif
@@ -2203,7 +2213,7 @@ private:
 	} srtp __attribute__((aligned(64)));
 
 public:
-	/* PCAP / graph save bitfields (1B, rtp_graph written per RTP packet when saving graph) */
+	/* PCAP / graph save flags (5B, separate bytes avoid cross-thread bitfield RMW races) */
 	struct s_save_flags {
 		void init() {
 			sip_pcap = false;
@@ -2212,11 +2222,11 @@ public:
 			rtcp_pcap = false;
 			rtp_graph = false;
 		}
-		bool sip_pcap : 1;
-		bool rtp_pcap : 1;
-		bool rtp_payload_pcap : 1;
-		bool rtcp_pcap : 1;
-		bool rtp_graph : 1;
+		bool sip_pcap;
+		bool rtp_pcap;
+		bool rtp_payload_pcap;
+		bool rtcp_pcap;
+		bool rtp_graph;
 	} save_flags;
 
 	/* Fax / UDPTL detection flags (8B, checked in _read_rtp on non-RTP packets) */
@@ -2706,9 +2716,9 @@ private:
 		 rtp(PcapDumper::rtp, call),
 		 error(0) {
 		}
-		PcapDumper all;
-		PcapDumper sip;
-		PcapDumper rtp;
+		PcapDumper all __attribute__((aligned(64)));
+		PcapDumper sip __attribute__((aligned(64)));
+		PcapDumper rtp __attribute__((aligned(64)));
 		int error;
 		map<sStreamId, sUdptlDumper*> udptl;
 	} pcap_dump;
@@ -3449,7 +3459,7 @@ public:
 			return(true);
 		}
 		bool rslt = false;
-		if(branches.next.size()) {
+		if(is_multibranch()) {
 			branches_lock();
 			for(unsigned i = 0; i < branches.next.size(); i++) {
 				if(branches.next[i]->seenRES18X || branches.next[i]->seenRES2XX) {
@@ -3467,7 +3477,7 @@ public:
 			return(false);
 		}
 		bool rslt = true;
-		if(branches.next.size()) {
+		if(is_multibranch()) {
 			branches_lock();
 			for(unsigned i = 0; i < branches.next.size(); i++) {
 				if(!branches.next[i]->oneway) {
@@ -3561,7 +3571,7 @@ public:
 				return(true);
 			}
 			bool rslt = false;
-			if(branches.next.size()) {
+			if(is_multibranch()) {
 				branches_lock();
 				for(unsigned i = 0; i < branches.next.size(); i++) {
 					if(checkKnownIP_inSipCallerdIP(branches.next[i], ip)) {
@@ -4319,8 +4329,15 @@ public:
 	void dtls_keys_unlock();
 
 public:
-	inline bool is_multibranch() {
-		return(branches.next.size() > 0);
+	inline void set_connect_time_us(u_int64_t time_us) {
+		timing.connect_time_us = time_us;
+		VM_ATOMIC_STORE_RELEASE(proc.is_connected, time_us != 0);
+	}
+	inline bool is_connected() const {
+		return(VM_ATOMIC_LOAD_RELAXED(proc.is_connected));
+	}
+	inline bool is_multibranch() const {
+		return(VM_ATOMIC_LOAD_ACQUIRE(proc.has_multibranch));
 	}
 	inline CallBranch *branch_main() {
 		return(branch(branches.main_id));
@@ -4912,7 +4929,23 @@ public:
 	queue<string> files_queue; //!< this queue is used for asynchronous storing CDR by the worker thread
 	queue<string> files_sqlqueue; //!< this queue is used for asynchronous storing CDR by the worker thread
 	list<Call*> calls_list;
-	map<string, Call*> calls_listMAP;
+	#if __cplusplus >= 202002L
+	struct sCallIdHash {
+		using is_transparent = void;
+		// Intentionally omit noexcept so libstdc++ caches the 64-bit hash per node (matching std::hash<string>)
+		size_t operator()(string_view sv) const { return(hash<string_view>()(sv)); }
+	};
+	struct sCallIdEqual {
+		using is_transparent = void;
+		bool operator()(string_view a, string_view b) const noexcept { return(a == b); }
+	};
+	typedef unordered_map<string, Call*, sCallIdHash, sCallIdEqual> t_calls_listMAP;
+	#elif __cplusplus >= 201103L
+	typedef unordered_map<string, Call*> t_calls_listMAP;
+	#else
+	typedef map<string, Call*> t_calls_listMAP;
+	#endif
+	t_calls_listMAP calls_listMAP;
 	map<sStreamIds2, Call*> calls_by_stream_callid_listMAP;
 	map<sStreamId2, Call*> calls_by_stream_id2_listMAP;
 	map<sStreamId, Call*> calls_by_stream_listMAP;
@@ -5084,9 +5117,24 @@ public:
 	Call *find_by_call_id(char *call_id, unsigned long call_id_len, vector<string> *call_id_alternative, time_t time) {
 		extern char opt_call_id_alternative[256];
 		Call *rslt_call = NULL;
-		string call_idS = call_id_len ? string(call_id, call_id_len) : string(call_id);
+		#if __cplusplus >= 202002L
+		string_view call_id_sv = call_id_len ? string_view(call_id, call_id_len) : string_view(call_id);
 		lock_calls_listMAP();
-		map<string, Call*>::iterator callMAPIT = calls_listMAP.find(call_idS);
+		t_calls_listMAP::iterator callMAPIT = calls_listMAP.find(call_id_sv);
+		#else
+		#if __cplusplus >= 201103L
+		thread_local string call_idS;
+		if(call_id_len) {
+			call_idS.assign(call_id, call_id_len);
+		} else {
+			call_idS.assign(call_id);
+		}
+		#else
+		string call_idS = call_id_len ? string(call_id, call_id_len) : string(call_id);
+		#endif
+		lock_calls_listMAP();
+		t_calls_listMAP::iterator callMAPIT = calls_listMAP.find(call_idS);
+		#endif
 		if(opt_call_id_alternative[0]) {
 			if(callMAPIT == calls_listMAP.end() && call_id_alternative) {
 				for(unsigned i = 0; i < call_id_alternative->size(); i++) {
@@ -5101,10 +5149,18 @@ public:
 			rslt_call = callMAPIT->second;
 			if(opt_call_id_alternative[0]) {
 				rslt_call->call_id_alternative_lock();
+				#if __cplusplus >= 202002L
+				if(call_id_sv != rslt_call->id.call_id) {
+					string call_idS(call_id_sv.data(), call_id_sv.size());
+					calls_listMAP[call_idS] = rslt_call;
+					(*rslt_call->id.call_id_alternative)[call_idS] = true;
+				}
+				#else
 				if(call_idS != rslt_call->id.call_id) {
 					calls_listMAP[call_idS] = rslt_call;
 					(*rslt_call->id.call_id_alternative)[call_idS] = true;
 				}
+				#endif
 				if(call_id_alternative) {
 					for(unsigned i = 0; i < call_id_alternative->size(); i++) {
 						if((*call_id_alternative)[i] != rslt_call->id.call_id) {
@@ -5133,8 +5189,22 @@ public:
 	}
 	Call *find_by_call_id_simple(char *call_id, unsigned long call_id_len, time_t time) {
 		Call *rslt_call = NULL;
+		#if __cplusplus >= 202002L
+		string_view call_id_sv = call_id_len ? string_view(call_id, call_id_len) : string_view(call_id);
+		t_calls_listMAP::iterator callMAPIT = calls_listMAP.find(call_id_sv);
+		#else
+		#if __cplusplus >= 201103L
+		thread_local string call_idS;
+		if(call_id_len) {
+			call_idS.assign(call_id, call_id_len);
+		} else {
+			call_idS.assign(call_id);
+		}
+		#else
 		string call_idS = call_id_len ? string(call_id, call_id_len) : string(call_id);
-		map<string, Call*>::iterator callMAPIT = calls_listMAP.find(call_idS);
+		#endif
+		t_calls_listMAP::iterator callMAPIT = calls_listMAP.find(call_idS);
+		#endif
 		if(callMAPIT != calls_listMAP.end()) {
 			rslt_call = callMAPIT->second;
 			#if not PROCESS_PACKETS_INDIC_MOD_1
@@ -5153,8 +5223,20 @@ public:
 		return(rslt_call);
 	}
 	Call *find_by_call_id_alter_map(char *call_id, unsigned long call_id_len, time_t time, map<string, Call*> *map_calls) {
+		if(!map_calls || map_calls->empty()) {
+			return(NULL);
+		}
 		Call *rslt_call = NULL;
+		#if __cplusplus >= 201103L
+		thread_local string call_idS;
+		if(call_id_len) {
+			call_idS.assign(call_id, call_id_len);
+		} else {
+			call_idS.assign(call_id);
+		}
+		#else
 		string call_idS = call_id_len ? string(call_id, call_id_len) : string(call_id);
+		#endif
 		map<string, Call*>::iterator callMAPIT = map_calls->find(call_idS);
 		if(callMAPIT != map_calls->end()) {
 			rslt_call = callMAPIT->second;
@@ -5251,7 +5333,7 @@ public:
 				}
 			}
 		} else {
-			for(map<string, Call*>::iterator iter = calls_listMAP.begin(); iter != calls_listMAP.end(); iter++) {
+			for(t_calls_listMAP::iterator iter = calls_listMAP.begin(); iter != calls_listMAP.end(); iter++) {
 				if((long long)(iter->second) == callreference) {
 					rslt_call = iter->second;
 					break;

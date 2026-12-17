@@ -896,8 +896,8 @@ public:
 		  int permission_file = 0, int permission_dir = 0, unsigned uid = 0, unsigned gid = 0);
 	void close(bool removeFile = false);
 	bool write(char *data, int length, bool isHeader = false) {
-		if(enableAsyncWrite && this->useBuffer &&
-		   (!ATOMIC_LOAD(this->buffer) || ATOMIC_LOAD(this->useBufferLength) + length > this->bufferLength)) {
+		if(if_unlikely(enableAsyncWrite && this->useBuffer &&
+			       (!ATOMIC_LOAD(this->buffer) || ATOMIC_LOAD(this->useBufferLength) + length > this->bufferLength))) {
 			extern cBuffersControl buffersControl;
 			while(!buffersControl.check__asyncwrite__add(length) && !is_terminating()) {
 				USLEEP(1000);
@@ -933,8 +933,8 @@ public:
 			return(false);
 		}
 		int totalLength = length1 + length2;
-		if(enableAsyncWrite && this->useBuffer &&
-		   (!ATOMIC_LOAD(this->buffer) || (int64_t)ATOMIC_LOAD(this->useBufferLength) + totalLength > (int64_t)this->bufferLength)) {
+		if(if_unlikely(enableAsyncWrite && this->useBuffer &&
+			       (!ATOMIC_LOAD(this->buffer) || (int64_t)ATOMIC_LOAD(this->useBufferLength) + totalLength > (int64_t)this->bufferLength))) {
 			extern cBuffersControl buffersControl;
 			while(!buffersControl.check__asyncwrite__add(totalLength) && !is_terminating()) {
 				USLEEP(1000);
@@ -1090,21 +1090,21 @@ public:
 	string error;
 	ChunkBuffer *tarBuffer;
 	bool tarBufferCreated;
-	eTypeCompress typeCompress;
 	bool dumpHandler;
+	eTypeCompress typeCompress;
 	Call_abstract *call;
 	int time;
+	unsigned indexFile;
 	u_int64_t size;
 	u_int32_t userData;
 	eTypeFile typeFile;
-	unsigned indexFile;
 	deque<sReadBufferItem> readBuffer;
 	uint32_t readBufferBeginPos;
 	bool eof;
 	volatile int _sync_userData_lock;
 private:
 	static volatile u_int64_t buffers_sumcapacity;
-};
+} __attribute__((aligned(64)));
 
 bool changePacketPayload(u_char *packet, pcap_pkthdr *header,
 			 u_char *payload_new, unsigned payload_new_len,

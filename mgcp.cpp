@@ -316,7 +316,7 @@ void *handle_mgcp(packet_s_process *packetS, bool batch_process) {
 		if(!call->timing.connect_time_us && is_request) {
 			if((request_type == _mgcp_CRCX && request.parameters.connection_mode == "SENDRECV") ||
 			   (request_type == _mgcp_RQNT && request.parameters.requested_events == "L/HF(N),L/HU(N)")) {
-				call->timing.connect_time_us = packetS->getTimeUS();
+				call->set_connect_time_us(packetS->getTimeUS());
 			}
 		}
 		save_packet(call, packetS, _t_packet_mgcp);

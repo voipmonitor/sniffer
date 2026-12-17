@@ -391,7 +391,9 @@ RTP::save_mos_graph(bool delimiter) {
 
 	if(owner and (owner->flags & FLAG_SAVEGRAPH) and this->graph.isOpenOrEnableAutoOpen()) {
 		this->graph.write((char*)&graph_mos, 4);
-		owner->save_flags.rtp_graph = true;
+		if(if_unlikely(!owner->save_flags.rtp_graph)) {
+			owner->save_flags.rtp_graph = true;
+		}
 	}
 
 	u_int64_t new_mos_time_ms = TIME_US_TO_MS(timing.last_packet_time_us - timing.first_packet_time_us);
@@ -2811,7 +2813,9 @@ RTP::update_stats() {
 					this->graph.write((char*)&graph_event, 4);
 					this->graph.write((char*)&diff, 4);
 					if(sverb.graph) printf("rtp[%p] ssrc[%x] seq[%u] silence[%u]ms ip[%s] DTMF\n", this, getSSRC(), pkt.seq, diff, id.saddr.getString().c_str());
-					owner->save_flags.rtp_graph = true;
+					if(if_unlikely(!owner->save_flags.rtp_graph)) {
+						owner->save_flags.rtp_graph = true;
+					}
 				}
 
 				forcemark.mark2 = 0;
@@ -2867,7 +2871,9 @@ RTP::update_stats() {
 				this->graph.write((char*)&graph_mark, 4);
 				this->graph.write((char*)&diff, 4);
 				if(sverb.graph) printf("rtp[%p] ssrc[%x] seq[%u] silence[%u]ms transit[%f] avgdelay[%f] mark\n", this, getSSRC(), pkt.seq, diff, transit, s.avgdelay);
-				owner->save_flags.rtp_graph = true;
+				if(if_unlikely(!owner->save_flags.rtp_graph)) {
+					owner->save_flags.rtp_graph = true;
+				}
 			}
 
 			//s.fdelay = 0;
@@ -2880,7 +2886,9 @@ RTP::update_stats() {
 				this->graph.write((char*)&graph_silence, 4);
 				this->graph.write((char*)&diff, 4);
 				if(sverb.graph) printf("rtp[%p] ssrc[%x] seq[%u] silence[%u]ms avgdelay[%f]\n", this, getSSRC(), pkt.seq, diff, s.avgdelay);
-				owner->save_flags.rtp_graph = true;
+				if(if_unlikely(!owner->save_flags.rtp_graph)) {
+					owner->save_flags.rtp_graph = true;
+				}
 			}
 
 			//s.fdelay = 0;

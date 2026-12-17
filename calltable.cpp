@@ -863,7 +863,7 @@ void Call::hashRemove(CallBranch *c_branch, bool useHashQueueCounter) {
     
 	if(!c_branch) {
 		hashRemove(&branches.first, useHashQueueCounter);
-		if(branches.next.size()) {
+		if(is_multibranch()) {
 			branches_lock();
 			for(unsigned i = 0; i < branches.next.size(); i++) {
 				hashRemove(branches.next[i], useHashQueueCounter);
@@ -920,7 +920,7 @@ void Call::skinnyTablesRemove() {
 void Call::removeFindTables(CallBranch *c_branch, bool set_end_call, bool destroy, bool callFromAllBranch) {
 	if(!c_branch) {
 		removeFindTables(&branches.first, set_end_call, destroy);
-		if(branches.next.size()) {
+		if(is_multibranch()) {
 			branches_lock();
 			for(unsigned i = 0; i < branches.next.size(); i++) {
 				removeFindTables(branches.next[i], set_end_call, destroy, true);
@@ -1622,7 +1622,7 @@ int Call::get_index_by_ip_port(CallBranch *c_branch, vmIP addr, vmPort port, boo
 		if(rslt >= 0) {
 			return(rslt);
 		}
-		if(branches.next.size()) {
+		if(is_multibranch()) {
 			branches_lock();
 			for(unsigned i = 0; i < branches.next.size(); i++) {
 				rslt = get_index_by_ip_port(branches.next[i], addr, port, use_sip_src_addr, rtcp, rtcp_mux);
@@ -4869,7 +4869,7 @@ bool Call::existsBothDirectionsInSelectedRtpStream() {
 
 void Call::removeCallIdMap() {
 	if(opt_call_id_alternative[0]) {
-		map<string, Call*>::iterator callMAPIT;
+		Calltable::t_calls_listMAP::iterator callMAPIT;
 		callMAPIT = ((Calltable*)calltable)->calls_listMAP.find(id.call_id);
 		if(callMAPIT != ((Calltable*)calltable)->calls_listMAP.end()) {
 			((Calltable*)calltable)->calls_listMAP.erase(callMAPIT);
@@ -12621,6 +12621,10 @@ Calltable::Calltable(SqlDb *sqlDb) {
 
 	calls_hash_rwlock.init();
 	_sync_lock_calls_listMAP.init();
+	#if __cplusplus >= 201103L
+	calls_listMAP.max_load_factor(0.75f);
+	calls_listMAP.reserve(opt_t2_boost ? 65536 : 4096);
+	#endif
 	_sync_lock_calls_mergeMAP.init();
 	_sync_lock_calls_diameter_from_sip_listMAP.init();
 	_sync_lock_calls_diameter_to_sip_listMAP.init();
@@ -13793,9 +13797,9 @@ Calltable::getCallTableJson(char *params, bool *zip) {
 			active_calls_count = 0;
 			for(int passTypeCall = 0; passTypeCall < 2; passTypeCall++) {
 				int typeCall = passTypeCall == 0 ? INVITE : MGCP;
-				map<string, Call*> *_calls_listMAP = NULL;
+				t_calls_listMAP *_calls_listMAP = NULL;
 				list<Call*>::iterator callIT1;
-				map<string, Call*>::iterator callMAPIT1;
+				t_calls_listMAP::iterator callMAPIT1;
 				map<sStreamIds2, Call*>::iterator callMAPIT2;
 				if(typeCall == INVITE) {
 					if(opt_call_id_alternative[0]) {
@@ -14348,7 +14352,7 @@ void Calltable::cleanup_calls__load_all_calls(sCleanupCallsData *cc_data) {
 	cc_data->allCallsCount = 0;
 	lock_calls_listMAP();
 	if(!opt_call_id_alternative[0]) {
-		for(map<string, Call*>::iterator iter = calls_listMAP.begin(); iter != calls_listMAP.end(); iter++) {
+		for(t_calls_listMAP::iterator iter = calls_listMAP.begin(); iter != calls_listMAP.end(); iter++) {
 			cc_data->allCalls[cc_data->allCallsCount++] = iter->second;
 			if(cc_data->allCallsCount >= cc_data->allCallsMax) break;
 		}
@@ -14610,7 +14614,7 @@ void Calltable::cleanup_calls__remove_calls_from_map(sCleanupCallsData *cc_data)
 	if(cc_data->closeCallsCount) {
 		lock_calls_listMAP();
 		if(!opt_call_id_alternative[0]) {
-			for(map<string, Call*>::iterator iter = calls_listMAP.begin(); iter != calls_listMAP.end(); ) {
+			for(t_calls_listMAP::iterator iter = calls_listMAP.begin(); iter != calls_listMAP.end(); ) {
 				if(iter->second->isClosed()) {
 					calls_listMAP.erase(iter++);
 				} else {
@@ -14725,7 +14729,7 @@ Calltable::cleanup_calls_separate_processing_rtp() {
 	u_int32_t currTimeS = currTimeMS / 1000;
 	list<Call*> close_calls;
 	lock_calls_listMAP();
-	for(map<string, Call*>::iterator iter = calls_listMAP.begin(); iter != calls_listMAP.end(); ) {
+	for(t_calls_listMAP::iterator iter = calls_listMAP.begin(); iter != calls_listMAP.end(); ) {
 		Call *call = iter->second;
 		bool closeCall = false;
 		if(call->lifecycle.sp_do_destroy_call_at && currTimeS > call->lifecycle.sp_do_destroy_call_at + 5) {

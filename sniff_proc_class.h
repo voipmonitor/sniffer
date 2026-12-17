@@ -2630,7 +2630,8 @@ private:
 	inline void find_hash(packet_s_process_0 *packetS, unsigned *counters, bool lock = true);
 	inline bool find_hash_add_call(packet_s_process_0 *packetS, CallBranch *c_branch, Call *call,
 				       int8_t iscaller, u_int16_t is_rtcp, const s_sdp_flags &sdp_flags,
-				       unsigned *counters, unsigned &counter_rtp_only_packets, bool &use_dtls_queue);
+				       unsigned *counters, unsigned &counter_rtp_only_packets, bool &use_dtls_queue,
+				       bool check_c_branch_ignore);
 	inline void find_hash_finalize(packet_s_process_0 *packetS, unsigned counter_rtp_only_packets);
 	void createNextHashThread();
 	void termNextHashThread();

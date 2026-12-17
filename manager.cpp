@@ -3195,7 +3195,7 @@ int Mgmt_d_lc_bye(Mgmt_params *params) {
 			}
 		}
 	} else {
-		for(map<string, Call*>::iterator callMAPIT = calltable->calls_listMAP.begin(); callMAPIT != calltable->calls_listMAP.end(); ++callMAPIT) {
+		for(Calltable::t_calls_listMAP::iterator callMAPIT = calltable->calls_listMAP.begin(); callMAPIT != calltable->calls_listMAP.end(); ++callMAPIT) {
 			call = callMAPIT->second;
 			if(call->typeIsNot(REGISTER) && call->branch_main()->seenbye) {
 				vectCall.push_back(call);
@@ -3255,7 +3255,7 @@ int Mgmt_d_lc_all(Mgmt_params *params) {
 			}
 		}
 	} else {
-		for(map<string, Call*>::iterator callMAPIT = calltable->calls_listMAP.begin(); callMAPIT != calltable->calls_listMAP.end(); ++callMAPIT) {
+		for(Calltable::t_calls_listMAP::iterator callMAPIT = calltable->calls_listMAP.begin(); callMAPIT != calltable->calls_listMAP.end(); ++callMAPIT) {
 			if((!duration_limit || callMAPIT->second->duration_s() > duration_limit) &&
 			   (!age_limit || callMAPIT->second->calltime_s() + age_limit < act_time_s)) {
 				vectCall.push_back(callMAPIT->second);
@@ -3337,7 +3337,7 @@ int Mgmt_d_pointer_to_call(Mgmt_params *params) {
 			}
 		}
 	} else {
-		for(map<string, Call*>::iterator callMAPIT = calltable->calls_listMAP.begin(); callMAPIT != calltable->calls_listMAP.end(); ++callMAPIT) {
+		for(Calltable::t_calls_listMAP::iterator callMAPIT = calltable->calls_listMAP.begin(); callMAPIT != calltable->calls_listMAP.end(); ++callMAPIT) {
 			if(!strcmp((callMAPIT->second)->fbasename, fbasename)) {
 				outStr << "find in calltable->calls_list " << hex << (callMAPIT->second) << endl;
 			}
@@ -3372,7 +3372,7 @@ int Mgmt_d_close_call(Mgmt_params *params) {
 			}
 		}
 	} else {
-		for(map<string, Call*>::iterator callMAPIT = calltable->calls_listMAP.begin(); callMAPIT != calltable->calls_listMAP.end(); ++callMAPIT) {
+		for(Calltable::t_calls_listMAP::iterator callMAPIT = calltable->calls_listMAP.begin(); callMAPIT != calltable->calls_listMAP.end(); ++callMAPIT) {
 			if(!strcmp((callMAPIT->second)->fbasename, fbasename)) {
 				(callMAPIT->second)->lifecycle.force_close = true;
 				rslt = fbasename + string(" close");

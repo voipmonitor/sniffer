@@ -2030,7 +2030,7 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 		      vmIP saddr, vmIP daddr, vmPort source, vmPort dest,
 		      bool istcp, u_int8_t forceVirtualUdp, timeval *ts, int *error) {
 	extern int opt_convert_dlt_sll_to_en10;
-	if(convert_dlt_sll_to_en10(dlt) != this->dlt) {
+	if(if_unlikely(convert_dlt_sll_to_en10(dlt) != this->dlt)) {
 		static u_int64_t lastTimeDltSyslog = 0;
 		u_int64_t actTime = getTimeMS();
 		if(actTime - 1000 > lastTimeSyslog &&
@@ -2056,17 +2056,17 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 	bool rslt = true;
 	if(error) *error = error_na;
 	extern unsigned int opt_maxpcapsize_mb;
-	if(this->handle) {
-		if(allPackets ||
-		   (header->caplen > 0 && header->caplen <= header->len)) {
-			if(!opt_maxpcapsize_mb || this->capsize < opt_maxpcapsize_mb * 1024 * 1024) {
+	if(if_likely(this->handle)) {
+		if(if_likely(allPackets ||
+			     (header->caplen > 0 && header->caplen <= header->len))) {
+			if(if_likely(!opt_maxpcapsize_mb || this->capsize < opt_maxpcapsize_mb * 1024 * 1024)) {
 				this->existsContent = true;
 				extern bool opt_virtualudppacket;
-				u_char *packets_alloc[3] = { NULL, NULL, NULL };
-				pcap_pkthdr *headers_alloc[3] = { NULL, NULL, NULL };
+				u_char *packets_alloc[3];
+				pcap_pkthdr *headers_alloc[3];
 				int packets_alloc_counter = 0;
 				bool createdVirtualUdpPacket = false;
-				if(enable_convert_dlt_sll_to_en10(dlt) && header->caplen > 16) {
+				if(if_unlikely(enable_convert_dlt_sll_to_en10(dlt) && header->caplen > 16)) {
 					u_char *packet_mod = new FILE_LINE(0) u_char[header->caplen + 1000]; // allocation reserve due to ticket VS-1508
 					pcap_pkthdr *header_mod = new FILE_LINE(0) pcap_pkthdr;
 					packet_convert_dlt_sll_to_en10(packet, packet_mod, header, header_mod);
@@ -2077,7 +2077,7 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 					headers_alloc[packets_alloc_counter] = header;
 					++packets_alloc_counter;
 				}
-				if((opt_virtualudppacket || forceVirtualUdp) && packet && data && datalen) {
+				if(if_unlikely((opt_virtualudppacket || forceVirtualUdp) && packet && data && datalen)) {
 					u_int16_t header_ip_offset = 0;
 					u_int16_t protocol = 0;
 					u_int16_t vlan = VLAN_UNSET;
@@ -2154,7 +2154,7 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 					}
 				}
 				extern bool opt_pcap_dump_fix_tcp_seq_ack;
-				if(opt_pcap_dump_fix_tcp_seq_ack && this->type == sip && istcp && !createdVirtualUdpPacket) {
+				if(if_unlikely(opt_pcap_dump_fix_tcp_seq_ack && this->type == sip && istcp && !createdVirtualUdpPacket)) {
 					u_char *packet_mod;
 					pcap_pkthdr *header_mod;
 					if(fixSyntheticTcpSeqAck(dlt, packet, header, &packet_mod, &header_mod)) {
@@ -2167,12 +2167,12 @@ bool PcapDumper::dump(pcap_pkthdr* header, const u_char *packet, int dlt, bool a
 				}
 				__pcap_dump((u_char*)this->handle, header, packet, allPackets);
 				extern int opt_packetbuffered;
-				if(opt_packetbuffered) {
+				if(if_unlikely(opt_packetbuffered)) {
 					this->flush();
 				}
 				this->capsize += header->caplen + PCAP_DUMPER_PACKET_HEADER_SIZE;
 				this->size += header->len + PCAP_DUMPER_PACKET_HEADER_SIZE;
-				if(packets_alloc_counter) {
+				if(if_unlikely(packets_alloc_counter)) {
 					for(int i = 0; i < packets_alloc_counter; i++) {
 						delete [] packets_alloc[i];
 						delete headers_alloc[i];
@@ -2416,7 +2416,7 @@ void RtpGraphSaver::auto_open(eTypeSpoolFile typeSpoolFile, const char *fileName
 }
 
 void RtpGraphSaver::write(char *buffer, int length) {
-	if(!this->isOpen()) {
+	if(if_unlikely(!this->isOpen())) {
 		if(this->enableAutoOpen) {
 			bool rsltOpen = this->open(this->typeSpoolFile, this->fileName.c_str());
 			this->enableAutoOpen = false;
@@ -2430,7 +2430,7 @@ void RtpGraphSaver::write(char *buffer, int length) {
 			return;
 		}
 	}
-	if(!this->existsContent) {
+	if(if_unlikely(!this->existsContent)) {
 		this->existsContent = true;
 	}
 	this->handle->write(buffer, length);
@@ -6898,10 +6898,10 @@ struct pcap_sf_pkthdr {
 };
 
 void __pcap_dump(u_char *user, const struct pcap_pkthdr *h, const u_char *sp, bool allPackets) {
-	if(opt_pcap_dump_bufflength) {
+	if(if_likely(opt_pcap_dump_bufflength)) {
 		FileZipHandler *handler = (FileZipHandler*)user;
-		if(allPackets ||
-		   (h->caplen > 0 && h->caplen <= h->len)) {
+		if(if_likely(allPackets ||
+			     (h->caplen > 0 && h->caplen <= h->len))) {
 			pcap_sf_pkthdr sf_hdr;
 			sf_hdr.ts.tv_sec  = h->ts.tv_sec;
 			sf_hdr.ts.tv_usec = h->ts.tv_usec;

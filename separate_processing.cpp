@@ -464,7 +464,7 @@ void cSeparateProcessing::processRtpIpPort(sProcessRtpIpPortData *data) {
 			iter->call = iter_callid_map->second;
 			continue;
 		}
-		map<string, Call*>::iterator iter_calls_map = calltable->calls_listMAP.find(iter->call_id);
+		Calltable::t_calls_listMAP::iterator iter_calls_map = calltable->calls_listMAP.find(iter->call_id);
 		Call *call;
 		if(iter_calls_map != calltable->calls_listMAP.end()) {
 			call = iter_calls_map->second;
@@ -537,7 +537,7 @@ void cSeparateProcessing::processCloseCall(const char *call_id, sDataCloseCall *
 		cout << str.str();
 	}
 	calltable->lock_calls_listMAP();
-	map<string, Call*>::iterator iter_calls_map = calltable->calls_listMAP.find(call_id);
+	Calltable::t_calls_listMAP::iterator iter_calls_map = calltable->calls_listMAP.find(call_id);
 	Call *call;
 	if(iter_calls_map != calltable->calls_listMAP.end()) {
 		call = iter_calls_map->second;
@@ -603,7 +603,7 @@ void cSeparateProcessing::processRtpStreams(const char *call_id, u_int32_t count
 	}
 	Call *call = NULL;
 	calltable->lock_calls_listMAP();
-	map<string, Call*>::iterator iter = calltable->calls_listMAP.find(call_id);
+	Calltable::t_calls_listMAP::iterator iter = calltable->calls_listMAP.find(call_id);
 	if(iter != calltable->calls_listMAP.end()) {
 		call = iter->second;
 	}
@@ -674,7 +674,7 @@ void cSeparateProcessing::processRtpExists(const char *call_id, u_int32_t count_
 	}
 	Call *call = NULL;
 	calltable->lock_calls_listMAP();
-	map<string, Call*>::iterator iter = calltable->calls_listMAP.find(call_id);
+	Calltable::t_calls_listMAP::iterator iter = calltable->calls_listMAP.find(call_id);
 	if(iter != calltable->calls_listMAP.end()) {
 		call = iter->second;
 	}
