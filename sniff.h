@@ -1606,6 +1606,8 @@ private:
 	inline void prefetchStreamState(rtp_packet_pcap_queue *item, sPrefetchSlot *slot, bool read_rtp_enabled, bool pcap_split);
 	inline void prefetchStreamTargets(Call *call, sPrefetchSlot *slot, bool use_fix1, bool use_fix2, bool use_adapt);
 	inline void prefetchGraphWriteBuffer(Call *call, sPrefetchSlot *slot);
+	inline void prefetchJitterbufferObjects(Call *call, sPrefetchSlot *slot, bool use_fix1, bool use_fix2, bool use_adapt);
+	inline void prefetchJitterbufferSlots(Call *call, sPrefetchSlot *slot, bool use_fix1, bool use_fix2, bool use_adapt);
 public:
 	inline void push(CallBranch *c_branch, packet_s_process_0 *packet, int iscaller, bool find_by_dest, int is_rtcp, bool stream_in_multiple_calls, s_sdp_flags_base sdp_flags, int enable_save_packet, int threadIndex = 0) {
 		extern int opt_t2_boost;

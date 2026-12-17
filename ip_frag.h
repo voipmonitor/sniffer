@@ -112,7 +112,7 @@ private:
 				     (iphdr2*)(header_packet_pqout->packet + header_ip_offset);
 
 		u_int16_t hdr_size = header_ip->get_hdr_size();
-		if(hdr_size == (u_int16_t)-1 || hdr_size >= len) return(-1);
+		if(if_unlikely(hdr_size == (u_int16_t)-1 || hdr_size >= len)) return(-1);
 
 		u_int16_t frag_data = header_ip->get_frag_data();
 		unsigned int offset_d = header_ip->get_frag_offset(frag_data);
@@ -238,7 +238,7 @@ private:
 					memcpy_heapsafe(HPP(*header_packet) + len, *header_packet,
 							HPP(frag->header_packet) + frag->header_ip_offset, frag->header_packet,
 							cpy_len);
-					if(cpy_len < frag->len) {
+					if(if_unlikely(cpy_len < frag->len)) {
 						memset(HPP(*header_packet) + len + cpy_len, 0, frag->len - cpy_len);
 					}
 					len += frag->len;
@@ -253,7 +253,7 @@ private:
 						memcpy_heapsafe(HPP(*header_packet) + len, *header_packet,
 								HPP(frag->header_packet) + frag->header_ip_offset + frag->iphdr_len, frag->header_packet,
 								cpy_len);
-						if(cpy_len < frag_len) {
+						if(if_unlikely(cpy_len < frag_len)) {
 							memset(HPP(*header_packet) + len + cpy_len, 0, frag_len - cpy_len);
 						}
 						len += frag_len;
@@ -306,7 +306,7 @@ private:
 							 ((sHeaderPacketPQout*)frag->header_packet_pqout)->block_store->block :
 							 ((sHeaderPacketPQout*)frag->header_packet_pqout)->packet,
 							cpy_len);
-					if(cpy_len < frag->len) {
+					if(if_unlikely(cpy_len < frag->len)) {
 						memset(header_packet_pqout->packet + len + cpy_len, 0, frag->len - cpy_len);
 					}
 					len += frag->len;
@@ -325,7 +325,7 @@ private:
 								 ((sHeaderPacketPQout*)frag->header_packet_pqout)->block_store->block :
 								 ((sHeaderPacketPQout*)frag->header_packet_pqout)->packet,
 								cpy_len);
-						if(cpy_len < frag_len) {
+						if(if_unlikely(cpy_len < frag_len)) {
 							memset(header_packet_pqout->packet + len + cpy_len, 0, frag_len - cpy_len);
 						}
 						len += frag_len;

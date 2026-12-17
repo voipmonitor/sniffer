@@ -1958,12 +1958,14 @@ private:
 	inline void prefetch_DETACH_plus(packet_s_plus_pointer **batch, unsigned batch_index, unsigned batch_end) {
 		if(if_likely(batch_index + 4 < batch_end)) {
 			__builtin_prefetch(batch[batch_index + 4], 0, 1);
+			__builtin_prefetch(&batch[batch_index + 4]->p_pointer[0], 0, 1);
 		}
 		if(if_likely(batch_index + 2 < batch_end)) {
 			void *dst = batch[batch_index + 2]->p_pointer[0];
 			if(if_likely(dst)) {
 				__builtin_prefetch(dst, 1, 1);
 				__builtin_prefetch((char*)dst + 64, 1, 1);
+				__builtin_prefetch((char*)dst + 128, 1, 1);
 			}
 		}
 	}

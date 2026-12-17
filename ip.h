@@ -472,9 +472,9 @@ struct ip6hdr2 {
 	}
 	inline u_int8_t get_protocol(unsigned max_len = 0) {
 		u_int8_t proto = _get_protocol(max_len);
-		if(proto == IPPROTO_ESP) {
+		if(if_unlikely(proto == IPPROTO_ESP)) {
 			u_int32_t tot_len = get_tot_len();
-			if(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len)) {
+			if(if_likely(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len))) {
 				proto = *(u_int8_t*)((u_char*)this + tot_len - IPPROTO_ESP_FOOTER_SIZE + 1);
 			}
 		}
@@ -492,10 +492,10 @@ struct ip6hdr2 {
 		if(proto_rslt) {
 			*proto_rslt = proto;
 		}
-		if(hdr_size == (u_int16_t)-1) {
+		if(if_unlikely(hdr_size == (u_int16_t)-1)) {
 			return(-1);
 		}
-		if(proto == IPPROTO_ESP) {
+		if(if_unlikely(proto == IPPROTO_ESP)) {
 			hdr_size += IPPROTO_ESP_HEADER_SIZE;
 		}
 		return(hdr_size);
@@ -507,7 +507,7 @@ struct ip6hdr2 {
 	u_int16_t get_ext_headers_len(u_int8_t *proto = NULL, unsigned max_len = 0);
 	inline u_int16_t get_total_headers_len(u_int8_t *proto = NULL, unsigned max_len = 0) {
 		u_int16_t ext_headers_len = get_ext_headers_len(proto, max_len);
-		if(ext_headers_len == (u_int16_t)-1) {
+		if(if_unlikely(ext_headers_len == (u_int16_t)-1)) {
 			return(-1);
 		}
 		return(ext_headers_len + sizeof(ip6hdr2));
@@ -697,7 +697,7 @@ struct iphdr2 {
 		}
 		if(if_unlikely(proto == IPPROTO_ESP)) {
 			u_int32_t tot_len = get_tot_len();
-			if(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len)) {
+			if(if_likely(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len))) {
 				u_int8_t padding = *(u_int8_t*)((u_char*)this + tot_len - IPPROTO_ESP_FOOTER_SIZE);
 				return(IPPROTO_ESP_FOOTER_SIZE + padding);
 			}

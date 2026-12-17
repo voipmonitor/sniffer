@@ -1598,7 +1598,7 @@ TarQueue::getTarPathname(int qtype, data_tar *data, string *tar_dir_output) {
 }
 
 int
-TarQueue::write(int qtype, data_t data) {
+TarQueue::write(int qtype, data_t data, bool notify) {
 	eTypeSpoolFile typeSpoolFile = qtype2typeSpoolFile(qtype);
 	string tar_dir;
 	string tar_name = getTarPathname(qtype, &data, &tar_dir);
@@ -1657,14 +1657,23 @@ TarQueue::write(int qtype, data_t data) {
      
 	tarthreads[target_thread_id].qlock();
 //	printf("push id:%u\n", target_thread_id);
-	if(tarthreads[target_thread_id].queue_data.find(tar_name) == tarthreads[target_thread_id].queue_data.end()) {
-		tarthreads[target_thread_id].queue_data[tar_name] = new FILE_LINE(0) tarthreads_tq;
+	std::map<string, tarthreads_tq*>::iterator qit = tarthreads[target_thread_id].queue_data.find(tar_name);
+	tarthreads_tq *tq;
+	if(qit == tarthreads[target_thread_id].queue_data.end()) {
+		tq = new FILE_LINE(0) tarthreads_tq;
+		tarthreads[target_thread_id].queue_data[tar_name] = tq;
+	} else {
+		tq = qit->second;
 	}
-	tarthreads[target_thread_id].queue_data[tar_name]->push_back(data);
-	__SYNC_INC(tarthreads[target_thread_id]._enq_seq);
+	tq->push_back(data);
+	if(notify) {
+		__SYNC_INC(tarthreads[target_thread_id]._enq_seq);
+	}
 	tarthreads[target_thread_id].qunlock();
-	tarthreads[target_thread_id]._wake.notify();
-	return 0;
+	if(notify) {
+		tarthreads[target_thread_id]._wake.notify();
+	}
+	return target_thread_id;
 }
 
 #if TAR_PROF
@@ -1689,6 +1698,9 @@ void *TarQueue::tarthreadworker(void *arg) {
 		while(1) {
 			seen_seq = ATOMIC_LOAD(tarthread->_enq_seq);
 			bool doProcessData = false;
+			size_t total_scanned = 0;
+			size_t total_processed = 0;
+			bool hasPendingClosed = false;
 			tarthread->qlock();
 			bool queueEmpty = tarthread->queue_data.empty();
 			tarthread->qunlock();
@@ -1735,7 +1747,7 @@ void *TarQueue::tarthreadworker(void *arg) {
 				}
 				tarthread->qunlock();
 				for(list<string>::iterator itTars = listTars.begin();  itTars != listTars.end(); itTars++) {
-					string processTarName = *itTars;
+					const string &processTarName = *itTars;
 					tarthread->qlock();
 					std::map<string, tarthreads_tq*>::iterator iter_queue_data = tarthread->queue_data.find(processTarName);
 					if(iter_queue_data == tarthread->queue_data.end()) {
@@ -1749,49 +1761,78 @@ void *TarQueue::tarthreadworker(void *arg) {
 					bool doProcessDataTar = false;
 					size_t index_list = 0;
 					size_t count_empty = 0;
+					unsigned int maxLastAddTime = 0;
+					unsigned int nowRdtscS = getTimeS_rdtsc();
+					std::list<data_t>::iterator pf_it = begin_list;
+					size_t pf_idx = 0;
+					while(pf_idx < 4 && pf_idx + 1 < length_list) {
+						++pf_it;
+						++pf_idx;
+					}
 					for(std::list<data_t>::iterator it = begin_list; index_list < length_list;) {
 						if(index_list++) ++it;
-						if(!it->buffer) {
+						if(pf_idx < length_list) {
+							ChunkBuffer *pf_buf = pf_it->buffer;
+							if(pf_buf) {
+								__builtin_prefetch(pf_buf->getHotScanAddr(), 0, 1);
+							}
+							if(++pf_idx < length_list) {
+								++pf_it;
+								__builtin_prefetch(&(*pf_it), 0, 1);
+								__builtin_prefetch((const char*)&(*pf_it) + 64, 0, 1);
+							}
+						}
+						ChunkBuffer *buffer = it->buffer;
+						if(!buffer) {
 							++count_empty;
 							continue;
 						}
-						data_t data = *it;
-						bool isClosed = data.buffer->isClosed();
-						if(data.buffer->isDecompressError()) {
+						++total_scanned;
+						if((total_scanned & 4095) == 0) {
+							nowRdtscS = getTimeS_rdtsc();
+						}
+						data_t &data = *it;
+						bool isClosed = buffer->isClosed();
+						if(buffer->isDecompressError()) {
 							if(isClosed) {
-								this2->decreaseTartimemap(&data, data.buffer->getName_c_str());
-								delete data.buffer;
+								this2->decreaseTartimemap(&data, buffer->getName_c_str());
 								it->buffer = NULL;
+								delete buffer;
 								++count_empty;
 								__SYNC_DEC(glob_tar_queued_files);
-							} else if(data.buffer->isForceFlush()) {
-								data.buffer->setForceFlushDone();
+							} else if(buffer->isForceFlush()) {
+								buffer->setForceFlushDone();
 							}
 							continue;
 						}
-						bool forceFlush = data.buffer->isForceFlush();
-						bool isFull = data.buffer->isFull();
+						if(!doProcessDataTar) {
+							unsigned int addTime = buffer->getLastAddTime();
+							if(addTime > maxLastAddTime) {
+								maxLastAddTime = addTime;
+							}
+						}
+						bool forceFlush = buffer->isForceFlush();
+						bool isFull = (!isClosed && !forceFlush) ? buffer->isFull() : false;
 						if(!isClosed && !forceFlush &&
-						   !data.buffer->isNewLastAddTimeForTar() &&
+						   !buffer->isNewLastAddTimeForTar() &&
 						   !isFull) {
 							continue;
 						}
-						data.buffer->copyLastAddTimeToTar();
-						unsigned int bufferLastTarTime = data.buffer->getLastTarTime();
-						unsigned int nowRdtscS = getTimeS_rdtsc();
+						buffer->copyLastAddTimeToTar();
+						unsigned int bufferLastTarTime = buffer->getLastTarTime();
 						if(!isClosed && !forceFlush &&
 						   bufferLastTarTime && nowRdtscS > 3 && bufferLastTarTime > nowRdtscS - 3 &&
 						   !isFull) {
 							continue;
 						}
-						data.buffer->setLastTarTime(nowRdtscS);
+						buffer->setLastTarTime(nowRdtscS);
 						#if TAR_PROF
 						unsigned long long __prof_begin2 = rdtsc();
 						#endif
-						size_t lenForProceed = data.buffer->getChunkIterateLenForProceed();
+						size_t lenForProceed = buffer->getChunkIterateLenForProceed();
 						if(isClosed && lenForProceed > 0 &&
-						   data.buffer->getTypeCompress() != CompressStream::compress_na &&
-						   data.buffer->allChunksIsEmpty()) {
+						   buffer->getTypeCompress() != CompressStream::compress_na &&
+						   buffer->allChunksIsEmpty()) {
 							lenForProceed = 0;
 						}
 						if(isClosed || forceFlush || isFull || lenForProceed > TAR_CHUNK_KB * 1024) {
@@ -1800,7 +1841,7 @@ void *TarQueue::tarthreadworker(void *arg) {
 							#endif
 							size_t lenForProceedSafe = isClosed ?
 										    lenForProceed :
-										    data.buffer->getChunkIterateSafeLimitLength(lenForProceed);
+										    buffer->getChunkIterateSafeLimitLength(lenForProceed);
 							#if TAR_PROF
 							unsigned long long __prof_i2 = rdtsc();
 							#endif
@@ -1809,6 +1850,7 @@ void *TarQueue::tarthreadworker(void *arg) {
 							   lenForProceedSafe > TAR_CHUNK_KB * 1024) {
 								doProcessData = true;
 								doProcessDataTar = true;
+								++total_processed;
 								#if TAR_PROF
 								unsigned long long __prof_i21 = rdtsc();
 								#endif
@@ -1819,13 +1861,15 @@ void *TarQueue::tarthreadworker(void *arg) {
 								__prof_sum_5 += __prof_i22 - __prof_i21;
 								#endif
 								if(forceFlush && !isClosed && !bufferDeleted) {
-									data.buffer->setForceFlushDone();
+									buffer->setForceFlushDone();
 								}
 								if(bufferDeleted) {
-									data.buffer = NULL;
 									it->buffer = NULL;
 									++count_empty;
+								} else if(isClosed) {
+									hasPendingClosed = true;
 								}
+								nowRdtscS = getTimeS_rdtsc();
 								#if TAR_PROF
 								unsigned long long __prof_i23 = rdtsc();
 								__prof_sum_6 += __prof_i23 - __prof_i22;
@@ -1883,13 +1927,15 @@ void *TarQueue::tarthreadworker(void *arg) {
 						}
 					}
 					if(!doProcessDataTar) {
-						unsigned int lastAddTime = 0;
-						if(!eraseTarQueue) {
+						unsigned int lastAddTime = maxLastAddTime;
+						unsigned int nowRdtscS = getTimeS_rdtsc();
+						if(!eraseTarQueue &&
+						   (!lastAddTime || (nowRdtscS > 30 && lastAddTime < nowRdtscS - 30)) &&
+						   currentQueueSize > length_list) {
 							tarthread->qlock();
 							lastAddTime = processTarQueue->getLastAddTime();
 							tarthread->qunlock();
 						}
-						unsigned int nowRdtscS = getTimeS_rdtsc();
 						if(!lastAddTime || 
 						   (nowRdtscS > 30 && lastAddTime < nowRdtscS - 30)) {
 							pthread_mutex_lock(&this2->tarslock);
@@ -1928,7 +1974,9 @@ void *TarQueue::tarthreadworker(void *arg) {
 				}
 				#endif
 			}
-			if(!doProcessData) {
+			if(!doProcessData ||
+			   (!terminate_pass && !this2->terminate && !is_terminating() && !hasPendingClosed &&
+			    total_processed < 1000 && total_processed * 10 < total_scanned)) {
 				break;
 			}
 		}
@@ -2041,17 +2089,27 @@ TarQueue::tarthreads_t::processData(TarQueue *tarQueue, const char *tarName,
 	#endif
 	
 	bool bufferDeleted = false;
-	if(isClosed && (!lenForProceed || data->buffer->isDecompressError())) {
-		tarQueue->decreaseTartimemap(data, data->buffer->getName_c_str());
-		if(sverb.tar > 2 && tar) {
-			syslog(LOG_NOTICE, "tartimemap decrease1: %s %s %s", 
-			       tar->pathname.c_str(),
-			       data->buffer->getName().c_str(), 
-			       tar->time.getTimeString().c_str());
+	if(isClosed) {
+		size_t remLen = lenForProceed ? data->buffer->getChunkIterateLenForProceed() : 0;
+		if(remLen > 0 &&
+		   data->buffer->getTypeCompress() != CompressStream::compress_na &&
+		   data->buffer->allChunksIsEmpty()) {
+			remLen = 0;
 		}
-		delete data->buffer;
-		bufferDeleted = true;
-		__SYNC_DEC(glob_tar_queued_files);
+		if(!remLen || data->buffer->isDecompressError()) {
+			tarQueue->decreaseTartimemap(data, data->buffer->getName_c_str());
+			if(sverb.tar > 2 && tar) {
+				syslog(LOG_NOTICE, "tartimemap decrease1: %s %s %s", 
+				       tar->pathname.c_str(),
+				       data->buffer->getName().c_str(), 
+				       tar->time.getTimeString().c_str());
+			}
+			ChunkBuffer *delBuf = data->buffer;
+			data->buffer = NULL;
+			delete delBuf;
+			bufferDeleted = true;
+			__SYNC_DEC(glob_tar_queued_files);
+		}
 	}
 	
 	if(tar) {
@@ -2159,9 +2217,20 @@ TarQueue::flushQueue() {
 		if(winner) {
 			queue_data[winner_qtype].erase(winnertime);
 			unlock();
+			bool notify_threads[TARQMAXTHREADS];
+			memset(notify_threads, 0, sizeof(notify_threads));
 			vector<data_t>::iterator itv;
 			for(itv = winner->begin(); itv != winner->end(); itv++) {
-				this->write(winner_qtype, *itv);
+				int tid = this->write(winner_qtype, *itv, false);
+				if(tid >= 0 && tid < TARQMAXTHREADS) {
+					notify_threads[tid] = true;
+				}
+			}
+			for(int tid = 0; tid < maxthreads; tid++) {
+				if(notify_threads[tid]) {
+					__SYNC_INC(tarthreads[tid]._enq_seq);
+					tarthreads[tid]._wake.notify();
+				}
 			}
 			delete winner;
 			cleanTars();

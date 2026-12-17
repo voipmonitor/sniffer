@@ -57,6 +57,7 @@ and insert them into Call class.
 #include "filter_mysql.h"
 #include "hash.h"
 #include "rtp.h"
+#include "rtp_prefetch.h"
 #include "rtcp.h"
 #include "md5.h"
 #include "tools.h"
@@ -3470,7 +3471,7 @@ inline void rtp_read_thread::prefetchStreamTargets(Call *call, sPrefetchSlot *sl
 			}
 		}
 		#if not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
-		if(if_unlikely(use_fix1 || use_fix2 || use_adapt)) {
+		if(use_fix1 || use_fix2 || use_adapt) {
 			target_stream->prefetchJitterbufferChannels(use_fix1, use_fix2, use_adapt);
 		}
 		#else
@@ -3501,6 +3502,36 @@ inline void rtp_read_thread::prefetchGraphWriteBuffer(Call *call, sPrefetchSlot 
 	#endif
 }
 
+inline void rtp_read_thread::prefetchJitterbufferObjects(Call *call, sPrefetchSlot *slot, bool use_fix1, bool use_fix2, bool use_adapt) {
+	#if not EXPERIMENTAL_LITE_RTP_MOD && not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
+	RTP *target_stream = slot->target_stream;
+	if(if_likely(target_stream != NULL && call->rtp.remove_generation == slot->remove_generation)) {
+		rtp_prefetch_jb_objects(target_stream, use_fix1, use_fix2, use_adapt);
+	}
+	#else
+	(void)call;
+	(void)slot;
+	(void)use_fix1;
+	(void)use_fix2;
+	(void)use_adapt;
+	#endif
+}
+
+inline void rtp_read_thread::prefetchJitterbufferSlots(Call *call, sPrefetchSlot *slot, bool use_fix1, bool use_fix2, bool use_adapt) {
+	#if not EXPERIMENTAL_LITE_RTP_MOD && not EXPERIMENTAL_SUPPRESS_AST_CHANNELS
+	RTP *target_stream = slot->target_stream;
+	if(if_likely(target_stream != NULL && call->rtp.remove_generation == slot->remove_generation)) {
+		rtp_prefetch_jb_slots(target_stream, use_fix1, use_fix2, use_adapt);
+	}
+	#else
+	(void)call;
+	(void)slot;
+	(void)use_fix1;
+	(void)use_fix2;
+	(void)use_adapt;
+	#endif
+}
+
 void rtp_read_thread::processBatch(batch_packet_rtp *batch, sBatchBlockUnlock *batch_unlock) {
 	unsigned count = batch->count;
 	if(if_unlikely(count == 0 || is_readend())) {
@@ -3522,15 +3553,17 @@ void rtp_read_thread::processBatch(batch_packet_rtp *batch, sBatchBlockUnlock *b
 	const bool use_fix1 = (opt_jitterbuffer_f1 > 0);
 	const bool use_fix2 = (opt_jitterbuffer_f2 > 0);
 	const bool use_adapt = (opt_jitterbuffer_adapt > 0);
+	const bool use_jb = (use_fix1 || use_fix2 || use_adapt);
 
-	// Rolling 5-stage software pipeline across the batch:
+	// Rolling 6-stage software pipeline across the batch:
 	//   step+0: packet CL 0..2, CallBranch, Call hot cache lines
 	//   step+1: RTP/IP payload, pcap_pkthdr, pcap FileZipHandler header
 	//   step+2: pcap write buffer, inline SSRC match -> RTP hot state
-	//   step+3: graph FileZipHandler header, active jitterbuffer channels
-	//   step+4: graph FileZipHandler write buffer
-	//   step+5: processPacketItem with all dependent cache lines in L1D
-	static const unsigned PIPELINE_DEPTH = 5;
+	//   step+3: graph FileZipHandler header, active jitterbuffer channels (CL 0..1)
+	//   step+4: graph FileZipHandler write buffer, active jitterbuffer objects (fixed_jb/jitterbuf)
+	//   step+5: active jitterbuffer ring slots (head/tail/dst) and adaptive history
+	//   step+6: processPacketItem with all dependent cache lines in L1D
+	static const unsigned PIPELINE_DEPTH = 6;
 	static const unsigned PIPELINE_RING_SIZE = 8;
 	static const unsigned PIPELINE_RING_MASK = PIPELINE_RING_SIZE - 1;
 	sPrefetchSlot slots[PIPELINE_RING_SIZE];
@@ -3558,6 +3591,13 @@ void rtp_read_thread::processBatch(batch_packet_rtp *batch, sBatchBlockUnlock *b
 		if(if_likely(step >= 4 && step - 4 < count)) {
 			unsigned idx = step - 4;
 			prefetchGraphWriteBuffer(items[idx].call, &slots[idx & PIPELINE_RING_MASK]);
+			if(use_jb) {
+				prefetchJitterbufferObjects(items[idx].call, &slots[idx & PIPELINE_RING_MASK], use_fix1, use_fix2, use_adapt);
+			}
+		}
+		if(use_jb && if_likely(step >= 5 && step - 5 < count)) {
+			unsigned idx = step - 5;
+			prefetchJitterbufferSlots(items[idx].call, &slots[idx & PIPELINE_RING_MASK], use_fix1, use_fix2, use_adapt);
 		}
 		if(if_likely(step >= PIPELINE_DEPTH)) {
 			unsigned idx = step - PIPELINE_DEPTH;
@@ -8108,12 +8148,12 @@ static inline void process_packet__rtp_call_info_impl(packet_s_process_calls_inf
 		}
 		
 		if(single_call) {
-			call->shift_destroy_call_at(c_branch, packetS->getTime_s());
 			if(if_likely(use_rtp_threads)) {
 				process_packet__rtp_call_info_queue(c_branch, call, packetS,
 								    iscaller, find_by_dest, is_rtcp,
 								    stream_in_multiple_calls, sdp_flags, threadIndex);
 			} else {
+				call->shift_destroy_call_at(c_branch, packetS->getTime_s());
 				process_packet__rtp_call_info_direct(c_branch, call, packetS,
 								     iscaller, find_by_dest, is_rtcp,
 								     stream_in_multiple_calls, sdp_flags);
@@ -8128,7 +8168,9 @@ static inline void process_packet__rtp_call_info_impl(packet_s_process_calls_inf
 			call_info_temp[call_info_temp_length].multiple_calls = stream_in_multiple_calls;
 			queued_to_rtp_thread[call_info_index] = true;
 			++call_info_temp_length;
-			call->shift_destroy_call_at(c_branch, packetS->getTime_s());
+			if(if_unlikely(!use_rtp_threads)) {
+				call->shift_destroy_call_at(c_branch, packetS->getTime_s());
+			}
 		}
 	}
 	if(!single_call) {
@@ -8295,11 +8337,42 @@ Call *process_packet__rtp_nosip(vmIP saddr, vmPort source, vmIP daddr, vmPort de
 
 }
 
-inline bool call_confirmation_for_rtp_processing(Call *call, int8_t iscaller, u_int16_t is_rtcp, CallBranch *c_branch, packet_s_process_calls_info *call_info, packet_s_process_0 *packetS) {
-	if(call->proc.suppress_rtp_proc) {
+static __attribute__((noinline, cold)) bool call_confirmation_check_onlysip(Call *call, CallBranch *c_branch, packet_s_process_calls_info *call_info, packet_s_process_0 *packetS) {
+	return((call_info->find_by_dest ?
+		  call->checkKnownIP_inSipCallerdIP(c_branch, packetS->saddr_()) :
+		  call->checkKnownIP_inSipCallerdIP(c_branch, packetS->daddr_())) ||
+	       (call_info->find_by_dest ?
+		  calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), false) &&
+		  call->checkKnownIP_inSipCallerdIP(c_branch, packetS->daddr_()) :
+		  calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), false) &&
+		  call->checkKnownIP_inSipCallerdIP(c_branch, packetS->saddr_())));
+}
+
+static __attribute__((noinline, cold)) bool call_confirmation_check_both_sides(Call *call, int8_t iscaller, CallBranch *c_branch, packet_s_process_calls_info *call_info, packet_s_process_0 *packetS) {
+	extern int opt_rtp_check_both_sides_by_sdp;
+	if(!iscaller_is_set(iscaller)) {
 		return(false);
 	}
-	if(opt_call_branches && call->is_multibranch()) {
+	if(call_info->find_by_dest ?
+	    calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), false) :
+	    calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), false)) {
+		if(opt_rtp_check_both_sides_by_sdp == 3) {
+			call->set_callerd_confirm_rtp_by_both_sides_sdp(iscaller);
+		}
+		return(true);
+	} else if(opt_rtp_check_both_sides_by_sdp == 3 &&
+		  !call->get_callerd_confirm_rtp_by_both_sides_sdp(iscaller)) {
+		return(true);
+	} else {
+		return(false);
+	}
+}
+
+static inline __attribute__((always_inline)) bool call_confirmation_for_rtp_processing(Call *call, int8_t iscaller, u_int16_t is_rtcp, CallBranch *c_branch, packet_s_process_calls_info *call_info, packet_s_process_0 *packetS) {
+	if(if_unlikely(call->proc.suppress_rtp_proc)) {
+		return(false);
+	}
+	if(if_unlikely(call_info->length > 0 && opt_call_branches && call->is_multibranch())) {
 		for(int i = 0; i < call_info->length; i++) {
 			if(call_info->calls[i].c_branch->call == call &&
 			   call_info->calls[i].is_rtcp == is_rtcp) {
@@ -8307,67 +8380,42 @@ inline bool call_confirmation_for_rtp_processing(Call *call, int8_t iscaller, u_
 			}
 		}
 	}
-	
-	if(!(call->typeIs(SKINNY_NEW) ? opt_rtpfromsdp_onlysip_skinny : opt_rtpfromsdp_onlysip) ||
-	   (call_info->find_by_dest ?
-	     call->checkKnownIP_inSipCallerdIP(c_branch, packetS->saddr_()) :
-	     call->checkKnownIP_inSipCallerdIP(c_branch, packetS->daddr_())) ||
-	   (call_info->find_by_dest ?
-	     calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), false) &&
-	     call->checkKnownIP_inSipCallerdIP(c_branch, packetS->daddr_()) :
-	     calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), false) &&
-	     call->checkKnownIP_inSipCallerdIP(c_branch, packetS->saddr_()))) {
-		if(if_unlikely(
-		   (opt_ignore_rtp_after_bye_confirmed && c_branch->seenbye_and_ok &&
-		    c_branch->seenbye_and_ok_time_usec &&
-		    packetS->getTimeUS() > c_branch->seenbye_and_ok_time_usec) ||
-		   (opt_ignore_rtp_after_bye &&
-		    ((c_branch->seenbye && c_branch->seenbye_time_usec &&
-		      packetS->getTimeUS() > c_branch->seenbye_time_usec) ||
-		     (c_branch->seenokbye && c_branch->seenokbye_time_usec &&
-		      packetS->getTimeUS() > c_branch->seenokbye_time_usec))) ||
-		   (opt_ignore_rtp_after_cancel_confirmed && c_branch->seencancel_and_ok &&
-		    c_branch->seencancel_and_ok_time_usec &&
-		    packetS->getTimeUS() > c_branch->seencancel_and_ok_time_usec) ||
-		   (opt_ignore_rtp_after_auth_failed && c_branch->seenauthfailed &&
-		    c_branch->seenauthfailed_time_usec &&
-		    packetS->getTimeUS() > c_branch->seenauthfailed_time_usec) ||
-		   (opt_ignore_rtp_after_response && c_branch->ignore_rtp_after_response_time_usec &&
-		    packetS->getTimeUS() > c_branch->ignore_rtp_after_response_time_usec) ||
-		   (opt_ignore_rtp_before_connect && !call->timing.connect_time_us) ||
-		   (hash_modify_queue_length_ms && c_branch->end_call_rtp) ||
-		   (call->flags & FLAG_SKIPCDR))) {
-			return(false);
-		}
-		if(processing_limitations.suppressRtpSelectiveProcessing()) {
-			call->proc.suppress_rtp_proc = true;
-			return(false);
-		}
-		extern int opt_rtp_check_both_sides_by_sdp;
-		if(opt_rtp_check_both_sides_by_sdp >= 3 &&
-		   !is_rtcp &&
-		   !(call->typeIs(SKINNY_NEW) ? opt_rtpfromsdp_onlysip_skinny : opt_rtpfromsdp_onlysip)) {
-			if(!iscaller_is_set(iscaller)) {
-				return(false);
-			}
-			if(call_info->find_by_dest ?
-			    calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->saddr_(), packetS->source_(), false) :
-			    calltable->check_call_in_hashfind_by_ip_port(call, c_branch, packetS->daddr_(), packetS->dest_(), false)) {
-				if(opt_rtp_check_both_sides_by_sdp == 3) {
-					call->set_callerd_confirm_rtp_by_both_sides_sdp(iscaller);
-				}
-				return(true);
-			} else if(opt_rtp_check_both_sides_by_sdp == 3 &&
-				  !call->get_callerd_confirm_rtp_by_both_sides_sdp(iscaller)) {
-				return(true);
-			} else {
-				return(false);
-			}
-		}
-		return(true);
+
+	bool onlysip = (call->typeIs(SKINNY_NEW) ? opt_rtpfromsdp_onlysip_skinny : opt_rtpfromsdp_onlysip);
+	if(if_unlikely(onlysip) && !call_confirmation_check_onlysip(call, c_branch, call_info, packetS)) {
+		return(false);
 	}
-	
-	return(false);
+	if(if_unlikely(
+	   (opt_ignore_rtp_after_bye_confirmed && c_branch->seenbye_and_ok &&
+	    c_branch->seenbye_and_ok_time_usec &&
+	    packetS->getTimeUS() > c_branch->seenbye_and_ok_time_usec) ||
+	   (opt_ignore_rtp_after_bye &&
+	    ((c_branch->seenbye && c_branch->seenbye_time_usec &&
+	      packetS->getTimeUS() > c_branch->seenbye_time_usec) ||
+	     (c_branch->seenokbye && c_branch->seenokbye_time_usec &&
+	      packetS->getTimeUS() > c_branch->seenokbye_time_usec))) ||
+	   (opt_ignore_rtp_after_cancel_confirmed && c_branch->seencancel_and_ok &&
+	    c_branch->seencancel_and_ok_time_usec &&
+	    packetS->getTimeUS() > c_branch->seencancel_and_ok_time_usec) ||
+	   (opt_ignore_rtp_after_auth_failed && c_branch->seenauthfailed &&
+	    c_branch->seenauthfailed_time_usec &&
+	    packetS->getTimeUS() > c_branch->seenauthfailed_time_usec) ||
+	   (opt_ignore_rtp_after_response && c_branch->ignore_rtp_after_response_time_usec &&
+	    packetS->getTimeUS() > c_branch->ignore_rtp_after_response_time_usec) ||
+	   (opt_ignore_rtp_before_connect && !call->timing.connect_time_us) ||
+	   (hash_modify_queue_length_ms && c_branch->end_call_rtp) ||
+	   (call->flags & FLAG_SKIPCDR))) {
+		return(false);
+	}
+	if(if_unlikely(processing_limitations.suppressRtpSelectiveProcessing())) {
+		call->proc.suppress_rtp_proc = true;
+		return(false);
+	}
+	extern int opt_rtp_check_both_sides_by_sdp;
+	if(if_unlikely(opt_rtp_check_both_sides_by_sdp >= 3 && !is_rtcp && !onlysip)) {
+		return(call_confirmation_check_both_sides(call, iscaller, c_branch, call_info, packetS));
+	}
+	return(true);
 }
 
 static bool _process_packet_rtp(packet_s_process_0 *packetS);
@@ -11975,7 +12023,21 @@ void *PreProcessPacket::outThreadFunction() {
 					}
 					this->wait_next_threads_done();
 					#if not EXPERIMENTAL_T2_STOP_IN_PROCESS_DETACH
-					for(unsigned batch_index = 0; batch_index < batch_detach->count; batch_index++) {
+					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+						if(if_likely(batch_index + 8 < count)) {
+							__builtin_prefetch(&batch_detach->batch[batch_index + 8]->p_pointer[0], 0, 1);
+						}
+						if(if_likely(batch_index + 4 < count)) {
+							packet_s_process *pf_p = (packet_s_process*)(batch_detach->batch[batch_index + 4]->p_pointer[0]);
+							if(if_likely(pf_p)) {
+								#if not NOT_USE_SEPARATE_TIME_US
+								__builtin_prefetch(&pf_p->time_us, 0, 1);
+								#else
+								__builtin_prefetch(&pf_p->header_pt, 0, 1);
+								#endif
+								__builtin_prefetch(&pf_p->pflags, 0, 1);
+							}
+						}
 						packet_s_process* p = (packet_s_process*)(batch_detach->batch[batch_index]->p_pointer[0]);
 						if(p) {
 							if(if_unlikely(tm_caplen)) {
@@ -12096,6 +12158,11 @@ void *PreProcessPacket::outThreadFunction() {
 					int port_modulo = _process_only_in_next_threads ? _next_threads_count : _next_threads_count + 1;
 					memset((void*)this->items_flag, 0, count * sizeof(this->items_flag[0]));
 					for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+						if(if_likely(batch_index + 8 < count)) {
+							packet_s_process *pf_p = batch->batch[batch_index + 8];
+							__builtin_prefetch(pf_p, 0, 1);
+							__builtin_prefetch(&pf_p->_source, 0, 1);
+						}
 						packet_s_process *packetS = batch->batch[batch_index];
 						u_int32_t _saddr_hash_number = 
 							#if not EXPERIMENTAL_PACKETS_WITHOUT_IP
@@ -12161,6 +12228,13 @@ void *PreProcessPacket::outThreadFunction() {
 					this->wait_next_threads_done();
 				}
 				for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+					if(if_likely(batch_index + 8 < count)) {
+						packet_s_process *pf_p = batch->batch[batch_index + 8];
+						__builtin_prefetch(&pf_p->next_action, 0, 1);
+						#if not NOT_USE_SEPARATE_TIME_US
+						__builtin_prefetch(&pf_p->time_us, 0, 1);
+						#endif
+					}
 					if(if_unlikely(tm_caplen)) {
 						thread_data->inc_packets_out(tm_caplen[batch_index]);
 					}
@@ -12225,6 +12299,11 @@ void *PreProcessPacket::outThreadFunction() {
 						map<string, Call*> map_calls;
 						int thread_index_modulo = _process_only_in_next_threads ? _next_threads_count : _next_threads_count + 1;
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+							if(if_likely(batch_index + 8 < count)) {
+								packet_s_process *pf_p = batch->batch[batch_index + 8];
+								__builtin_prefetch(&pf_p->callid[0], 0, 1);
+								__builtin_prefetch(&pf_p->callid_long, 0, 1);
+							}
 							packet_s_process *packetS = batch->batch[batch_index];
 							this->items_thread_index[batch_index] = packetS->get_callid_hash() % thread_index_modulo;
 						}
@@ -12303,6 +12382,17 @@ void *PreProcessPacket::outThreadFunction() {
 						}
 						calltable->unlock_calls_listMAP();
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+							if(if_likely(batch_index + 8 < count)) {
+								packet_s_process *pf_p = batch->batch[batch_index + 8];
+								__builtin_prefetch(&pf_p->type_content, 0, 1);
+								__builtin_prefetch(&pf_p->call, 0, 1);
+							}
+							if(if_likely(batch_index + 4 < count)) {
+								Call *pf_call = batch->batch[batch_index + 4]->call;
+								if(if_likely(pf_call)) {
+									__builtin_prefetch(pf_call, 0, 1);
+								}
+							}
 							if(if_unlikely(tm_caplen)) {
 								thread_data->inc_packets_out(tm_caplen[batch_index]);
 							}
@@ -12343,6 +12433,17 @@ void *PreProcessPacket::outThreadFunction() {
 						}
 						this->wait_next_threads_done();
 						for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+							if(if_likely(batch_index + 8 < count)) {
+								packet_s_process *pf_p = batch->batch[batch_index + 8];
+								__builtin_prefetch(&pf_p->type_content, 0, 1);
+								__builtin_prefetch(&pf_p->call, 0, 1);
+							}
+							if(if_likely(batch_index + 4 < count)) {
+								Call *pf_call = batch->batch[batch_index + 4]->call;
+								if(if_likely(pf_call)) {
+									__builtin_prefetch(pf_call, 0, 1);
+								}
+							}
 							if(if_unlikely(tm_caplen)) {
 								thread_data->inc_packets_out(tm_caplen[batch_index]);
 							}
@@ -15000,8 +15101,9 @@ inline bool ProcessRtpPacket::find_hash_add_call(packet_s_process_0 *packetS, Ca
 			packetS->call_info.calls[idx].multiple_calls = false;
 			packetS->call_info.calls[idx].thread_num_rd = call->proc.thread_num_rd;
 			__SYNC_INC(call->queue.rtp_in);
-			__SYNC_INC(packetS->call_info.length);
-			if(packetS->call_info.length >= packetS->max_calls()) {
+			int new_len = idx + 1;
+			packetS->call_info.length = new_len;
+			if(new_len >= packetS->max_calls()) {
 				return(false);
 			}
 		#if not EXPERIMENTAL_SUPPRESS_CALL_CONFIRMATION_FOR_RTP_PROCESSING
@@ -15035,7 +15137,13 @@ inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets
 					      sBatchBlockUnlock *batch_unlock) {
 	const cCallsHash &calls_hash = calltable->getCallsHash();
 	const bool ipv4_ready = calls_hash.isReadyIPv4();
-	const bool check_end_call_rtp = (hash_modify_queue_length_ms != 0);
+	const bool prefetch_c_branch = (hash_modify_queue_length_ms != 0 ||
+					opt_ignore_rtp_after_bye_confirmed ||
+					opt_ignore_rtp_after_bye ||
+					opt_ignore_rtp_after_cancel_confirmed ||
+					opt_ignore_rtp_after_auth_failed ||
+					opt_ignore_rtp_after_response);
+	const bool prefetch_call_timing = (opt_ignore_rtp_before_connect != 0);
 	struct sMiniBatch {
 		packet_s_process_0 *packetS;
 		u_int64_t h_dst;
@@ -15060,7 +15168,13 @@ inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets
 		// Pass 1: validate packets, compute IPv4 hashes, prefetch L3-resident ctrl[] groups
 		for(unsigned k = 0; k < n; ++k) {
 			if(if_likely(mb_base + k + 8u < range_end)) {
-				__builtin_prefetch(batch_packets[mb_base + k + 8u], 1, 1);
+				packet_s_process_0 *pf_pkt = batch_packets[mb_base + k + 8u];
+				if(if_likely(pf_pkt != NULL)) {
+					__builtin_prefetch(pf_pkt, 0, 1);
+					__builtin_prefetch(&pf_pkt->packet, 0, 1);
+					__builtin_prefetch(&pf_pkt->pflags, 1, 1);
+					__builtin_prefetch((const void*)&pf_pkt->call_info, 1, 1);
+				}
 			}
 			packet_s_process_0 *packetS = batch_packets[mb_base + k];
 			items[k].packetS = packetS;
@@ -15156,8 +15270,11 @@ inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets
 				__builtin_prefetch(call, 0, 1);
 				__builtin_prefetch(&call->proc, 0, 1);
 				__builtin_prefetch((void*)&call->queue.rtp_in, 1, 1);
-				if(check_end_call_rtp) {
-					__builtin_prefetch((void*)&slot->c_branch->end_call_rtp, 0, 1);
+				if(prefetch_call_timing) {
+					__builtin_prefetch(&call->timing, 0, 1);
+				}
+				if(prefetch_c_branch) {
+					__builtin_prefetch(slot->c_branch, 0, 1);
 				}
 				u_int32_t mul_idx = slot->sdp_mul_idx;
 				if(mul_idx != 0u) {
@@ -15180,8 +15297,11 @@ inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets
 					__builtin_prefetch(mul_call, 0, 1);
 					__builtin_prefetch(&mul_call->proc, 0, 1);
 					__builtin_prefetch((void*)&mul_call->queue.rtp_in, 1, 1);
-					if(check_end_call_rtp) {
-						__builtin_prefetch((void*)&mul_node->c_branch->end_call_rtp, 0, 1);
+					if(prefetch_call_timing) {
+						__builtin_prefetch(&mul_call->timing, 0, 1);
+					}
+					if(prefetch_c_branch) {
+						__builtin_prefetch(mul_node->c_branch, 0, 1);
 					}
 					u_int32_t next_idx = mul_node->next_idx;
 					if(next_idx != 0u) {
@@ -15223,7 +15343,7 @@ inline void ProcessRtpPacket::find_hash_range(packet_s_process_0 **batch_packets
 					if(this->find_hash_add_call(packetS, slot->c_branch, slot->call,
 								    slot->iscaller, slot->is_rtcp, slot->sdp_flags,
 								    counters, counter_rtp_only_packets, use_dtls_queue) &&
-					   items[k].sdp_mul_first != NULL) {
+					   if_unlikely(items[k].sdp_mul_first != NULL)) {
 						for(sSdpMultiplicationCallNode *mul_node = items[k].sdp_mul_first; mul_node != NULL; ) {
 							u_int32_t next_idx = mul_node->next_idx;
 							sSdpMultiplicationCallNode *next_mul_node = next_idx ? calls_hash.getSdpMultiplicationNode(next_idx) : NULL;
@@ -15457,21 +15577,98 @@ void ProcessRtpPacket::rtp_batch(batch_packet_s_process *batch, unsigned count) 
 			counter_rtp_packets[0] += rtp_counters[0];
 			counter_rtp_packets[1] += rtp_counters[1];
 		}
-		for(;batch_index_distribute < count; batch_index_distribute++) {
-			packet_s_process_0 *packetS = batch->batch[batch_index_distribute];
-			batch->batch[batch_index_distribute] = NULL;
-			if(this->hash_find_flag[batch_index_distribute] == 1) {
-				if(sverb.sniffer_threads_ext > 1 && thread_data) {
-					thread_data->inc_packets_out(packetS->header_pt->caplen);
+		if(_process_rtp_packets_distribute_threads_use == 0) {
+			for(; batch_index_distribute < count; batch_index_distribute++) {
+				if(if_likely(batch_index_distribute + 8 < count && this->hash_find_flag[batch_index_distribute + 8] == 1)) {
+					packet_s_process_0 *pf0 = batch->batch[batch_index_distribute + 8];
+					__builtin_prefetch(pf0, 0, 1);
+					__builtin_prefetch(&pf0->packet, 0, 1);
+					__builtin_prefetch(&pf0->pflags, 0, 1);
+					__builtin_prefetch((const void*)&pf0->call_info, 0, 1);
 				}
-				this->rtp_packet_distr(packetS, _process_rtp_packets_distribute_threads_use);
+				if(if_likely(batch_index_distribute + 4 < count && this->hash_find_flag[batch_index_distribute + 4] == 1)) {
+					packet_s_process_0 *pf1 = batch->batch[batch_index_distribute + 4];
+					if(if_likely(pf1->call_info.length == 1)) {
+						__builtin_prefetch(pf1->call_info.calls[0].c_branch, 0, 1);
+						__builtin_prefetch(pf1->header_pt, 0, 1);
+						if(if_likely(!pf1->call_info.calls[0].is_rtcp && pf1->packet)) {
+							__builtin_prefetch(pf1->packet + pf1->_dataoffset, 0, 1);
+						}
+					}
+				}
+				if(if_likely(batch_index_distribute + 2 < count && this->hash_find_flag[batch_index_distribute + 2] == 1)) {
+					packet_s_process_0 *pf2 = batch->batch[batch_index_distribute + 2];
+					if(if_likely(pf2->call_info.length == 1)) {
+						CallBranch *pf_branch = pf2->call_info.calls[0].c_branch;
+						if(if_likely(pf_branch != NULL)) {
+							Call *pf_call = pf_branch->call;
+							__builtin_prefetch(pf_call, 0, 1);
+							__builtin_prefetch(&pf_call->proc, 0, 1);
+						}
+					}
+				}
+				packet_s_process_0 *packetS = batch->batch[batch_index_distribute];
+				batch->batch[batch_index_distribute] = NULL;
+				if(this->hash_find_flag[batch_index_distribute] == 1) {
+					if(sverb.sniffer_threads_ext > 1 && thread_data) {
+						thread_data->inc_packets_out(packetS->header_pt->caplen);
+					}
+					this->rtp_packet_distr(packetS, 0);
+				}
+			}
+		} else {
+			for(; batch_index_distribute < count; batch_index_distribute++) {
+				if(if_likely(batch_index_distribute + 4 < count && this->hash_find_flag[batch_index_distribute + 4] == 1)) {
+					packet_s_process_0 *pf_pkt = batch->batch[batch_index_distribute + 4];
+					__builtin_prefetch((const void*)&pf_pkt->call_info, 0, 1);
+					#if not NOT_USE_SEPARATE_TIME_US
+					__builtin_prefetch(&pf_pkt->time_us, 0, 1);
+					#else
+					__builtin_prefetch(&pf_pkt->header_pt, 0, 1);
+					#endif
+				}
+				packet_s_process_0 *packetS = batch->batch[batch_index_distribute];
+				batch->batch[batch_index_distribute] = NULL;
+				if(this->hash_find_flag[batch_index_distribute] == 1) {
+					if(sverb.sniffer_threads_ext > 1 && thread_data) {
+						thread_data->inc_packets_out(packetS->header_pt->caplen);
+					}
+					this->rtp_packet_distr(packetS, _process_rtp_packets_distribute_threads_use);
+				}
 			}
 		}
 	} else {
 		unsigned rtp_counters[2] = { 0, 0 };
 		for(unsigned batch_index = 0; batch_index < count; batch_index++) {
+			if(if_likely(batch_index + 8 < count)) {
+				packet_s_process_0 *pf0 = batch->batch[batch_index + 8];
+				if(if_likely(pf0 != NULL)) {
+					__builtin_prefetch(pf0, 0, 1);
+					__builtin_prefetch(&pf0->packet, 0, 1);
+					__builtin_prefetch(&pf0->pflags, 0, 1);
+					__builtin_prefetch((const void*)&pf0->call_info, 0, 1);
+				}
+			}
 			if(if_likely(batch_index + 4 < count)) {
-				__builtin_prefetch(batch->batch[batch_index + 4], 0, 1);
+				packet_s_process_0 *pf1 = batch->batch[batch_index + 4];
+				if(if_likely(pf1 != NULL && pf1->call_info.length == 1 && (!opt_t2_boost || pf1->call_info.calls[0].thread_num_rd == indexThread))) {
+					__builtin_prefetch(pf1->call_info.calls[0].c_branch, 0, 1);
+					__builtin_prefetch(pf1->header_pt, 0, 1);
+					if(if_likely(!pf1->call_info.calls[0].is_rtcp && pf1->packet)) {
+						__builtin_prefetch(pf1->packet + pf1->_dataoffset, 0, 1);
+					}
+				}
+			}
+			if(if_likely(batch_index + 2 < count)) {
+				packet_s_process_0 *pf2 = batch->batch[batch_index + 2];
+				if(if_likely(pf2 != NULL && pf2->call_info.length == 1 && (!opt_t2_boost || pf2->call_info.calls[0].thread_num_rd == indexThread))) {
+					CallBranch *pf_branch = pf2->call_info.calls[0].c_branch;
+					if(if_likely(pf_branch != NULL)) {
+						Call *pf_call = pf_branch->call;
+						__builtin_prefetch(pf_call, 0, 1);
+						__builtin_prefetch(&pf_call->proc, 0, 1);
+					}
+				}
 			}
 			packet_s_process_0 *packetS = batch->batch[batch_index];
 			batch->batch[batch_index] = NULL;

@@ -335,22 +335,25 @@ public:
 		__SYNC_UNLOCK(this->_sync_compress);
 	}
 	void addTarPosInCall(u_int64_t pos);
+	inline const void *getHotScanAddr() const {
+		return((const void*)&this->closed);
+	}
 	bool isFull() {
-		if(this->decompressError) {
+		extern int opt_pcap_dump_tar_chunkbuffer_max_kb;
+		if(opt_pcap_dump_tar_chunkbuffer_max_kb <= 0 || this->decompressError) {
+			return(false);
+		}
+		u_int64_t maxBytes = (u_int64_t)opt_pcap_dump_tar_chunkbuffer_max_kb * 1024ULL;
+		if(this->chunk_buffer_size <= maxBytes) {
+			return(false);
+		}
+		if(this->chunk_fix_len && this->chunk_buffer_size <= this->chunk_fix_len) {
 			return(false);
 		}
 		if(this->compressStream && this->compressStream->isNativeStream()) {
 			return(false);
 		}
-		extern int opt_pcap_dump_tar_chunkbuffer_max_kb;
-		if(opt_pcap_dump_tar_chunkbuffer_max_kb <= 0) {
-			return(false);
-		}
-		u_int64_t maxBytes = (u_int64_t)opt_pcap_dump_tar_chunkbuffer_max_kb * 1024ULL;
-		if(this->chunk_fix_len && maxBytes < this->chunk_fix_len) {
-			maxBytes = this->chunk_fix_len;
-		}
-		return(this->chunk_buffer_size > maxBytes);
+		return(true);
 	}
 	static u_int64_t getChunkBuffersSumsize() {
 		return(chunk_buffers_sumsize);

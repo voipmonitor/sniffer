@@ -926,6 +926,9 @@ void ast_jb_sim_step(struct ast_channel *chan, const struct timeval *header_ts,
 	ast_jb_sim_step_inl(chan, header_ts, frame_ts, packetization, seqno, marker, last_is_voice, ignore, codec, rtp_pause_threshold_ms);
 }
 
+/* Ensure all hot per-packet ast_channel + ast_jb fields stay within the first 2 cache lines (128B) */
+typedef char ast_channel_hot_fits_2cl[(offsetof(struct ast_channel, jb) + offsetof(struct ast_jb, flags) + sizeof(((struct ast_jb *)0)->flags) <= 128) ? 1 : -1];
+
 void ast_jb_sim_step_3(struct ast_channel *ch_fix1, struct ast_channel *ch_fix2, struct ast_channel *ch_adapt,
 		       const struct timeval *header_ts, long frame_ts, int packetization, int seqno,
 		       char marker, int last_is_voice, char ignore, int codec,
@@ -934,9 +937,11 @@ void ast_jb_sim_step_3(struct ast_channel *ch_fix1, struct ast_channel *ch_fix2,
 	/* Overlap ch_fix2/ch_adapt header fetches with ch_fix1 execution (no demand load before ch_fix1) */
 	if (ch_fix2) {
 		__builtin_prefetch(ch_fix2, 1, 1);
+		__builtin_prefetch((const char *)ch_fix2 + 64, 1, 1);
 	}
 	if (ch_adapt) {
 		__builtin_prefetch(ch_adapt, 1, 1);
+		__builtin_prefetch((const char *)ch_adapt + 64, 1, 1);
 	}
 
 	if (ch_fix1) {

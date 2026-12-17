@@ -174,11 +174,11 @@ u_int8_t ip6hdr2::get_ext_headers(u_int8_t *ext_headers_type, u_int8_t ext_heade
 	if(ext_headers_count) {
 		*ext_headers_count = 0;
 	}
-	if(max_len && max_len < sizeof(ip6hdr2)) {
+	if(if_unlikely(max_len && max_len < sizeof(ip6hdr2))) {
 		return(-1);
 	}
 	u_int8_t nxt = this->nxt;
-	if(!is_ext_header(nxt)) {
+	if(if_likely(!is_ext_header(nxt))) {
 		return(nxt);
 	}
 	u_int32_t tot_len = get_tot_len();
@@ -186,22 +186,22 @@ u_int8_t ip6hdr2::get_ext_headers(u_int8_t *ext_headers_type, u_int8_t ext_heade
 	u_int32_t offset_ext_header = 0;
 	unsigned steps = 0;
 	while(is_ext_header(nxt)) {
-		if(steps >= IP6_EXT_HEADERS_MAX) {
+		if(if_unlikely(steps >= IP6_EXT_HEADERS_MAX)) {
 			return(-1);
 		}
 		u_int32_t min_ext_len = (nxt == IPPROTO_FRAGMENT) ? sizeof(ip6_frag) : sizeof(ip6_ext);
-		if(sizeof(ip6hdr2) + offset_ext_header + min_ext_len > limit) {
+		if(if_unlikely(sizeof(ip6hdr2) + offset_ext_header + min_ext_len > limit)) {
 			return(-1);
 		}
 		u_char *header = (u_char*)this + sizeof(ip6hdr2) + offset_ext_header;
 		u_int16_t ext_header_size = get_ext_header_size(header, nxt);
-		if(!ext_header_size ||
+		if(if_unlikely(!ext_header_size ||
 		   sizeof(ip6hdr2) + offset_ext_header + ext_header_size > limit ||
-		   offset_ext_header + ext_header_size >= 0xFFFF - sizeof(ip6hdr2)) {
+		   offset_ext_header + ext_header_size >= 0xFFFF - sizeof(ip6hdr2))) {
 			return(-1);
 		}
 		if(ext_headers_type) {
-			if(*ext_headers_count >= ext_headers_max) {
+			if(if_unlikely(*ext_headers_count >= ext_headers_max)) {
 				return(-1);
 			}
 			ext_headers_type[*ext_headers_count] = nxt;
@@ -222,7 +222,7 @@ u_int16_t ip6hdr2::get_ext_headers_len(u_int8_t *proto, unsigned max_len) {
 	u_int8_t ext_headers_type[IP6_EXT_HEADERS_MAX];
 	u_int8_t ext_headers_count;
 	u_int8_t nxt = get_ext_headers(ext_headers_type, sizeof(ext_headers_type) / sizeof(ext_headers_type[0]), &ext_headers_count, max_len);
-	if(nxt == (u_int8_t)-1) {
+	if(if_unlikely(nxt == (u_int8_t)-1)) {
 		return(-1);
 	}
 	if(proto) {
@@ -239,7 +239,7 @@ u_int16_t ip6hdr2::get_ext_header_offset(u_int8_t header_id, unsigned max_len) {
 	u_int8_t ext_headers_type[IP6_EXT_HEADERS_MAX];
 	u_int8_t ext_headers_count;
 	u_int8_t nxt = get_ext_headers(ext_headers_type, sizeof(ext_headers_type) / sizeof(ext_headers_type[0]), &ext_headers_count, max_len);
-	if(nxt == (u_int8_t)-1 || ext_headers_count == 0) {
+	if(if_unlikely(nxt == (u_int8_t)-1) || if_likely(ext_headers_count == 0)) {
 		return(-1);
 	}
 	u_int16_t offset = sizeof(ip6hdr2);
@@ -256,7 +256,7 @@ u_int8_t iphdr2::get_protocol_slow(unsigned max_len) {
 	if(version == 4) {
 		if(_protocol == IPPROTO_ESP) {
 			u_int32_t tot_len = get_tot_len();
-			if(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len)) {
+			if(if_likely(tot_len >= IPPROTO_ESP_FOOTER_SIZE && (!max_len || tot_len <= max_len))) {
 				return(*(u_int8_t*)((u_char*)this + tot_len - IPPROTO_ESP_FOOTER_SIZE + 1));
 			}
 		}
