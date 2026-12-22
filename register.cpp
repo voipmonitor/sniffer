@@ -1682,15 +1682,22 @@ string Registers::getDataTableJson(char *params, bool *zip) {
 	string filter = jsonParams.getValue("filter");
 	string filter_user_restr = jsonParams.getValue("filter_user_restr");
 	cRegisterFilter *regFilter = NULL;
-	if(records.size() && (!filter.empty() || !filter_user_restr.empty())) {
-		regFilter = new FILE_LINE(0) cRegisterFilter(filter.c_str());
+	cRecordUserRestrFilter *regUserRestrFilter = NULL;
+	if(records.size()) {
 		if(!filter.empty()) {
 			// cout << "FILTER: " << filter << endl;
-			regFilter->setFilter(filter.c_str());
+			regFilter = new FILE_LINE(0) cRegisterFilter(filter.c_str());
 		}
 		if(!filter_user_restr.empty()) {
 			// cout << "FILTER (user_restr): " << filter_user_restr << endl;
-			regFilter->setFilter(filter_user_restr.c_str());
+			static const cRecordUserRestrFilter::sFieldMap regUserRestrFields = {
+				{ rf_sipcallerip, rf_sipcalledip },
+				{ rf_from_num, rf_to_num, rf_contact_num },
+				{ rf_from_domain, rf_to_domain, rf_contact_domain },
+				rf_vlan,
+				"sipcallerip", "from_num", "from_domain"
+			};
+			regUserRestrFilter = new FILE_LINE(0) cRecordUserRestrFilter(filter_user_restr.c_str(), regUserRestrFields);
 		}
 	}
 	bool country_lazy_sipcallerip = false,
@@ -1739,17 +1746,24 @@ string Registers::getDataTableJson(char *params, bool *zip) {
 	}
 	header += "]";
 	table = "[" + header;
-	if(regFilter) {
+	if(regFilter || regUserRestrFilter) {
 		for(list<RecordArray>::iterator iter_rec = records.begin(); iter_rec != records.end(); ) {
-			if(!regFilter->check(&(*iter_rec))) {
+			if((regFilter && !regFilter->check(&(*iter_rec))) ||
+			   (regUserRestrFilter && !regUserRestrFilter->check(&(*iter_rec)))) {
 				iter_rec->free();
 				records.erase(iter_rec++);
 			} else {
 				iter_rec++;
 			}
 		}
-		delete regFilter;
-		regFilter = NULL;
+		if(regFilter) {
+			delete regFilter;
+			regFilter = NULL;
+		}
+		if(regUserRestrFilter) {
+			delete regUserRestrFilter;
+			regUserRestrFilter = NULL;
+		}
 	}
 	if(records.size() && duplicityOnlyById && duplicityOnlyCheckId) {
 		map<pair<RecordArrayField2, RecordArrayField2>, list<RecordArrayField2> > dupl_map;

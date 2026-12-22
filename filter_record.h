@@ -628,4 +628,74 @@ string cRecordFilterItem_base::getField_string(void *rec) {
 }
 
 
+class cRecordUserRestrFilter {
+public:
+	struct sFieldMap {
+		int ip[2];
+		int num[3];
+		int domain[3];
+		int vlan;
+		const char *key_ip;
+		const char *key_num;
+		const char *key_domain;
+	};
+public:
+	cRecordUserRestrFilter(const char *filterJson, const sFieldMap &fieldMap);
+	bool check(const RecordArray *rec);
+private:
+	struct sPattern {
+		string pattern;
+		bool boundLeft;
+		bool boundRight;
+		sPattern(const char *str);
+		bool match(const string &val) const;
+	};
+	struct sNumInterval {
+		string eq_str;
+		size_t eq_length;
+		size_t num_length;
+		long long interval_from;
+		long long interval_to;
+		bool has_from;
+		bool has_to;
+		bool suffix;
+		static bool parse(const string &str, sNumInterval *out);
+		bool match(const string &val) const;
+	};
+	struct sIpRules {
+		bool enabled;
+		bool has_white;
+		bool has_black;
+		ListIP white;
+		ListIP black;
+		sIpRules();
+		void parse(const string &str);
+		bool match(const RecordArray *rec, const int ipFields[2]);
+	};
+	struct sStringRules {
+		bool enabled;
+		bool has_white;
+		bool has_black;
+		vector<sPattern> white;
+		vector<sPattern> black;
+		vector<sNumInterval> white_iv;
+		vector<sNumInterval> black_iv;
+		sStringRules();
+		void parse(const string &str, bool enableIntervals);
+		bool match(const vector<string> &values) const;
+	};
+private:
+	static bool collectStrings(const RecordArray *rec, const int fieldIdx[3], vector<string> *out);
+	static string stripPercentAndTrim(const string &src);
+	static long long parseNumvalInt(const char *s, size_t len);
+private:
+	sFieldMap fields;
+	bool use_or;
+	sIpRules ip_rules;
+	sStringRules num_rules;
+	sStringRules dom_rules;
+	sStringRules vlan_rules;
+};
+
+
 #endif
