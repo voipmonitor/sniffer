@@ -164,6 +164,7 @@ bool opt_cdr_problems_partition_oldver[3] = { false, false, false };
 bool opt_cdr_summary_partition_oldver[2] = { false, false };
 bool opt_rtp_stat_partition_oldver = false;
 bool opt_log_sensor_partition_oldver = false;
+bool opt_sensor_stat_partition_oldver = false;
 sExistsColumns existsColumns;
 sTablesCharset tablesCharset;
 SqlDb::eSupportPartitions supportPartitions = SqlDb::_supportPartitions_ok;
@@ -9017,6 +9018,33 @@ bool SqlDb_mysql::createSchema_tables_other(int connectId) {
 			string(" PARTITION BY RANGE COLUMNS(`time`)(\
 				 PARTITION ") + partDayName + " VALUES LESS THAN ('" + limitDay + "') engine innodb)") :
 		""));
+
+	this->query(string(
+	"CREATE TABLE IF NOT EXISTS `sensor_stat_legend` (\
+			`legend_id` bigint unsigned NOT NULL,\
+			`schema_ver` smallint unsigned NOT NULL,\
+			`sniffer_version` varchar(64) DEFAULT NULL,\
+			`created_at` datetime NOT NULL,\
+			`legend` mediumtext NOT NULL,\
+			PRIMARY KEY (`legend_id`)\
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8;"));
+
+	this->query(string(
+	"CREATE TABLE IF NOT EXISTS `sensor_stat` (\
+			`id_sensor` smallint unsigned NOT NULL,\
+			`time` datetime NOT NULL,\
+			`legend_id` bigint unsigned NOT NULL,\
+			`data` mediumtext NOT NULL,\
+			PRIMARY KEY (`id_sensor`, `time`),\
+			KEY `time` (`time`)\
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8 ") + compress +
+	(supportPartitions != _supportPartitions_na ?
+		(opt_sensor_stat_partition_oldver ?
+			string(" PARTITION BY RANGE (to_days(`time`))(\
+				 PARTITION ") + partMonthName + " VALUES LESS THAN (to_days('" + limitMonth + "')) engine innodb)" :
+			string(" PARTITION BY RANGE COLUMNS(`time`)(\
+				 PARTITION ") + partMonthName + " VALUES LESS THAN ('" + limitMonth + "') engine innodb)") :
+		""));
 	
 	if(opt_ssl_store_sessions) {
 		this->createTable("ssl_sessions:auto");
@@ -10427,6 +10455,7 @@ void SqlDb_mysql::checkDbMode() {
 				}
 				opt_rtp_stat_partition_oldver = true;
 				opt_log_sensor_partition_oldver = true;
+				opt_sensor_stat_partition_oldver = true;
 				for(int by_type = 0; by_type < 3; by_type++) {
 					opt_cdr_problems_partition_oldver[by_type] = true;
 				}
@@ -10482,6 +10511,10 @@ void SqlDb_mysql::checkDbMode() {
 				if(this->isOldVerPartition("log_sensor")) {
 					opt_log_sensor_partition_oldver = true;
 					syslog(LOG_NOTICE, "table log_sensor contain old mode partitions");
+				}
+				if(this->isOldVerPartition("sensor_stat")) {
+					opt_sensor_stat_partition_oldver = true;
+					syslog(LOG_NOTICE, "table sensor_stat contain old mode partitions");
 				}
 			}
 		}
@@ -12604,6 +12637,12 @@ void createMysqlPartitionsLogSensor() {
 	partitionsServiceIsInProgress = 0;
 }
 
+void createMysqlPartitionsSensorStat() {
+	partitionsServiceIsInProgress = 1;
+	createMysqlPartitionsTable("sensor_stat", opt_sensor_stat_partition_oldver, true, 'm');
+	partitionsServiceIsInProgress = 0;
+}
+
 void createMysqlPartitionsBillingAgregation(SqlDb *sqlDb) {
 	cBillingAgregationSettings agregSettingsInst;
 	agregSettingsInst.load(sqlDb);
@@ -12990,6 +13029,11 @@ void dropMysqlPartitionsRtpStat() {
 void dropMysqlPartitionsLogSensor() {
 	extern int opt_cleandatabase_log_sensor;
 	dropMysqlPartitionsTable("log_sensor", opt_cleandatabase_log_sensor, 0);
+}
+
+void dropMysqlPartitionsSensorStat() {
+	extern int opt_cleandatabase_sensor_stat;
+	dropMysqlPartitionsTable("sensor_stat", opt_cleandatabase_sensor_stat, 0, 'm');
 }
 
 void dropMysqlPartitionsBillingAgregation() {
@@ -13464,6 +13508,8 @@ void sCreatePartitions::init() {
 	dropRtpStat = false;
 	createLogSensor = false;
 	dropLogSensor = false;
+	createSensorStat = false;
+	dropSensorStat = false;
 	createIpacc = false;
 	createBilling = false;
 	dropBilling = false;
@@ -13479,6 +13525,7 @@ bool sCreatePartitions::isSet() {
 	       createCdrSummary || dropCdrSummary ||
 	       createRtpStat || dropRtpStat ||
 	       createLogSensor || dropLogSensor ||
+	       createSensorStat || dropSensorStat ||
 	       createIpacc || 
 	       createBilling || dropBilling ||
 	       dropBySize);
@@ -13554,6 +13601,9 @@ void sCreatePartitions::doCreatePartitions() {
 	if(this->createLogSensor) {
 		createMysqlPartitionsLogSensor();
 	}
+	if(this->createSensorStat) {
+		createMysqlPartitionsSensorStat();
+	}
 	if(this->createIpacc) {
 		createMysqlPartitionsIpacc();
 	}
@@ -13583,6 +13633,9 @@ void sCreatePartitions::doDropPartitions() {
 	}
 	if(this->dropLogSensor) {
 		dropMysqlPartitionsLogSensor();
+	}
+	if(this->dropSensorStat) {
+		dropMysqlPartitionsSensorStat();
 	}
 	if(this->dropBilling) {
 		dropMysqlPartitionsBillingAgregation();
@@ -13682,6 +13735,8 @@ cCreatePartitions::cCreatePartitions() {
 	dropPartitionRtpStatAt = 0;
 	createPartitionLogSensorAt = 0;
 	dropPartitionLogSensorAt = 0;
+	createPartitionSensorStatAt = 0;
+	dropPartitionSensorStatAt = 0;
 	createPartitionIpaccAt = 0;
 	createPartitionBillingAgregationAt = 0;
 	dropPartitionBillingAgregationAt = 0;
@@ -13789,6 +13844,16 @@ void cCreatePartitions::run(bool firstIter) {
 		if(!opt_disable_partition_operations_drop && check_time_partition_operation(dropPartitionLogSensorAt)) {
 			create_partitions.dropLogSensor = true;
 			dropPartitionLogSensorAt = actTime;
+		}
+	}
+	if(true /* sensor_stat */) {
+		if(!opt_disable_partition_operations_create && check_time_partition_operation(createPartitionSensorStatAt)) {
+			create_partitions.createSensorStat = true;
+			createPartitionSensorStatAt = actTime;
+		}
+		if(!opt_disable_partition_operations_drop && check_time_partition_operation(dropPartitionSensorStatAt)) {
+			create_partitions.dropSensorStat = true;
+			dropPartitionSensorStatAt = actTime;
 		}
 	}
 	if(opt_ipaccount) {
@@ -13982,6 +14047,8 @@ void cPartitions::fillTables(SqlDb *sqlDb) {
 	addTable("rtp_stat", "rtp_stat");
 	// LOG_SENSOR
 	addTable("log_sensor", "log_sensor");
+	// SENSOR_STAT
+	addTable("sensor_stat", "sensor_stat");
 }
 
 void cPartitions::fillPartitions(SqlDb *sqlDb, const char *datadir, const char *database) {
@@ -14186,6 +14253,7 @@ bool cPartitions::cleanup_by_size(const char *datadir, const char *database) {
 	extern int opt_cleandatabase_cdr_summary_size;
 	extern int opt_cleandatabase_rtp_stat_size;
 	extern int opt_cleandatabase_log_sensor_size;
+	extern int opt_cleandatabase_sensor_stat_size;
 	if(opt_cleandatabase_size || opt_cleandatabase_min_free_size) {
 		 cleanup_by_size(opt_cleandatabase_size, opt_cleandatabase_min_free_size, sqlDb, datadir, database);
 	}
@@ -14230,6 +14298,9 @@ bool cPartitions::cleanup_by_size(const char *datadir, const char *database) {
 	}
 	if(opt_cleandatabase_log_sensor_size) {
 		cleanup_group_by_size("log_sensor", opt_cleandatabase_log_sensor_size, sqlDb);
+	}
+	if(opt_cleandatabase_sensor_stat_size) {
+		cleanup_group_by_size("sensor_stat", opt_cleandatabase_sensor_stat_size, sqlDb);
 	}
 	delete sqlDb;
 	return(true);

@@ -1792,6 +1792,13 @@ string getIpaccCpuUsagePerc(int pstatDataIndex) {
 	return("");
 }
 
+unsigned getIpaccSaveThreadsCount() {
+	if(IPACC) {
+		return(IPACC->getSaveThreadCount());
+	}
+	return(0);
+}
+
 void initIpacc() {
 	IPACC = new FILE_LINE(12015) Ipacc;
 }

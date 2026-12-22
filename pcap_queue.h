@@ -600,6 +600,8 @@ struct sPcapStatData {
 	struct sTarCPU {
 		vector_simple<double> cpu_spool1;
 		vector_simple<double> cpu_spool2;
+		int threads_spool1;
+		int threads_spool2;
 		bool valid;
 		sTarCPU() { memset((void*)this, 0, sizeof(*this)); }
 		void load(int pstatDataIndex);
@@ -621,6 +623,7 @@ struct sPcapStatData {
 			double cpu_dpdk_worker;
 			bool cpu_dpdk_worker_valid;
 			vector_simple<double> cpu_dpdk_rte_read;
+			int dpdk_rte_read_count;
 			double cpu_dpdk_rte_worker;
 			bool cpu_dpdk_rte_worker_valid;
 			double cpu_dpdk_rte_worker_slave;
@@ -664,6 +667,7 @@ struct sPcapStatData {
 		double cpu_capture;
 		double cpu_write;
 		vector_simple<double> cpu_next;
+		int next_threads_count;
 		bool cpu_write_valid;
 		bool valid;
 		sT0() { memset((void*)this, 0, sizeof(*this)); }
@@ -693,6 +697,7 @@ struct sPcapStatData {
 			unsigned long aloc_stack;
 			unsigned long alloc_alloc;
 			vector_simple<double> cpu_next;
+			int next_count;
 			sPreproc() { memset((void*)this, 0, sizeof(*this)); }
 		};
 		double cpu_mirror;
@@ -701,9 +706,11 @@ struct sPcapStatData {
 		bool cpu_pb_valid;
 		double cpu_detach;
 		vector_simple<double> cpu_detach_next;
+		int detach_next_count;
 		bool cpu_detach_valid;
 		double cpu_defrag;
 		vector_simple<double> cpu_defrag_next;
+		int defrag_next_count;
 		bool cpu_defrag_valid;
 		double cpu_dedup;
 		bool cpu_dedup_valid;
@@ -711,6 +718,7 @@ struct sPcapStatData {
 		bool cpu_esp_valid;
 		double cpu_detach2;
 		vector_simple<double> cpu_detach2_next;
+		int detach2_next_count;
 		bool cpu_detach2_valid;
 		double cpu_ipacc;
 		bool cpu_ipacc_valid;
@@ -718,7 +726,9 @@ struct sPcapStatData {
 		double cpu_rtp_rh_main;
 		bool cpu_rtp_rh_main_valid;
 		vector_simple<double> cpu_rtp_rh_next;
+		int rtp_rh_next_count;
 		vector_simple<double> cpu_rtp_rd;
+		int rtp_rd_count;
 		double cpu_sum;
 		double cpu_sum_for_rrd;
 		int threads_count;
@@ -850,6 +860,7 @@ struct sPcapStatData {
 	} ribbonsbc;
 	struct sAsyncCloseCPU {
 		vector_simple<double> cpu_perc;
+		int threads_count;
 		bool valid;
 		sAsyncCloseCPU() { memset((void*)this, 0, sizeof(*this)); }
 		void load(int pstatDataIndex);
@@ -873,6 +884,8 @@ struct sPcapStatData {
 	} async_close_queue;
 	struct sStoring {
 		vector_simple<double> cpu_perc;
+		int threads_count;
+		int next_threads_count;
 		bool valid;
 		sStoring() { memset((void*)this, 0, sizeof(*this)); }
 		void load(int pstatDataIndex);
@@ -888,6 +901,7 @@ struct sPcapStatData {
 		u_int64_t delay_us;
 		u_int64_t queue_size;
 		u_int64_t remote_queue_size;
+		int threads_count;
 		bool cpu_valid;
 		bool requests_valid;
 		bool queue_valid;
@@ -939,6 +953,7 @@ struct sPcapStatData {
 	} charts_store;
 	struct sIpacc {
 		string_simple cpu_perc;
+		int save_threads_count;
 		bool valid;
 		sIpacc() { memset((void*)this, 0, sizeof(*this)); }
 		void load();

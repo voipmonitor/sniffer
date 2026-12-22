@@ -5311,7 +5311,6 @@ public:
 			}
 		}
 	};
-private:
 	struct sTraffic {
 		sTraffic() {
 			memset((void*)this, 0, sizeof(*this));
@@ -5349,6 +5348,16 @@ private:
 		sTraffic traffic;
 		sBufferPush buffer_push;
 	};
+	struct sSnapshot {
+		sSnapshot() : sum_cpu(0), d_state_count(0), threads_total(0), valid(false) {}
+		double sum_cpu;
+		int d_state_count;
+		int threads_total;
+		bool valid;
+		list<sDescrCpuPerc> threads;
+		map<int, string> all_tids;
+	};
+private:
 	struct sSession {
 		sSession() : last_access_us(0) {}
 		~sSession() {
@@ -5368,18 +5377,19 @@ public:
 	sThread *getSelfThread();
 	static sThread *getSelfThreadData();
 	void setSchedPolPriority(int indexPstat);
+	void collect(int indexPstat, sSnapshot *out, int outputFlags = 0, bool collectExt = true);
+	string formatOutput(const sSnapshot &snap, int outputFlags, int cpu_perc_min = 0, int columns = 1);
 	string output(int indexPstat, int outputFlags, int cpu_perc_min = 0, int columns = 1);
 	string output(int uid, int outputFlags, bool useSession, int columns = 1);  // session-based version
 	void cleanupSessions(u_int64_t max_age_us = 120000000ULL);  // 120 sec default
 private:
-	string output(list<sDescrCpuPerc> *descrPerc, int outputFlags, int cpu_perc_min = 0, int columns = 1);
 	double getCpuUsagePerc(sThread *thread, sThreadStatData *stat);
 	context_switches_data getContextSwitches(sThread *thread, sThreadStatData *stat);
 	u_int64_t getUsleep(sThread *thread, sThreadStatData *stat);
 	u_int64_t getTimeUS(sThread *thread, sThreadStatData *stat);
 	bool evalTraffic(sThread *thread, sTraffic *traffic, sThreadStatData *stat, u_int64_t time_us);
 	bool evalBufferPush(sThread *thread, sBufferPush *buffer_push, sThreadStatData *stat, u_int64_t time_us);
-	int evalThreadStat(sThread *thread, sThreadStatData *stat, sDescrCpuPerc *dp, int outputFlags, u_int64_t time_us, double *cpu_perc);
+	int evalThreadStat(sThread *thread, sThreadStatData *stat, sDescrCpuPerc *dp, int outputFlags, u_int64_t time_us, double *cpu_perc, bool collectExt = true);
 	sSession* getOrCreateSession(int uid);
 	sThreadStatData* getOrCreateSessionThreadData(sSession *session, int tid);
 	void tm_lock() {
@@ -5423,7 +5433,26 @@ public:
 			return(this->cpu_perc > other.cpu_perc);
 		}
 	};
+	struct sSnapshot {
+		sSnapshot() : sum_cpu(0), sum_self(0), sum_other(0), d_state_count(0),
+			      sys_us(0), sys_sy(0), sys_id(0), sys_wa(0),
+			      cpu_count(0), sys_valid(false), valid(false) {}
+		double sum_cpu;
+		double sum_self;
+		double sum_other;
+		int d_state_count;
+		double sys_us;
+		double sys_sy;
+		double sys_id;
+		double sys_wa;
+		int cpu_count;
+		bool sys_valid;
+		bool valid;
+		list<sProcessCpuPerc> processes;
+	};
 	cProcessMonitor();
+	bool collect(sSnapshot *out, int outputFlags = 0);
+	string formatOutput(const sSnapshot &snap, int outputFlags, int cpu_perc_min = 0);
 	string output(int outputFlags, int cpu_perc_min = 0);
 private:
 	map<int, sProcessStatData> processes;

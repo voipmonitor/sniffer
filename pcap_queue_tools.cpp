@@ -1305,6 +1305,12 @@ void sPcapStatData::sTarCPU::load(int pstatDataIndex) {
 	extern TarQueue *tarQueue[2];
 	for(int i = 0; i < 2; i++) {
 		if(!tarQueue[i]) continue;
+		if(i == 0) {
+			threads_spool1 = tarQueue[i]->maxthreads;
+		} else {
+			threads_spool2 = tarQueue[i]->maxthreads;
+		}
+		valid = true;
 		for(int j = 0; j < tarQueue[i]->maxthreads; j++) {
 			double tar_cpu = tarQueue[i]->getCpuUsagePerc(j, pstatDataIndex);
 			if(tar_cpu > 0) {
@@ -2094,7 +2100,8 @@ void sPcapStatData::sRibbonsbc::get_values(vector<sValue> &out) const {
 void sPcapStatData::sAsyncCloseCPU::load(int pstatDataIndex) {
 	extern AsyncClose *asyncClose;
 	if(!asyncClose) return;
-	for(int i = 0; i < asyncClose->getCountThreads(); i++) {
+	threads_count = asyncClose->getCountThreads();
+	for(int i = 0; i < threads_count; i++) {
 		double tac_cpu = asyncClose->getCpuUsagePerc(i, pstatDataIndex);
 		if(tac_cpu >= 0) {
 			cpu_perc.push_back(tac_cpu);
@@ -2181,6 +2188,12 @@ void sPcapStatData::sAsyncCloseQueue::get_values(vector<sValue> &out) const {
 
 void sPcapStatData::sStoring::load(int pstatDataIndex) {
 	extern void storing_cdr_getCpuUsagePerc(vector<double> *cpu_perc, int pstatDataIndex);
+	extern int storing_cdr_tid;
+	extern volatile int storing_cdr_next_threads_count;
+	if(storing_cdr_tid) {
+		next_threads_count = storing_cdr_next_threads_count;
+		threads_count = 1 + next_threads_count;
+	}
 	vector<double> cpu;
 	storing_cdr_getCpuUsagePerc(&cpu, pstatDataIndex);
 	if(!cpu.empty()) {
@@ -2221,6 +2234,7 @@ void sPcapStatData::sStoring::get_values(vector<sValue> &out) const {
 
 void sPcapStatData::sCharts::load(int pstatDataIndex) {
 	extern Calltable *calltable;
+	threads_count = calltable->getChartsCacheThreadsCount();
 	double chc_cpu_avg;
 	string chc_cpu = calltable->processCallsInChartsCache_cpuUsagePerc(&chc_cpu_avg, pstatDataIndex);
 	size_t ch_q = calltable->calls_charts_cache_queue.size();
@@ -2419,6 +2433,7 @@ void sPcapStatData::sChartsStore::get_values(vector<sValue> &out) const {
 }
 
 void sPcapStatData::sIpacc::load() {
+	save_threads_count = getIpaccSaveThreadsCount();
 	string ipaccCpu = getIpaccCpuUsagePerc(0);
 	if(!ipaccCpu.empty()) {
 		cpu_perc = ipaccCpu;

@@ -5605,6 +5605,7 @@ public:
 	void processCallsInChartsCache_thread_add();
 	void processCallsInChartsCache_thread_remove();
 	bool chartsCacheThreadIsRunning();
+	int getChartsCacheThreadsCount() const { return(chc_threads_count); }
 	string processCallsInChartsCache_cpuUsagePerc(double *avg, int pstatDataIndex);
 	double processCallsInChartsCache_store_thread_cpuUsagePerc(int pstatDataIndex);
 

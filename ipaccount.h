@@ -214,6 +214,7 @@ public:
 	void startThread();
 	void stopThread();
 	string getCpuUsagePerc(int pstatDataIndex);
+	unsigned getSaveThreadCount() const { return(save_thread_count); }
 private:
 	void *outThreadFunction();
 	void lock_map_ipacc_data() {
@@ -482,6 +483,7 @@ int refreshCustIpCache();
 unsigned int lengthIpaccBuffer();
 unsigned int sizeIpaccBuffer();
 string getIpaccCpuUsagePerc(int pstatDataIndex);
+unsigned getIpaccSaveThreadsCount();
 void initIpacc();
 void termIpacc();
 void ipaccStartThread();

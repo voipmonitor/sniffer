@@ -10626,21 +10626,44 @@ void cThreadMonitor::setSchedPolPriority(int indexPstat) {
 	}
 }
 
-string cThreadMonitor::output(int indexPstat, int outputFlags, int cpu_perc_min, int columns) {
-	list<sDescrCpuPerc> descrPerc;
+void cThreadMonitor::collect(int indexPstat, sSnapshot *out, int outputFlags, bool collectExt) {
+	if(!out) {
+		return;
+	}
+	*out = sSnapshot();
 	u_int64_t time_us = ::getTimeUS();
+	bool has_delta = false;
 	tm_lock();
+	out->threads_total = (int)threads.size();
 	map<int, sThread*>::iterator iter;
 	for(iter = threads.begin(); iter != threads.end(); iter++) {
+		out->all_tids[iter->second->tid] = iter->second->description;
 		sDescrCpuPerc dp;
 		double cpu_perc = 0;
-		int use_counter = evalThreadStat(iter->second, &iter->second->stat[indexPstat], &dp, outputFlags, time_us, &cpu_perc);
+		int use_counter = evalThreadStat(iter->second, &iter->second->stat[indexPstat], &dp, outputFlags, time_us, &cpu_perc, collectExt);
+		if(cpu_perc >= 0) {
+			has_delta = true;
+		}
 		if(use_counter > 0) {
-			descrPerc.push_back(dp);
+			out->sum_cpu += dp.cpu_perc;
+			if(dp.state == 'D') {
+				out->d_state_count++;
+			}
+			out->threads.push_back(dp);
 		}
 	}
 	tm_unlock();
-	return(output(&descrPerc, outputFlags, cpu_perc_min, columns));
+	if(!(outputFlags & _of_no_sort)) {
+		out->threads.sort();
+	}
+	out->valid = has_delta;
+}
+
+string cThreadMonitor::output(int indexPstat, int outputFlags, int cpu_perc_min, int columns) {
+	sSnapshot snap;
+	bool collectExt = !(outputFlags & _of_line) || (outputFlags & _of_json) || (outputFlags & _of_only_traffic);
+	collect(indexPstat, &snap, outputFlags, collectExt);
+	return(formatOutput(snap, outputFlags, cpu_perc_min, columns));
 }
 
 // Session-based output method
@@ -10653,7 +10676,7 @@ string cThreadMonitor::output(int uid, int outputFlags, bool useSession, int col
 	// Clean up old sessions periodically
 	cleanupSessions();
 
-	list<sDescrCpuPerc> descrPerc;
+	sSnapshot snap;
 	u_int64_t time_us = ::getTimeUS();
 
 	tm_lock();
@@ -10661,35 +10684,37 @@ string cThreadMonitor::output(int uid, int outputFlags, bool useSession, int col
 
 	sSession *session = getOrCreateSession(uid);
 	session->last_access_us = time_us;
+	snap.threads_total = (int)threads.size();
 	
 	for(std::map<int, sThread*>::iterator iter = threads.begin(); iter != threads.end(); ++iter) {
 		sThreadStatData *stat = getOrCreateSessionThreadData(session, iter->second->tid);
 		sDescrCpuPerc dp;
 		double cpu_perc = 0;
 		int use_counter = evalThreadStat(iter->second, stat, &dp, outputFlags, time_us, &cpu_perc);
+		if(cpu_perc >= 0) {
+			snap.valid = true;
+		}
 		if(use_counter > 0) {
-			descrPerc.push_back(dp);
+			snap.sum_cpu += dp.cpu_perc;
+			if(dp.state == 'D') {
+				snap.d_state_count++;
+			}
+			snap.threads.push_back(dp);
 		}
 	}
 
 	sessions_unlock();
 	tm_unlock();
+	if(!(outputFlags & _of_no_sort)) {
+		snap.threads.sort();
+	}
 	
-	return(output(&descrPerc, outputFlags, 0, columns));
+	return(formatOutput(snap, outputFlags, 0, columns));
 }
 
-string cThreadMonitor::output(list<sDescrCpuPerc> *descrPerc, int outputFlags, int cpu_perc_min, int columns) {
-	double sum_cpu = 0;
-	int d_count = 0;
-	for(list<sDescrCpuPerc>::iterator iter_dp = descrPerc->begin(); iter_dp != descrPerc->end(); iter_dp++) {
-		sum_cpu += iter_dp->cpu_perc;
-		if(iter_dp->state == 'D') {
-			d_count++;
-		}
-	}
-	if(!(outputFlags & _of_no_sort)) {
-		descrPerc->sort();
-	}
+string cThreadMonitor::formatOutput(const sSnapshot &snap, int outputFlags, int cpu_perc_min, int columns) {
+	double sum_cpu = snap.sum_cpu;
+	int d_count = snap.d_state_count;
 	if(outputFlags & _of_json) {
 		JsonExport json;
 		json.add("cpu_all", sum_cpu);
@@ -10702,7 +10727,7 @@ string cThreadMonitor::output(list<sDescrCpuPerc> *descrPerc, int outputFlags, i
 		json.add("la_5", la_5);
 		json.add("la_15", la_15);
 		JsonExport *threads = json.addArray("threads");
-		for(list<sDescrCpuPerc>::iterator iter_dp = descrPerc->begin(); iter_dp != descrPerc->end(); iter_dp++) {
+		for(list<sDescrCpuPerc>::const_iterator iter_dp = snap.threads.begin(); iter_dp != snap.threads.end(); iter_dp++) {
 			if(iter_dp->cpu_perc < cpu_perc_min && iter_dp->state != 'D') {
 				continue;
 			}
@@ -10733,7 +10758,7 @@ string cThreadMonitor::output(list<sDescrCpuPerc> *descrPerc, int outputFlags, i
 			if(iter_dp->usleep && iter_dp->time_us) {
 				thread->add("usleep_perc", (double)iter_dp->usleep / iter_dp->time_us * 100);
 			}
-			sTraffic *iter_tr = &iter_dp->traffic;
+			const sTraffic *iter_tr = &iter_dp->traffic;
 			if(iter_tr->packets_cnt_in > 0 || iter_tr->packets_cnt_out > 0) {
 				JsonExport *traffic = thread->addObject("traffic");
 				traffic->add("packets_in", iter_tr->packets_cnt_in);
@@ -10742,7 +10767,7 @@ string cThreadMonitor::output(list<sDescrCpuPerc> *descrPerc, int outputFlags, i
 				traffic->add("bytes_out", iter_tr->packets_size_out);
 				traffic->add("time_us", iter_tr->time_us);
 			}
-			sBufferPush *iter_bp = &iter_dp->buffer_push;
+			const sBufferPush *iter_bp = &iter_dp->buffer_push;
 			if(iter_bp->cnt_all > 0) {
 				JsonExport *buffer_push = thread->addObject("buffer_push");
 				buffer_push->add("cnt_all", iter_bp->cnt_all);
@@ -10755,7 +10780,7 @@ string cThreadMonitor::output(list<sDescrCpuPerc> *descrPerc, int outputFlags, i
 	ostringstream outStr;
 	int counter = 0;
 	int maxDescrLength = 45;
-	for(list<sDescrCpuPerc>::iterator iter_dp = descrPerc->begin(); iter_dp != descrPerc->end(); iter_dp++) {
+	for(list<sDescrCpuPerc>::const_iterator iter_dp = snap.threads.begin(); iter_dp != snap.threads.end(); iter_dp++) {
 		if(iter_dp->cpu_perc < cpu_perc_min && iter_dp->state != 'D') {
 			continue;
 		}
@@ -10819,7 +10844,7 @@ string cThreadMonitor::output(list<sDescrCpuPerc> *descrPerc, int outputFlags, i
 				}
 				// buffer push
 				outStr << "  ";
-				sBufferPush *iter_bp = &iter_dp->buffer_push;
+				const sBufferPush *iter_bp = &iter_dp->buffer_push;
 				if(iter_bp->cnt_all > 0) {
 				       outStr << "bf" << right << setw(6) << setprecision(1) << ((double)iter_bp->sum_usleep_full_loop / iter_bp->time_us * 100) << "%";
 				} else {
@@ -10828,7 +10853,7 @@ string cThreadMonitor::output(list<sDescrCpuPerc> *descrPerc, int outputFlags, i
 				if(sverb.sniffer_threads_ext > 1) {
 					// traffic
 					outStr << "  ";
-					sTraffic *iter_tr = &iter_dp->traffic;
+					const sTraffic *iter_tr = &iter_dp->traffic;
 					if(iter_tr->packets_cnt_in > 0 || iter_tr->packets_cnt_out > 0) {
 					       outStr << " " << setw(5) << right << format_metric((double)iter_tr->packets_cnt_in / iter_tr->time_us * 1e6, 3, "--- ") << "p"
 						      << " " << setw(5) << right << format_metric((double)iter_tr->packets_size_in * 8 / iter_tr->time_us * 1e6, 3, "--- ") << "b"
@@ -10918,7 +10943,7 @@ void cThreadMonitor::cleanupSessions(u_int64_t max_age_us) {
 	sessions_unlock();
 }
 
-int cThreadMonitor::evalThreadStat(sThread *thread, sThreadStatData *stat, sDescrCpuPerc *dp, int outputFlags, u_int64_t time_us, double *cpu_perc) {
+int cThreadMonitor::evalThreadStat(sThread *thread, sThreadStatData *stat, sDescrCpuPerc *dp, int outputFlags, u_int64_t time_us, double *cpu_perc, bool collectExt) {
 	int use_counter = (outputFlags & _of_all) ? 1 : 0;
 	*cpu_perc = this->getCpuUsagePerc(thread, stat);
 	if(*cpu_perc > 0) {
@@ -10931,14 +10956,16 @@ int cThreadMonitor::evalThreadStat(sThread *thread, sThreadStatData *stat, sDesc
 	if(dp->state == 'D') {
 		++use_counter;
 	}
-	dp->cs = this->getContextSwitches(thread, stat);
-	dp->time_us = this->getTimeUS(thread, stat);
-	dp->usleep = this->getUsleep(thread, stat);
-	if(evalTraffic(thread, &dp->traffic, stat, time_us)) {
-		++use_counter;
-	}
-	if(evalBufferPush(thread, &dp->buffer_push, stat, time_us)) {
-		++use_counter;
+	if(collectExt) {
+		dp->cs = this->getContextSwitches(thread, stat);
+		dp->time_us = this->getTimeUS(thread, stat);
+		dp->usleep = this->getUsleep(thread, stat);
+		if(evalTraffic(thread, &dp->traffic, stat, time_us)) {
+			++use_counter;
+		}
+		if(evalBufferPush(thread, &dp->buffer_push, stat, time_us)) {
+			++use_counter;
+		}
 	}
 	return(use_counter);
 }
@@ -10963,15 +10990,19 @@ cProcessMonitor::cProcessMonitor() {
 	prev_cpu_times_valid = false;
 }
 
-string cProcessMonitor::output(int outputFlags, int cpu_perc_min) {
+bool cProcessMonitor::collect(sSnapshot *out, int outputFlags) {
+	if(!out) {
+		return(false);
+	}
+	*out = sSnapshot();
 	unsigned long long int total_cpu_time = pstat_get_total_cpu_time();
 	if(!total_cpu_time) {
-		return("");
+		return(false);
 	}
 	int self_pid = getpid();
 	DIR *dp = opendir("/proc");
 	if(!dp) {
-		return("");
+		return(false);
 	}
 	for(map<int, sProcessStatData>::iterator iter = processes.begin(); iter != processes.end(); iter++) {
 		iter->second.seen = false;
@@ -11003,10 +11034,8 @@ string cProcessMonitor::output(int outputFlags, int cpu_perc_min) {
 		jiffytime = 1.0 / sysconf(_SC_CLK_TCK) * 100;
 	}
 	int cpu_count = get_cpu_count();
-	list<sProcessCpuPerc> procPerc;
-	double sum_self = 0;
-	double sum_other = 0;
-	int d_count = 0;
+	out->cpu_count = cpu_count;
+	bool has_delta = false;
 	map<int, sProcessStatData>::iterator iter = processes.begin();
 	while(iter != processes.end()) {
 		if(!iter->second.seen) {
@@ -11016,6 +11045,7 @@ string cProcessMonitor::output(int outputFlags, int cpu_perc_min) {
 		sProcessStatData *data = &iter->second;
 		if(data->pstat_prev.cpu_total_time &&
 		   data->pstat_curr.cpu_total_time > data->pstat_prev.cpu_total_time) {
+			has_delta = true;
 			unsigned long long int total_time_diff = data->pstat_curr.cpu_total_time - data->pstat_prev.cpu_total_time;
 			double cpu_perc = 100 *
 				((double)(data->pstat_curr.utime_ticks + data->pstat_curr.stime_ticks -
@@ -11025,7 +11055,7 @@ string cProcessMonitor::output(int outputFlags, int cpu_perc_min) {
 				cpu_perc = 0;
 			}
 			if(iter->first == self_pid) {
-				sum_self += cpu_perc;
+				out->sum_self += cpu_perc;
 			} else if(cpu_perc > 0 || data->pstat_curr.state == 'D' || (outputFlags & cThreadMonitor::_of_all)) {
 				sProcessCpuPerc pc;
 				pc.pid = iter->first;
@@ -11033,53 +11063,56 @@ string cProcessMonitor::output(int outputFlags, int cpu_perc_min) {
 				pc.cpu_perc = cpu_perc;
 				pc.state = data->pstat_curr.state;
 				if(pc.state == 'D') {
-					d_count++;
+					out->d_state_count++;
 				}
-				procPerc.push_back(pc);
-				sum_other += pc.cpu_perc;
+				out->processes.push_back(pc);
+				out->sum_other += pc.cpu_perc;
 			}
 		}
 		iter++;
 	}
-	double sum_cpu = sum_self + sum_other;
-	double sys_us = 0, sys_sy = 0, sys_id = 0, sys_wa = 0;
-	bool sys_valid = false;
+	out->sum_cpu = out->sum_self + out->sum_other;
 	cpu_times_data cpu_times;
 	if(pstat_get_cpu_times(&cpu_times)) {
 		if(prev_cpu_times_valid && cpu_times.total > prev_cpu_times.total) {
 			double total_diff = cpu_times.total - prev_cpu_times.total;
-			sys_us = (double)(cpu_times.user - prev_cpu_times.user) / total_diff * 100 * cpu_count;
-			sys_sy = (double)(cpu_times.system - prev_cpu_times.system) / total_diff * 100 * cpu_count;
-			sys_id = (double)(cpu_times.idle - prev_cpu_times.idle) / total_diff * 100 * cpu_count;
-			sys_wa = (double)(cpu_times.iowait - prev_cpu_times.iowait) / total_diff * 100 * cpu_count;
-			sys_valid = true;
+			out->sys_us = (double)(cpu_times.user - prev_cpu_times.user) / total_diff * 100 * cpu_count;
+			out->sys_sy = (double)(cpu_times.system - prev_cpu_times.system) / total_diff * 100 * cpu_count;
+			out->sys_id = (double)(cpu_times.idle - prev_cpu_times.idle) / total_diff * 100 * cpu_count;
+			out->sys_wa = (double)(cpu_times.iowait - prev_cpu_times.iowait) / total_diff * 100 * cpu_count;
+			out->sys_valid = true;
 		}
 		prev_cpu_times = cpu_times;
 		prev_cpu_times_valid = true;
 	}
 	if(!(outputFlags & cThreadMonitor::_of_no_sort)) {
-		procPerc.sort();
+		out->processes.sort();
 	}
+	out->valid = has_delta || out->sys_valid;
+	return(true);
+}
+
+string cProcessMonitor::formatOutput(const sSnapshot &snap, int outputFlags, int cpu_perc_min) {
 	if(outputFlags & cThreadMonitor::_of_json) {
 		JsonExport json;
-		json.add("cpu_all", sum_cpu);
-		json.add("cpu_self", sum_self);
-		json.add("cpu_other", sum_other);
-		json.add("d_state_count", d_count);
-		if(sys_valid) {
-			json.add("sys_us", sys_us);
-			json.add("sys_sy", sys_sy);
-			json.add("sys_id", sys_id);
-			json.add("sys_wa", sys_wa);
+		json.add("cpu_all", snap.sum_cpu);
+		json.add("cpu_self", snap.sum_self);
+		json.add("cpu_other", snap.sum_other);
+		json.add("d_state_count", snap.d_state_count);
+		if(snap.sys_valid) {
+			json.add("sys_us", snap.sys_us);
+			json.add("sys_sy", snap.sys_sy);
+			json.add("sys_id", snap.sys_id);
+			json.add("sys_wa", snap.sys_wa);
 		}
-		json.add("cpu_count", cpu_count);
+		json.add("cpu_count", snap.cpu_count);
 		double la_1, la_5, la_15;
 		getLoadAvg(&la_1, &la_5, &la_15);
 		json.add("la_1", la_1);
 		json.add("la_5", la_5);
 		json.add("la_15", la_15);
 		JsonExport *processes_json = json.addArray("processes");
-		for(list<sProcessCpuPerc>::iterator iter_pc = procPerc.begin(); iter_pc != procPerc.end(); iter_pc++) {
+		for(list<sProcessCpuPerc>::const_iterator iter_pc = snap.processes.begin(); iter_pc != snap.processes.end(); iter_pc++) {
 			if(iter_pc->cpu_perc < cpu_perc_min && iter_pc->state != 'D') {
 				continue;
 			}
@@ -11095,7 +11128,7 @@ string cProcessMonitor::output(int outputFlags, int cpu_perc_min) {
 	}
 	ostringstream outStr;
 	int counter = 0;
-	for(list<sProcessCpuPerc>::iterator iter_pc = procPerc.begin(); iter_pc != procPerc.end(); iter_pc++) {
+	for(list<sProcessCpuPerc>::const_iterator iter_pc = snap.processes.begin(); iter_pc != snap.processes.end(); iter_pc++) {
 		if(iter_pc->cpu_perc < cpu_perc_min && iter_pc->state != 'D') {
 			continue;
 		}
@@ -11110,19 +11143,27 @@ string cProcessMonitor::output(int outputFlags, int cpu_perc_min) {
 		}
 		counter++;
 	}
-	if(sum_cpu) {
+	if(snap.sum_cpu) {
 		ostringstream outStrComplete;
-		outStrComplete << fixed << setprecision(1) << "other: " << sum_other << " + self: " << sum_self << " = ALL: " << sum_cpu;
-		if(sys_valid) {
-			outStrComplete << setprecision(0) << " | sys us: " << sys_us << " sy: " << sys_sy << " (us+sy: " << (sys_us + sys_sy) << ") id: " << sys_id << " wa: " << sys_wa;
+		outStrComplete << fixed << setprecision(1) << "other: " << snap.sum_other << " + self: " << snap.sum_self << " = ALL: " << snap.sum_cpu;
+		if(snap.sys_valid) {
+			outStrComplete << setprecision(0) << " | sys us: " << snap.sys_us << " sy: " << snap.sys_sy << " (us+sy: " << (snap.sys_us + snap.sys_sy) << ") id: " << snap.sys_id << " wa: " << snap.sys_wa;
 		}
-		if(d_count) {
-			outStrComplete << " D: " << d_count;
+		if(snap.d_state_count) {
+			outStrComplete << " D: " << snap.d_state_count;
 		}
 		outStrComplete << "; " << outStr.str();
 		return(outStrComplete.str());
 	}
 	return(outStr.str());
+}
+
+string cProcessMonitor::output(int outputFlags, int cpu_perc_min) {
+	sSnapshot snap;
+	if(!collect(&snap, outputFlags)) {
+		return("");
+	}
+	return(formatOutput(snap, outputFlags, cpu_perc_min));
 }
 
 context_switches_data cThreadMonitor::getContextSwitches(sThread *thread, sThreadStatData *stat) {

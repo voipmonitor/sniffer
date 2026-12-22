@@ -4,6 +4,7 @@
 
 #include <string>
 #include <map>
+#include <set>
 
 
 struct pstat_data {
@@ -47,6 +48,8 @@ bool get_cpu_ht();
 int get_cpu_count();
 
 bool get_interrupts_counters(std::map<std::string, std::pair<std::string, u_int64_t> > *counters);
+
+void pstat_set_collect_tids(std::set<int> *tids);
 
 
 #endif

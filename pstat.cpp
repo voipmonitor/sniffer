@@ -15,9 +15,13 @@ using namespace std;
 
 extern bool opt_interrupts_counters;
 bool pstat_quietly_errors = false;
+static __thread set<int> *pstat_collect_tids = NULL;
 
 
 bool pstat_get_data(const int tid, pstat_data* result) {
+	if(tid > 0 && pstat_collect_tids) {
+		pstat_collect_tids->insert(tid);
+	}
 	char stat_filepath[100]; 
 	//snprintf(stat_filepath, sizeof(stat_filepath), "/proc/%u/stat", tid);
 	
@@ -384,4 +388,9 @@ bool get_interrupts_counters(map<string, pair<string, u_int64_t> > *counters) {
 	}
 	fclose(fint);
 	return(true);
+}
+
+
+void pstat_set_collect_tids(set<int> *tids) {
+	pstat_collect_tids = tids;
 }

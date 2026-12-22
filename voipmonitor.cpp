@@ -84,6 +84,7 @@
 #include "fraud.h"
 #include "rrd.h"
 #include "disk_io_monitor.h"
+#include "sensor_stat.h"
 #include "heap_safe.h"
 #include "tar.h"
 #include "codec_alaw.h"
@@ -953,6 +954,7 @@ int opt_cleandatabase_cdr_problems = 71;
 int opt_cleandatabase_cdr_summary = 0;
 int opt_cleandatabase_rtp_stat = 2;
 int opt_cleandatabase_log_sensor = 30;
+int opt_cleandatabase_sensor_stat = 90;
 int opt_cleandatabase_size = 0;
 int opt_cleandatabase_min_free_size = 0;
 int opt_cleandatabase_cdr_size = 0;
@@ -969,6 +971,7 @@ int opt_cleandatabase_cdr_problems_size = 0;
 int opt_cleandatabase_cdr_summary_size = 0;
 int opt_cleandatabase_rtp_stat_size = 0;
 int opt_cleandatabase_log_sensor_size = 0;
+int opt_cleandatabase_sensor_stat_size = 0;
 int opt_cleandatabase_size_period = 10 * 60;
 bool opt_cleandatabase_size_force = false;
 unsigned int graph_delimiter = GRAPH_DELIMITER;
@@ -1530,6 +1533,9 @@ bool opt_threads_cpu_log = false;
 int opt_threads_cpu_log_min = 0;
 bool opt_other_processes_cpu_log = false;
 int opt_other_processes_cpu_log_min = 0;
+bool opt_save_sensor_stat = false;
+double opt_save_sensor_stat_min_cpu = 0.1;
+bool opt_save_sensor_stat_threads_ext = false;
 
 int opt_memory_purge_interval = 60;
 int opt_memory_purge_if_release_gt = 500;
@@ -5610,25 +5616,55 @@ int main_init_read() {
 			u_int64_t startTimeMS = getTimeMS_rdtsc();
 			u_int64_t endTimeMS = startTimeMS + logPeriodS * 1000;
 			if(_counterLog) {
+				bool save_stat = opt_save_sensor_stat && !opt_nocdr && !is_read_from_file_simple() &&
+						 !is_sender() && !is_client_packetbuffer_sender();
+				set<int> stat_logged_tids;
 				pthread_mutex_lock(&terminate_packetbuffer_lock);
 				if(pcapQueueQ) {
+					if(save_stat) {
+						pstat_set_collect_tids(&stat_logged_tids);
+					}
 					pcapQueueQ->pcapStat(PcapQueue::pcapStatLog, logPeriodS);
+					if(save_stat) {
+						pstat_set_collect_tids(NULL);
+					}
 				}
 				pthread_mutex_unlock(&terminate_packetbuffer_lock);
 				if(sverb.memory_stat_log) {
 					printMemoryStat();
 				}
-				if(sverb.threads_cpu_log || opt_threads_cpu_log) {
+				bool log_threads = sverb.threads_cpu_log || opt_threads_cpu_log;
+				bool log_other_procs = sverb.other_processes_cpu_log || opt_other_processes_cpu_log;
+				cThreadMonitor::sSnapshot threadSnap;
+				if(log_threads || save_stat) {
 					extern cThreadMonitor threadMonitor;
-					string log = threadMonitor.output(2, cThreadMonitor::_of_line, opt_threads_cpu_log_min);
-					if(!log.empty()) {
-						syslog(LOG_NOTICE, "threads: %s", log.c_str());
+					threadMonitor.collect(2, &threadSnap, cThreadMonitor::_of_line,
+							      save_stat && opt_save_sensor_stat_threads_ext);
+					if(log_threads) {
+						string log = threadMonitor.formatOutput(threadSnap, cThreadMonitor::_of_line, opt_threads_cpu_log_min);
+						if(!log.empty()) {
+							syslog(LOG_NOTICE, "threads: %s", log.c_str());
+						}
 					}
 				}
-				if(sverb.other_processes_cpu_log || opt_other_processes_cpu_log) {
-					string log = processMonitor.output(cThreadMonitor::_of_line, opt_other_processes_cpu_log_min);
-					if(!log.empty()) {
-						syslog(LOG_NOTICE, "other processes: %s", log.c_str());
+				cProcessMonitor::sSnapshot procSnap;
+				if(log_other_procs || save_stat) {
+					processMonitor.collect(&procSnap, cThreadMonitor::_of_line);
+					if(log_other_procs) {
+						string log = processMonitor.formatOutput(procSnap, cThreadMonitor::_of_line, opt_other_processes_cpu_log_min);
+						if(!log.empty()) {
+							syslog(LOG_NOTICE, "other processes: %s", log.c_str());
+						}
+					}
+				}
+				if(save_stat) {
+					extern vm_atomic<sPcapStatData> pbStatData;
+					sPcapStatData statCopy = pbStatData;
+					if(statCopy.initialized) {
+						sensorStatStore.save(statCopy, logPeriodS,
+								     &threadSnap,
+								     &stat_logged_tids,
+								     &procSnap);
 					}
 				}
 				#if HAVE_LIBJEMALLOC
@@ -5668,6 +5704,13 @@ int main_init_read() {
 				if(opt_use_dpdk && (opt_other_thread_affinity_check || opt_other_thread_affinity_set)) {
 					dpdk_check_affinity();
 				}
+			} else if(opt_save_sensor_stat && !opt_nocdr && !is_read_from_file_simple() &&
+				  !is_sender() && !is_client_packetbuffer_sender()) {
+				extern cThreadMonitor threadMonitor;
+				cThreadMonitor::sSnapshot primeThreadSnap;
+				threadMonitor.collect(2, &primeThreadSnap, cThreadMonitor::_of_line, opt_save_sensor_stat_threads_ext);
+				cProcessMonitor::sSnapshot primeProcSnap;
+				processMonitor.collect(&primeProcSnap, cThreadMonitor::_of_line);
 			}
 			if(!opt_sched_pol_auto.empty() && opt_sched_pol_auto_heap_limit && opt_sched_pol_auto_cpu_limit) {
 				extern cThreadMonitor threadMonitor;
@@ -6768,6 +6811,7 @@ void cConfig::addConfigItems() {
 			addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_cdr_summary", &opt_cleandatabase_cdr_summary));
 			addConfigItem(new FILE_LINE(42122) cConfigItem_integer("cleandatabase_rtp_stat", &opt_cleandatabase_rtp_stat));
 			addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_log_sensor", &opt_cleandatabase_log_sensor));
+			addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_sensor_stat", &opt_cleandatabase_sensor_stat));
 				advanced();
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_size", &opt_cleandatabase_size));
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_min_free_size", &opt_cleandatabase_min_free_size));
@@ -6785,6 +6829,7 @@ void cConfig::addConfigItems() {
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_cdr_summary_size", &opt_cleandatabase_cdr_summary_size));
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_rtp_stat_size", &opt_cleandatabase_rtp_stat_size));
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_log_sensor_size", &opt_cleandatabase_log_sensor_size));
+				addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_sensor_stat_size", &opt_cleandatabase_sensor_stat_size));
 				addConfigItem(new FILE_LINE(0) cConfigItem_integer("cleandatabase_size_period", &opt_cleandatabase_size_period));
 				addConfigItem(new FILE_LINE(0) cConfigItem_yesno("cleandatabase_size_force", &opt_cleandatabase_size_force));
 		subgroup("backup");
@@ -7768,6 +7813,9 @@ void cConfig::addConfigItems() {
 		addConfigItem(new FILE_LINE(0) cConfigItem_integer("threads_cpu_log_min", &opt_threads_cpu_log_min));
 		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("other_processes_cpu_log", &opt_other_processes_cpu_log));
 		addConfigItem(new FILE_LINE(0) cConfigItem_integer("other_processes_cpu_log_min", &opt_other_processes_cpu_log_min));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("save_sensor_stat", &opt_save_sensor_stat));
+		addConfigItem(new FILE_LINE(0) cConfigItem_float("save_sensor_stat_min_cpu", &opt_save_sensor_stat_min_cpu));
+		addConfigItem(new FILE_LINE(0) cConfigItem_yesno("save_sensor_stat_threads_ext", &opt_save_sensor_stat_threads_ext));
 	group("upgrade");
 		addConfigItem(new FILE_LINE(42349) cConfigItem_yesno("upgrade_try_http_if_https_fail", &opt_upgrade_try_http_if_https_fail));
 		addConfigItem(new FILE_LINE(42350) cConfigItem_string("curlproxy", opt_curlproxy, sizeof(opt_curlproxy)));
@@ -10934,7 +10982,8 @@ bool is_set_cleandatabase_by_size() {
 	       opt_cleandatabase_cdr_problems_size ||
 	       opt_cleandatabase_cdr_summary_size ||
 	       opt_cleandatabase_rtp_stat_size ||
-	       opt_cleandatabase_log_sensor_size);
+	       opt_cleandatabase_log_sensor_size ||
+	       opt_cleandatabase_sensor_stat_size);
 }
 
 void clean_params_cleandatabase_by_size() {
@@ -10954,6 +11003,7 @@ void clean_params_cleandatabase_by_size() {
 	opt_cleandatabase_cdr_summary_size = 0;
 	opt_cleandatabase_rtp_stat_size = 0;
 	opt_cleandatabase_log_sensor_size = 0;
+	opt_cleandatabase_sensor_stat_size = 0;
 }
 
 void dns_lookup_common_hostnames() {

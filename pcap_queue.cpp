@@ -1984,11 +1984,16 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 		double t0cpu = this->instancePcapHandle->getCpuUsagePerc(mainThread, pstatDataIndex);
 		double t0cpuWrite = this->instancePcapHandle->getCpuUsagePerc(writeThread, pstatDataIndex);
 		double t0cpuNextThreads[PCAP_QUEUE_NEXT_THREADS_MAX];
+		int t0NextThreadsExists = 0;
 		for(int i = 0; i < PCAP_QUEUE_NEXT_THREADS_MAX; i++) {
+			if(this->instancePcapHandle->getThreadPid((eTypeThread)(nextThread1 + i)) > 0) {
+				++t0NextThreadsExists;
+			}
 			t0cpuNextThreads[i] = this->instancePcapHandle->getCpuUsagePerc((eTypeThread)(nextThread1 + i), pstatDataIndex);
 		}
 		if(t0cpu >= 0) {
 			stat_data.t0.cpu_capture = t0cpu;
+			stat_data.t0.next_threads_count = t0NextThreadsExists;
 			stat_data.t0.valid = true;
 			if(t0cpuWrite >= 0) {
 				stat_data.t0.cpu_write = t0cpuWrite;
@@ -2100,12 +2105,14 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 				double detach_cpu_max = detach_cpu;
 				double detach_next_sum = 0;
 				int detach_next_count = 0;
+				int detach_next_exists = 0;
 				if(task == pcapStatLog && detach_cpu >= 0) {
 					stat_data.t2.cpu_detach = detach_cpu;
 					stat_data.t2.cpu_detach_valid = true;
 				}
 				for(int i = 0; i < MAX_PRE_PROCESS_PACKET_NEXT_THREADS; i++) {
 					if(pcapQueueQ_outThread_detach->existsNextThread(i)) {
+						++detach_next_exists;
 						double next_cpu = pcapQueueQ_outThread_detach->getCpuUsagePerc(i + 1, pstatDataIndex);
 						if(next_cpu >= 0) {
 							if(next_cpu > detach_cpu_max) {
@@ -2118,6 +2125,9 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 							}
 						}
 					}
+				}
+				if(task == pcapStatLog) {
+					stat_data.t2.detach_next_count = detach_next_exists;
 				}
 				if(task == pcapStatCpuCheck && detach_cpu_max >= 0 && opt_t2_boost_pb_detach_thread == 2) {
 					static int do_add_thread_counter;
@@ -2148,12 +2158,14 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 				double defrag_cpu_max = defrag_cpu;
 				double defrag_next_sum = 0;
 				int defrag_next_count = 0;
+				int defrag_next_exists = 0;
 				if(task == pcapStatLog && defrag_cpu >= 0) {
 					stat_data.t2.cpu_defrag = defrag_cpu;
 					stat_data.t2.cpu_defrag_valid = true;
 				}
 				for(int i = 0; i < MAX_PRE_PROCESS_PACKET_NEXT_THREADS; i++) {
 					if(pcapQueueQ_outThread_defrag->existsNextThread(i)) {
+						++defrag_next_exists;
 						double next_cpu = pcapQueueQ_outThread_defrag->getCpuUsagePerc(i + 1, pstatDataIndex);
 						if(next_cpu >= 0) {
 							if(next_cpu > defrag_cpu_max) {
@@ -2166,6 +2178,9 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 							}
 						}
 					}
+				}
+				if(task == pcapStatLog) {
+					stat_data.t2.defrag_next_count = defrag_next_exists;
 				}
 				if(task == pcapStatCpuCheck && defrag_cpu_max >= 0) {
 					static int do_add_thread_counter;
@@ -2210,12 +2225,14 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 				double detach_cpu_max = detach_cpu;
 				double detach_next_sum = 0;
 				int detach_next_count = 0;
+				int detach2_next_exists = 0;
 				if(task == pcapStatLog && detach_cpu >= 0) {
 					stat_data.t2.cpu_detach2 = detach_cpu;
 					stat_data.t2.cpu_detach2_valid = true;
 				}
 				for(int i = 0; i < MAX_PRE_PROCESS_PACKET_NEXT_THREADS; i++) {
 					if(pcapQueueQ_outThread_detach2->existsNextThread(i)) {
+						++detach2_next_exists;
 						double next_cpu = pcapQueueQ_outThread_detach2->getCpuUsagePerc(i + 1, pstatDataIndex);
 						if(next_cpu >= 0) {
 							if(next_cpu > detach_cpu_max) {
@@ -2228,6 +2245,9 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 							}
 						}
 					}
+				}
+				if(task == pcapStatLog) {
+					stat_data.t2.detach2_next_count = detach2_next_exists;
 				}
 				if(task == pcapStatCpuCheck && detach_cpu_max >= 0) {
 					static int do_add_thread_counter;
@@ -2283,6 +2303,9 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 					}
 					for(int j = 0; j < 1 + MAX_PRE_PROCESS_PACKET_NEXT_THREADS; j++) {
 						if(j == 0 || preProcessPacket[i]->existsNextThread(j - 1)) {
+							if(task == pcapStatLog && j > 0) {
+								++preproc_item.next_count;
+							}
 							double t2cpu_preprocess_packet_out_thread = preProcessPacket[i]->getCpuUsagePerc(j, pstatDataIndex);
 							if(t2cpu_preprocess_packet_out_thread >= 0) {
 								if(t2cpu_preprocess_packet_out_thread > t2cpu_preprocess_packet_thread_max) {
@@ -2547,6 +2570,8 @@ void PcapQueue::pcapStat(pcapStatTask task, int statPeriod) {
 				}
 			}
 			if(task == pcapStatLog) {
+				stat_data.t2.rtp_rh_next_count = countRtpRhThreads;
+				stat_data.t2.rtp_rd_count = countRtpRdThreads;
 				stat_data.t2.cpu_sum = sum_t2cpu;
 				stat_data.t2.cpu_sum_for_rrd = sum_t2cpu_for_rrd;
 				stat_data.t2.threads_count = count_t2cpu;
@@ -8171,6 +8196,7 @@ void PcapQueue_readFromInterface::pcapStatString_cpuUsageReadThreads(double *sum
 				}
 			}
 			if(this->readThreads[i]->dpdkHandle && dpdk_config(this->readThreads[i]->dpdkHandle)->type_read_thread == _dpdk_trt_rte) {
+				item.dpdk_rte_read_count = count_rte_read_threads();
 				for(unsigned rte_read_thread_id = 0; rte_read_thread_id < count_rte_read_threads(); rte_read_thread_id++) {
 					++countThreads;
 					double tid_cpu = rte_read_thread_cpu_usage(this->readThreads[i]->dpdkHandle, rte_read_thread_id);
