@@ -1470,18 +1470,40 @@ string cSipMsgRelations::getDataTableJson(char *params, bool *zip) {
 	table = "[" + header;
 	if(records.size()) {
 		string filter = jsonParams.getValue("filter");
+		string filter_user_restr = jsonParams.getValue("filter_user_restr");
+		cSipMsgFilter *optFilter = NULL;
+		cRecordUserRestrFilter *optUserRestrFilter = NULL;
 		if(!filter.empty()) {
 			//cout << "FILTER: " << filter << endl;
-			cSipMsgFilter *optFilter = new FILE_LINE(0) cSipMsgFilter(filter.c_str());
+			optFilter = new FILE_LINE(0) cSipMsgFilter(filter.c_str());
+		}
+		if(!filter_user_restr.empty()) {
+			//cout << "FILTER (user_restr): " << filter_user_restr << endl;
+			static const cRecordUserRestrFilter::sFieldMap sipMsgUserRestrFields = {
+				{ smf_ip_src, smf_ip_dst },
+				{ smf_number_src, smf_number_dst, -1 },
+				{ smf_domain_src, smf_domain_dst, -1 },
+				smf_vlan,
+				"ip_src", "number_src", "domain_src"
+			};
+			optUserRestrFilter = new FILE_LINE(0) cRecordUserRestrFilter(filter_user_restr.c_str(), sipMsgUserRestrFields);
+		}
+		if(optFilter || optUserRestrFilter) {
 			for(list<RecordArray>::iterator iter_rec = records.begin(); iter_rec != records.end(); ) {
-				if(!optFilter->check(&(*iter_rec))) {
+				if((optFilter && !optFilter->check(&(*iter_rec))) ||
+				   (optUserRestrFilter && !optUserRestrFilter->check(&(*iter_rec)))) {
 					iter_rec->free();
 					records.erase(iter_rec++);
 				} else {
 					iter_rec++;
 				}
 			}
-			delete optFilter;
+			if(optFilter) {
+				delete optFilter;
+			}
+			if(optUserRestrFilter) {
+				delete optUserRestrFilter;
+			}
 		}
 	}
 	if(records.size()) {
