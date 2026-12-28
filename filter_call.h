@@ -1091,6 +1091,20 @@ public:
 		return("");
 	}
 	string getField_string_tc(cDbTablesContent *tc, unsigned registerFieldIndex);
+	bool isFieldSet(void *rec, unsigned registerFieldIndex) {
+		if(!recIsCall(rec)) {
+			return(isFieldSet_tc(recTablesContent(rec), registerFieldIndex));
+		}
+		Call *call = recCall(rec);
+		switch(registerFieldIndex) {
+		case cf_vlan: {
+			u_int16_t vlan = call->branch_main()->getVlan();
+			return(VLAN_IS_SET(vlan));
+			}
+		}
+		return(true);
+	}
+	bool isFieldSet_tc(cDbTablesContent *tc, unsigned registerFieldIndex);
 private:
 	void addFilterAB(cFilterData &filterData, const char *name1, const char *name2, const char *typeName, sAbDef def);
 	void addFilterNumInterval(cFilterData &filterData, const char *name, unsigned field, cRecordFilterItem_base::eCmpCond cond, bool zeroIsEmpty = false, bool mysqlConversion = false);

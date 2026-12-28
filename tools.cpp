@@ -5198,7 +5198,7 @@ void ListPhoneNumber::addComb(const char *number, ListPhoneNumber *negList, Phon
 	for(size_t i = 0; i < number_elems.size(); i++) {
 		if(number_elems[i][0] == '!') {
 			if(negList) {
-				negList->add(number_elems[i].substr(1).c_str(), type, filterInterval ? PhoneNumber::_ti_none : PhoneNumber::_ti_std);
+				negList->add(number_elems[i].substr(1).c_str(), type, filterInterval ? PhoneNumber::_ti_filter : PhoneNumber::_ti_std);
 			}
 		} else if(enableNull && number_elems[i] == "NULL") {
 			null = true;

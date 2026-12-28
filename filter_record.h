@@ -98,6 +98,7 @@ public:
 	virtual string getField_string(void *rec);
 	virtual bool getField_bool(void *rec);
 	virtual vmPort getField_port(void *rec);
+	virtual bool isFieldSet(void *rec);
 public:
 	cRecordFilter *parent;
 	unsigned recordFieldIndex;
@@ -301,6 +302,45 @@ protected:
 	bool emptyAsNull;
 };
 
+class cRecordFilterItem_Vlan : public cRecordFilterItem_CheckString {
+public:
+	cRecordFilterItem_Vlan(cRecordFilter *parent, unsigned recordFieldIndex)
+	 : cRecordFilterItem_CheckString(parent, recordFieldIndex) {
+		setDisableInterval();
+	}
+	bool check(void *rec, bool *findInBlackList = NULL) {
+		if(checkStringData.is_empty()) {
+			if(findInBlackList) {
+				*findInBlackList = false;
+			}
+			return(true);
+		}
+		if(!isFieldSet(rec)) {
+			if(findInBlackList) {
+				*findInBlackList = false;
+			}
+			return(false);
+		}
+		char checkString[32];
+		intToString((long long)getField_int(rec), checkString);
+		if(!checkStringData.check(checkString, findInBlackList)) {
+			return(false);
+		}
+		return(true);
+	}
+	void checkWhiteBlack(void *rec, bool *white, bool *black) {
+		if(!isFieldSet(rec)) {
+			*white = false;
+			*black = false;
+			return;
+		}
+		char checkString[32];
+		intToString((long long)getField_int(rec), checkString);
+		*white = checkStringData.checkWhite(checkString);
+		*black = checkStringData.checkBlack(checkString);
+	}
+};
+
 class cRecordFilterItem_Port : public cRecordFilterItem_base {
 public:
 	cRecordFilterItem_Port(cRecordFilter *parent, unsigned recordFieldIndex, int port)
@@ -385,6 +425,9 @@ public:
 		}
 	}
 	bool check(void *rec, bool *findInBlackList = NULL) {
+		if(!isFieldSet(rec)) {
+			return(nums.empty());
+		}
 		if(nums_not.size()) {
 			for(list<double>::iterator iter = nums_not.begin(); iter != nums_not.end(); iter++) {
 				if(*iter == getField_int(rec)) {
@@ -404,6 +447,29 @@ public:
 			return(false);
 		}
 		return(true);
+	}
+	void checkWhiteBlack(void *rec, bool *white, bool *black) {
+		*white = false;
+		*black = false;
+		if(!isFieldSet(rec)) {
+			return;
+		}
+		int64_t val = getField_int(rec);
+		for(list<double>::iterator iter = nums_not.begin(); iter != nums_not.end(); iter++) {
+			if(*iter == val) {
+				*black = true;
+				break;
+			}
+		}
+		for(list<double>::iterator iter = nums.begin(); iter != nums.end(); iter++) {
+			if(*iter == val) {
+				*white = true;
+				break;
+			}
+		}
+	}
+	bool whiteIsEmpty() {
+		return(nums.empty());
 	}
 private:
 	list<double> nums;
@@ -436,7 +502,8 @@ class cRecordFilterItems {
 public:
 	enum eCond {
 		_and,
-		_or
+		_or,
+		_or_wb
 	};
 public:
 	cRecordFilterItems(eCond cond = _or);
@@ -445,6 +512,25 @@ public:
 	bool check(void *rec, bool *findInBlackList = NULL) {
 		if(findInBlackList) {
 			*findInBlackList = false;
+		}
+		if(cond == _or_wb) {
+			bool white = false;
+			bool white_empty = true;
+			for(unsigned i = 0; i < fItems.size(); i++) {
+				bool item_white = false;
+				bool item_black = false;
+				fItems[i]->checkWhiteBlack(rec, &item_white, &item_black);
+				if(item_black) {
+					return(false);
+				}
+				if(item_white) {
+					white = true;
+				}
+				if(!fItems[i]->whiteIsEmpty()) {
+					white_empty = false;
+				}
+			}
+			return(white || white_empty);
 		}
 		for(unsigned i = 0; i < fItems.size(); i++) {
 			bool _findInBlackList = false;
@@ -544,18 +630,18 @@ public:
 			bool rsltCheck = single_item->check(rec, &_findInBlackList);
 			return(_findInBlackList ? false : rsltCheck);
 		}
+		if(!gItems.size()) {
+			return(true);
+		}
 		for(unsigned i = 0; i < gItems.size(); i++) {
 			bool _findInBlackList = false;
 			bool rsltCheck = gItems[i].check(rec, &_findInBlackList);
-			if(_findInBlackList) {
-				return(false);
-			}
 			if(cond == _or) {
 				if(rsltCheck) {
 					return(true);
 				}
 			} else {
-				if(!rsltCheck) {
+				if(_findInBlackList || !rsltCheck) {
 					return(false);
 				}
 			}
@@ -600,6 +686,11 @@ public:
 			((RecordArray*)rec)->fields[recordFieldIndex].get_port() :
 			vmPort(0));
 	}
+	virtual bool isFieldSet(void *rec, unsigned recordFieldIndex) {
+		return(useRecordArray ?
+			((RecordArray*)rec)->fields[recordFieldIndex].isSet() :
+			true);
+	}
 public:
 	eCond cond;
 	bool useRecordArray;
@@ -626,76 +717,9 @@ bool cRecordFilterItem_base::getField_bool(void *rec) {
 string cRecordFilterItem_base::getField_string(void *rec) {
 	return(parent->getField_string(rec, recordFieldIndex));
 }
-
-
-class cRecordUserRestrFilter {
-public:
-	struct sFieldMap {
-		int ip[2];
-		int num[3];
-		int domain[3];
-		int vlan;
-		const char *key_ip;
-		const char *key_num;
-		const char *key_domain;
-	};
-public:
-	cRecordUserRestrFilter(const char *filterJson, const sFieldMap &fieldMap);
-	bool check(const RecordArray *rec);
-private:
-	struct sPattern {
-		string pattern;
-		bool boundLeft;
-		bool boundRight;
-		sPattern(const char *str);
-		bool match(const string &val) const;
-	};
-	struct sNumInterval {
-		string eq_str;
-		size_t eq_length;
-		size_t num_length;
-		long long interval_from;
-		long long interval_to;
-		bool has_from;
-		bool has_to;
-		bool suffix;
-		static bool parse(const string &str, sNumInterval *out);
-		bool match(const string &val) const;
-	};
-	struct sIpRules {
-		bool enabled;
-		bool has_white;
-		bool has_black;
-		ListIP white;
-		ListIP black;
-		sIpRules();
-		void parse(const string &str);
-		bool match(const RecordArray *rec, const int ipFields[2]);
-	};
-	struct sStringRules {
-		bool enabled;
-		bool has_white;
-		bool has_black;
-		vector<sPattern> white;
-		vector<sPattern> black;
-		vector<sNumInterval> white_iv;
-		vector<sNumInterval> black_iv;
-		sStringRules();
-		void parse(const string &str, bool enableIntervals);
-		bool match(const vector<string> &values) const;
-	};
-private:
-	static bool collectStrings(const RecordArray *rec, const int fieldIdx[3], vector<string> *out);
-	static string stripPercentAndTrim(const string &src);
-	static long long parseNumvalInt(const char *s, size_t len);
-private:
-	sFieldMap fields;
-	bool use_or;
-	sIpRules ip_rules;
-	sStringRules num_rules;
-	sStringRules dom_rules;
-	sStringRules vlan_rules;
-};
+inline bool cRecordFilterItem_base::isFieldSet(void *rec) {
+	return(parent->isFieldSet(rec, recordFieldIndex));
+}
 
 
 #endif

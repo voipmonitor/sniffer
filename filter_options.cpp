@@ -14,7 +14,7 @@ void cSipMsgFilter::setFilter(const char *filter) {
 		JsonItem *item = jsonData.getLocalItem(i);
 		string filterTypeName = item->getLocalName();
 		string filterValue = item->getLocalValue();
-		if(filterValue.empty()) {
+		if(trim_str(filterValue).empty()) {
 			continue;
 		}
 		filterData[filterTypeName] = filterValue;
@@ -30,7 +30,8 @@ void cSipMsgFilter::setFilter(const char *filter) {
 		}
 	}
 	if(!filterData["ip_src"].empty() &&
-	   filterData["ip_src_dst_type"] == "0") {
+	   (filterData["ip_src_dst_type"] == "0" ||
+	    (filterData["ip_src_dst_type"].empty() && filterData["ip_dst"].empty()))) {
 		cRecordFilterItem_IP *filter1 =  new FILE_LINE(0) cRecordFilterItem_IP(this, smf_ip_src);
 		filter1->addWhite(filterData["ip_src"].c_str());
 		cRecordFilterItem_IP *filter2 = new FILE_LINE(0) cRecordFilterItem_IP(this, smf_ip_dst);
@@ -76,22 +77,23 @@ void cSipMsgFilter::setFilter(const char *filter) {
 		}
 	}
 	if(!filterData["number_src"].empty() &&
-	   filterData["number_src_dst_type"] == "0") {
-		cRecordFilterItem_CheckString *filter1 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, smf_number_src);
-		filter1->addWhite(filterData["number_src"].c_str());
-		cRecordFilterItem_CheckString *filter2 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, smf_number_dst);
-		filter2->addWhite(filterData["number_src"].c_str());
+	   (filterData["number_src_dst_type"] == "0" ||
+	    (filterData["number_src_dst_type"].empty() && filterData["number_dst"].empty()))) {
+		cRecordFilterItem_PhoneNumber *filter1 = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, smf_number_src);
+		filter1->addWhite(filterData["number_src"].c_str(), PhoneNumber::_tn_norm);
+		cRecordFilterItem_PhoneNumber *filter2 = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, smf_number_dst);
+		filter2->addWhite(filterData["number_src"].c_str(), PhoneNumber::_tn_norm);
 		addFilter(filter1, filter2);
 	} else {
 		cRecordFilterItems gItems(cRecordFilterItems::_and);
 		if(!filterData["number_src"].empty()) {
-			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, smf_number_src);
-			filter->addWhite(filterData["number_src"].c_str());
+			cRecordFilterItem_PhoneNumber *filter = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, smf_number_src);
+			filter->addWhite(filterData["number_src"].c_str(), PhoneNumber::_tn_norm);
 			gItems.addFilter(filter);
 		}
 		if(!filterData["number_dst"].empty()) {
-			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, smf_number_dst);
-			filter->addWhite(filterData["number_dst"].c_str());
+			cRecordFilterItem_PhoneNumber *filter = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, smf_number_dst);
+			filter->addWhite(filterData["number_dst"].c_str(), PhoneNumber::_tn_norm);
 			gItems.addFilter(filter);
 		}
 		if(gItems.isSet()) {
@@ -99,21 +101,26 @@ void cSipMsgFilter::setFilter(const char *filter) {
 		}
 	}
 	if(!filterData["domain_src"].empty() &&
-	   filterData["domain_src_dst_type"] == "0") {
+	   (filterData["domain_src_dst_type"] == "0" ||
+	    (filterData["domain_src_dst_type"].empty() && filterData["domain_dst"].empty()))) {
 		cRecordFilterItem_CheckString *filter1 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, smf_domain_src);
+		filter1->setDisableInterval();
 		filter1->addWhite(filterData["domain_src"].c_str());
 		cRecordFilterItem_CheckString *filter2 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, smf_domain_dst);
+		filter2->setDisableInterval();
 		filter2->addWhite(filterData["domain_src"].c_str());
 		addFilter(filter1, filter2);
 	} else {
 		cRecordFilterItems gItems(cRecordFilterItems::_and);
 		if(!filterData["domain_src"].empty()) {
 			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, smf_domain_src);
+			filter->setDisableInterval();
 			filter->addWhite(filterData["domain_src"].c_str());
 			gItems.addFilter(filter);
 		}
 		if(!filterData["domain_dst"].empty()) {
 			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, smf_domain_dst);
+			filter->setDisableInterval();
 			filter->addWhite(filterData["domain_dst"].c_str());
 			gItems.addFilter(filter);
 		}
@@ -159,10 +166,12 @@ void cSipMsgFilter::setFilter(const char *filter) {
 		addFilter(filter);
 	}
 	if(!filterData["response_duration_lt"].empty()) {
+		cRecordFilterItems gItems(cRecordFilterItems::_and);
 		cRecordFilterItem_numInterval *filter1 = new FILE_LINE(0) cRecordFilterItem_numInterval(this, smf_response_duration_ms, atol(filterData["response_duration_lt"].c_str()), cRecordFilterItem_base::_lt);
-		addFilter(filter1);
+		gItems.addFilter(filter1);
 		cRecordFilterItem_numInterval *filter2 = new FILE_LINE(0) cRecordFilterItem_numInterval(this, smf_response_duration_ms, 0, cRecordFilterItem_base::_ge);
-		addFilter(filter2);
+		gItems.addFilter(filter2);
+		addFilter(&gItems);
 	}
 	if(!filterData["response_number"].empty()) {
 		cRecordFilterItem_numList *filterNum = NULL;
@@ -230,5 +239,13 @@ void cSipMsgFilter::setFilter(const char *filter) {
 			}
 			addFilter(filter);
 		}
+	}
+	if(!filterData["vlan"].empty()) {
+		cRecordFilterItem_Vlan *filter = new FILE_LINE(0) cRecordFilterItem_Vlan(this, smf_vlan);
+		filter->addWhite(filterData["vlan"].c_str());
+		addFilter(filter);
+	}
+	if(!filterData["OR"].empty() && atoi(filterData["OR"].c_str())) {
+		setCond(cRecordFilter::_or);
 	}
 }

@@ -2025,8 +2025,8 @@ void cCallFilter::setFilter(const char *filter, const char *keyPrefix, bool nest
 		}
 	}
 	if(!filterData["vlan"].empty()) {
-		cRecordFilterItem_numList *filter = new FILE_LINE(0) cRecordFilterItem_numList(this, cf_vlan);
-		filter->addNumComb(filterData["vlan"].c_str());
+		cRecordFilterItem_Vlan *filter = new FILE_LINE(0) cRecordFilterItem_Vlan(this, cf_vlan);
+		filter->addWhite(filterData["vlan"].c_str());
 		addFilter(filter);
 	}
 	addFilterNumInterval(filterData, "vlan_gt", cf_vlan, cRecordFilterItem_base::_ge, true, true);
@@ -2927,10 +2927,24 @@ int64_t cCallFilter::getField_int_tc(cDbTablesContent *tc, unsigned registerFiel
 		return(getCdrValue_int(tc, registerFieldIndex, "sipcalledport"));
 	case cf_called_international:
 		return(!isLocalByPhoneNumber(tc->getValue_string(_t_cdr, "called"), tc->getValue_ip(_t_cdr, "sipcalledip")));
-	case cf_vlan:
-		return(tc->existsColumn(_t_cdr, "vlan") ? tc->getValue_int(_t_cdr, "vlan") : VLAN_UNSET);
+	case cf_vlan: {
+		bool null = true;
+		long long vlan = getCdrValue_int(tc, registerFieldIndex, "vlan", &null);
+		return(!null ? vlan : VLAN_UNSET);
+		}
 	}
 	return(0);
+}
+
+bool cCallFilter::isFieldSet_tc(cDbTablesContent *tc, unsigned registerFieldIndex) {
+	switch(registerFieldIndex) {
+	case cf_vlan: {
+		bool null = true;
+		long long vlan = getCdrValue_int(tc, registerFieldIndex, "vlan", &null);
+		return(!null && VLAN_IS_SET(vlan));
+		}
+	}
+	return(true);
 }
 
 vmIP cCallFilter::getField_ip_tc(cDbTablesContent *tc, unsigned registerFieldIndex) {

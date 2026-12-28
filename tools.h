@@ -3434,6 +3434,9 @@ public:
 	bool whiteIsEmpty() {
 		return(!white.size());
 	}
+	bool is_empty() {
+		return(white.is_empty() && black.is_empty());
+	}
 	void setNoLock() {
 		white.setNoLock();
 		black.setNoLock();

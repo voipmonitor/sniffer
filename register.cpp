@@ -1679,25 +1679,30 @@ string Registers::getDataTableJson(char *params, bool *zip) {
 	
 	unlock_registers_erase();
 
-	string filter = jsonParams.getValue("filter");
-	string filter_user_restr = jsonParams.getValue("filter_user_restr");
-	cRegisterFilter *regFilter = NULL;
-	cRecordUserRestrFilter *regUserRestrFilter = NULL;
+	vector<cRegisterFilter*> regFilters;
 	if(records.size()) {
+		string filter = jsonParams.getValue("filter");
 		if(!filter.empty()) {
-			// cout << "FILTER: " << filter << endl;
-			regFilter = new FILE_LINE(0) cRegisterFilter(filter.c_str());
+			if(filter[0] == '[') {
+				JsonItem jsonFilter;
+				jsonFilter.parse(filter);
+				for(unsigned i = 0; i < jsonFilter.getLocalCount(); i++) {
+					JsonItem *item = jsonFilter.getLocalItem(i);
+					string filter_item = item->getLocalValue();
+					if(!filter_item.empty()) {
+						regFilters.push_back(new FILE_LINE(0) cRegisterFilter(filter_item.c_str()));
+					}
+				}
+			} else {
+				regFilters.push_back(new FILE_LINE(0) cRegisterFilter(filter.c_str()));
+			}
 		}
+		string filter_user_restr = jsonParams.getValue("filter_user_restr");
 		if(!filter_user_restr.empty()) {
-			// cout << "FILTER (user_restr): " << filter_user_restr << endl;
-			static const cRecordUserRestrFilter::sFieldMap regUserRestrFields = {
-				{ rf_sipcallerip, rf_sipcalledip },
-				{ rf_from_num, rf_to_num, rf_contact_num },
-				{ rf_from_domain, rf_to_domain, rf_contact_domain },
-				rf_vlan,
-				"sipcallerip", "from_num", "from_domain"
-			};
-			regUserRestrFilter = new FILE_LINE(0) cRecordUserRestrFilter(filter_user_restr.c_str(), regUserRestrFields);
+			regFilters.push_back(new FILE_LINE(0) cRegisterFilter(filter_user_restr.c_str()));
+		}
+		for(unsigned i = 0; i < regFilters.size(); i++) {
+			regFilters[i]->setNoLock();
 		}
 	}
 	bool country_lazy_sipcallerip = false,
@@ -1705,23 +1710,33 @@ string Registers::getDataTableJson(char *params, bool *zip) {
 	     country_lazy_from_num = false,
 	     country_lazy_to_num = false;
 	if(opt_register_country_code && records.size()) {
+		bool need_country_sipcallerip = false,
+		     need_country_sipcalledip = false,
+		     need_country_from_num = false,
+		     need_country_to_num = false;
+		for(unsigned i = 0; i < regFilters.size(); i++) {
+			if(regFilters[i]->need_country_sipcallerip) need_country_sipcallerip = true;
+			if(regFilters[i]->need_country_sipcalledip) need_country_sipcalledip = true;
+			if(regFilters[i]->need_country_from_num) need_country_from_num = true;
+			if(regFilters[i]->need_country_to_num) need_country_to_num = true;
+		}
 		bool duplicity_active = duplicityOnlyById && duplicityOnlyCheckId;
 		bool country_all_sipcallerip =
 			sortById == rf_sipcallerip_country_code ||
 			(duplicity_active && (duplicityOnlyById == rf_sipcallerip_country_code || duplicityOnlyById2 == rf_sipcallerip_country_code || duplicityOnlyCheckId == rf_sipcallerip_country_code)) ||
-			(regFilter && regFilter->need_country_sipcallerip);
+			need_country_sipcallerip;
 		bool country_all_sipcalledip =
 			sortById == rf_sipcalledip_country_code ||
 			(duplicity_active && (duplicityOnlyById == rf_sipcalledip_country_code || duplicityOnlyById2 == rf_sipcalledip_country_code || duplicityOnlyCheckId == rf_sipcalledip_country_code)) ||
-			(regFilter && regFilter->need_country_sipcalledip);
+			need_country_sipcalledip;
 		bool country_all_from_num =
 			sortById == rf_from_num_country_code ||
 			(duplicity_active && (duplicityOnlyById == rf_from_num_country_code || duplicityOnlyById2 == rf_from_num_country_code || duplicityOnlyCheckId == rf_from_num_country_code)) ||
-			(regFilter && regFilter->need_country_from_num);
+			need_country_from_num;
 		bool country_all_to_num =
 			sortById == rf_to_num_country_code ||
 			(duplicity_active && (duplicityOnlyById == rf_to_num_country_code || duplicityOnlyById2 == rf_to_num_country_code || duplicityOnlyCheckId == rf_to_num_country_code)) ||
-			(regFilter && regFilter->need_country_to_num);
+			need_country_to_num;
 		if(country_all_sipcallerip || country_all_sipcalledip || country_all_from_num || country_all_to_num) {
 			for(list<RecordArray>::iterator iter_rec = records.begin(); iter_rec != records.end(); iter_rec++) {
 				Register::setDataRowCountry(&(*iter_rec), country_all_sipcallerip, country_all_sipcalledip, country_all_from_num, country_all_to_num);
@@ -1746,24 +1761,26 @@ string Registers::getDataTableJson(char *params, bool *zip) {
 	}
 	header += "]";
 	table = "[" + header;
-	if(regFilter || regUserRestrFilter) {
+	if(regFilters.size()) {
 		for(list<RecordArray>::iterator iter_rec = records.begin(); iter_rec != records.end(); ) {
-			if((regFilter && !regFilter->check(&(*iter_rec))) ||
-			   (regUserRestrFilter && !regUserRestrFilter->check(&(*iter_rec)))) {
+			bool okRegFilters = true;
+			for(unsigned i = 0; i < regFilters.size(); i++) {
+				if(!regFilters[i]->check(&(*iter_rec))) {
+					okRegFilters = false;
+					break;
+				}
+			}
+			if(!okRegFilters) {
 				iter_rec->free();
 				records.erase(iter_rec++);
 			} else {
 				iter_rec++;
 			}
 		}
-		if(regFilter) {
-			delete regFilter;
-			regFilter = NULL;
+		for(unsigned i = 0; i < regFilters.size(); i++) {
+			delete regFilters[i];
 		}
-		if(regUserRestrFilter) {
-			delete regUserRestrFilter;
-			regUserRestrFilter = NULL;
-		}
+		regFilters.clear();
 	}
 	if(records.size() && duplicityOnlyById && duplicityOnlyCheckId) {
 		map<pair<RecordArrayField2, RecordArrayField2>, list<RecordArrayField2> > dupl_map;

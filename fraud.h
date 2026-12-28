@@ -1383,6 +1383,13 @@ public:
 		}
 		return("");
 	}
+	bool isFieldSet(void */*rec*/, unsigned registerFieldIndex) {
+		switch(registerFieldIndex) {
+		case rf_vlan:
+			return(false);
+		}
+		return(true);
+	}
 };
 
 

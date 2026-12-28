@@ -72,7 +72,7 @@ void cRegisterFilter::setFilter(const char *filter) {
 		JsonItem *item = jsonData.getLocalItem(i);
 		string filterTypeName = item->getLocalName();
 		string filterValue = item->getLocalValue();
-		if(filterValue.empty()) {
+		if(trim_str(filterValue).empty()) {
 			continue;
 		}
 		filterData[filterTypeName] = filterValue;
@@ -86,7 +86,8 @@ void cRegisterFilter::setFilter(const char *filter) {
 		addFilter(filter);
 	}
 	if(!filterData["sipcallerip"].empty() &&
-	   filterData["sipcallerdip_type"] == "0") {
+	   (filterData["sipcallerdip_type"] == "0" ||
+	    (filterData["sipcallerdip_type"].empty() && filterData["sipcalledip"].empty()))) {
 		cRecordFilterItem_IP *filter1 =  new FILE_LINE(0) cRecordFilterItem_IP(this, rf_sipcallerip);
 		filter1->addWhite(filterData["sipcallerip"].c_str());
 		cRecordFilterItem_IP *filter2 = new FILE_LINE(0) cRecordFilterItem_IP(this, rf_sipcalledip);
@@ -109,7 +110,8 @@ void cRegisterFilter::setFilter(const char *filter) {
 		}
 	}
 	if(!filterData["sipcallerip_group_id"].empty() &&
-	   filterData["sipcallerdip_group_id_type"] == "0") {
+	   (filterData["sipcallerdip_group_id_type"] == "0" ||
+	    (filterData["sipcallerdip_group_id_type"].empty() && filterData["sipcalledip_group_id"].empty()))) {
 		cRecordFilterItem_IP *filter1 =  new FILE_LINE(0) cRecordFilterItem_IP(this, rf_sipcallerip);
 		filter1->addWhite("cb_ip_groups", "ip", filterData["sipcallerip_group_id"].c_str());
 		cRecordFilterItem_IP *filter2 = new FILE_LINE(0) cRecordFilterItem_IP(this, rf_sipcalledip);
@@ -174,29 +176,30 @@ void cRegisterFilter::setFilter(const char *filter) {
 		}
 	}
 	if(!filterData["from_num"].empty() &&
-	   filterData["numFTC_type"] == "0") {
-		cRecordFilterItem_CheckString *filter1 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_from_num);
-		filter1->addWhite(filterData["from_num"].c_str());
-		cRecordFilterItem_CheckString *filter2 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_to_num);
-		filter2->addWhite(filterData["from_num"].c_str());
-		cRecordFilterItem_CheckString *filter3 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_contact_num);
-		filter3->addWhite(filterData["from_num"].c_str());
+	   (filterData["numFTC_type"] == "0" ||
+	    (filterData["numFTC_type"].empty() && filterData["to_num"].empty() && filterData["contact_num"].empty()))) {
+		cRecordFilterItem_PhoneNumber *filter1 = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_from_num);
+		filter1->addWhite(filterData["from_num"].c_str(), PhoneNumber::_tn_norm);
+		cRecordFilterItem_PhoneNumber *filter2 = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_to_num);
+		filter2->addWhite(filterData["from_num"].c_str(), PhoneNumber::_tn_norm);
+		cRecordFilterItem_PhoneNumber *filter3 = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_contact_num);
+		filter3->addWhite(filterData["from_num"].c_str(), PhoneNumber::_tn_norm);
 		addFilter(filter1, filter2, filter3);
 	} else {
 		cRecordFilterItems gItems(cRecordFilterItems::_and);
 		if(!filterData["from_num"].empty()) {
-			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_from_num);
-			filter->addWhite(filterData["from_num"].c_str());
+			cRecordFilterItem_PhoneNumber *filter = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_from_num);
+			filter->addWhite(filterData["from_num"].c_str(), PhoneNumber::_tn_norm);
 			gItems.addFilter(filter);
 		}
 		if(!filterData["to_num"].empty()) {
-			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_to_num);
-			filter->addWhite(filterData["to_num"].c_str());
+			cRecordFilterItem_PhoneNumber *filter = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_to_num);
+			filter->addWhite(filterData["to_num"].c_str(), PhoneNumber::_tn_norm);
 			gItems.addFilter(filter);
 		}
 		if(!filterData["contact_num"].empty()) {
-			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_contact_num);
-			filter->addWhite(filterData["contact_num"].c_str());
+			cRecordFilterItem_PhoneNumber *filter = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_contact_num);
+			filter->addWhite(filterData["contact_num"].c_str(), PhoneNumber::_tn_norm);
 			gItems.addFilter(filter);
 		}
 		if(gItems.isSet()) {
@@ -204,29 +207,34 @@ void cRegisterFilter::setFilter(const char *filter) {
 		}
 	}
 	if(!filterData["from_num_group_id"].empty() &&
-	   filterData["numFTC_group_id_type"] == "0") {
-		cRecordFilterItem_CheckString *filter1 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_from_num);
-		filter1->addWhite("cb_number_groups", "number", filterData["from_num_group_id"].c_str());
-		cRecordFilterItem_CheckString *filter2 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_to_num);
-		filter2->addWhite("cb_number_groups", "number", filterData["from_num_group_id"].c_str());
-		cRecordFilterItem_CheckString *filter3 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_contact_num);
-		filter3->addWhite("cb_number_groups", "number", filterData["from_num_group_id"].c_str());
+	   (filterData["numFTC_group_id_type"] == "0" ||
+	    (filterData["numFTC_group_id_type"].empty() && filterData["to_num_group_id"].empty() && filterData["contact_num_group_id"].empty()))) {
+		cRecordFilterItem_PhoneNumber *filter1 = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_from_num);
+		filter1->addWhite("cb_number_groups", "number", filterData["from_num_group_id"].c_str(), PhoneNumber::_tn_norm);
+		cRecordFilterItem_PhoneNumber *filter2 = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_to_num);
+		filter2->addWhite("cb_number_groups", "number", filterData["from_num_group_id"].c_str(), PhoneNumber::_tn_norm);
+		cRecordFilterItem_PhoneNumber *filter3 = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_contact_num);
+		filter3->addWhite("cb_number_groups", "number", filterData["from_num_group_id"].c_str(), PhoneNumber::_tn_norm);
 		addFilter(filter1, filter2, filter3);
 	} else {
+		cRecordFilterItems gItems(cRecordFilterItems::_and);
 		if(!filterData["from_num_group_id"].empty()) {
-			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_from_num);
-			filter->addWhite("cb_number_groups", "number", filterData["from_num_group_id"].c_str());
-			addFilter(filter);
+			cRecordFilterItem_PhoneNumber *filter = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_from_num);
+			filter->addWhite("cb_number_groups", "number", filterData["from_num_group_id"].c_str(), PhoneNumber::_tn_norm);
+			gItems.addFilter(filter);
 		}
 		if(!filterData["to_num_group_id"].empty()) {
-			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_to_num);
-			filter->addWhite("cb_number_groups", "number", filterData["to_num_group_id"].c_str());
-			addFilter(filter);
+			cRecordFilterItem_PhoneNumber *filter = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_to_num);
+			filter->addWhite("cb_number_groups", "number", filterData["to_num_group_id"].c_str(), PhoneNumber::_tn_norm);
+			gItems.addFilter(filter);
 		}
 		if(!filterData["contact_num_group_id"].empty()) {
-			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_contact_num);
-			filter->addWhite("cb_number_groups", "number", filterData["contact_num_group_id"].c_str());
-			addFilter(filter);
+			cRecordFilterItem_PhoneNumber *filter = new FILE_LINE(0) cRecordFilterItem_PhoneNumber(this, rf_contact_num);
+			filter->addWhite("cb_number_groups", "number", filterData["contact_num_group_id"].c_str(), PhoneNumber::_tn_norm);
+			gItems.addFilter(filter);
+		}
+		if(gItems.isSet()) {
+			addFilter(&gItems);
 		}
 	}
 	if(!filterData["from_name"].empty()) {
@@ -235,28 +243,35 @@ void cRegisterFilter::setFilter(const char *filter) {
 		addFilter(filter);
 	}
 	if(!filterData["from_domain"].empty() &&
-	   filterData["domainFTC_type"] == "0") {
+	   (filterData["domainFTC_type"] == "0" ||
+	    (filterData["domainFTC_type"].empty() && filterData["to_domain"].empty() && filterData["contact_domain"].empty()))) {
 		cRecordFilterItem_CheckString *filter1 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_from_domain);
+		filter1->setDisableInterval();
 		filter1->addWhite(filterData["from_domain"].c_str());
 		cRecordFilterItem_CheckString *filter2 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_to_domain);
+		filter2->setDisableInterval();
 		filter2->addWhite(filterData["from_domain"].c_str());
 		cRecordFilterItem_CheckString *filter3 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_contact_domain);
+		filter3->setDisableInterval();
 		filter3->addWhite(filterData["from_domain"].c_str());
 		addFilter(filter1, filter2, filter3);
 	} else {
 		cRecordFilterItems gItems(cRecordFilterItems::_and);
 		if(!filterData["from_domain"].empty()) {
 			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_from_domain);
+			filter->setDisableInterval();
 			filter->addWhite(filterData["from_domain"].c_str());
 			gItems.addFilter(filter);
 		}
 		if(!filterData["to_domain"].empty()) {
 			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_to_domain);
+			filter->setDisableInterval();
 			filter->addWhite(filterData["to_domain"].c_str());
 			gItems.addFilter(filter);
 		}
 		if(!filterData["contact_domain"].empty()) {
 			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_contact_domain);
+			filter->setDisableInterval();
 			filter->addWhite(filterData["contact_domain"].c_str());
 			gItems.addFilter(filter);
 		}
@@ -265,29 +280,40 @@ void cRegisterFilter::setFilter(const char *filter) {
 		}
 	}
 	if(!filterData["from_domain_group_id"].empty() &&
-	   filterData["domainFTC_group_id_type"] == "0") {
+	   (filterData["domainFTC_group_id_type"] == "0" ||
+	    (filterData["domainFTC_group_id_type"].empty() && filterData["to_domain_group_id"].empty() && filterData["contact_domain_group_id"].empty()))) {
 		cRecordFilterItem_CheckString *filter1 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_from_domain);
+		filter1->setDisableInterval();
 		filter1->addWhite("cb_domain_groups", "domain", filterData["from_domain_group_id"].c_str());
 		cRecordFilterItem_CheckString *filter2 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_to_domain);
+		filter2->setDisableInterval();
 		filter2->addWhite("cb_domain_groups", "domain", filterData["from_domain_group_id"].c_str());
 		cRecordFilterItem_CheckString *filter3 = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_contact_domain);
+		filter3->setDisableInterval();
 		filter3->addWhite("cb_domain_groups", "domain", filterData["from_domain_group_id"].c_str());
 		addFilter(filter1, filter2, filter3);
 	} else {
+		cRecordFilterItems gItems(cRecordFilterItems::_and);
 		if(!filterData["from_domain_group_id"].empty()) {
 			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_from_domain);
+			filter->setDisableInterval();
 			filter->addWhite("cb_domain_groups", "domain", filterData["from_domain_group_id"].c_str());
-			addFilter(filter);
+			gItems.addFilter(filter);
 		}
 		if(!filterData["to_domain_group_id"].empty()) {
 			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_to_domain);
+			filter->setDisableInterval();
 			filter->addWhite("cb_domain_groups", "domain", filterData["to_domain_group_id"].c_str());
-			addFilter(filter);
+			gItems.addFilter(filter);
 		}
 		if(!filterData["contact_domain_group_id"].empty()) {
 			cRecordFilterItem_CheckString *filter = new FILE_LINE(0) cRecordFilterItem_CheckString(this, rf_contact_domain);
+			filter->setDisableInterval();
 			filter->addWhite("cb_domain_groups", "domain", filterData["contact_domain_group_id"].c_str());
-			addFilter(filter);
+			gItems.addFilter(filter);
+		}
+		if(gItems.isSet()) {
+			addFilter(&gItems);
 		}
 	}
 	if(!filterData["digestusername"].empty()) {
@@ -343,6 +369,11 @@ void cRegisterFilter::setFilter(const char *filter) {
 			}
 			addFilter(filter);
 		}
+	}
+	if(!filterData["vlan"].empty()) {
+		cRecordFilterItem_Vlan *filter = new FILE_LINE(0) cRecordFilterItem_Vlan(this, rf_vlan);
+		filter->addWhite(filterData["vlan"].c_str());
+		addFilter(filter);
 	}
 	if(!filterData["is_sipalg_detected"].empty()) {
 		cRecordFilterItem_bool *filter = new FILE_LINE(0) cRecordFilterItem_bool(this, rf_is_sipalg_detected, filterData["is_sipalg_detected"].c_str());
@@ -417,5 +448,8 @@ void cRegisterFilter::setFilter(const char *filter) {
 			need_country_from_num = true;
 			need_country_to_num = true;
 		}
+	}
+	if(!filterData["OR"].empty() && atoi(filterData["OR"].c_str())) {
+		setCond(cRecordFilter::_or);
 	}
 }
